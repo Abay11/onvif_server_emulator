@@ -13,6 +13,10 @@ class ChannelTopology
 public:
 	explicit ChannelTopology(const boost::property_tree::ptree& document);
 	static ChannelTopology Load(const std::string& path);
+	void ValidateAudioOutputDirectories() const;
+	static constexpr int AudioOutputLevelMin = 0;
+	static constexpr int AudioOutputLevelMax = 100;
+	static boost::property_tree::ptree DefaultAudioConfiguration(std::string_view type, const std::string& channel);
 
 	std::string_view Owner(std::string_view catalog, std::string_view token) const;
 	const boost::property_tree::ptree& Channels() const

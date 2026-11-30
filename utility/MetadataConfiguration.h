@@ -44,7 +44,8 @@ class Control
 public:
 	using Configure = std::function<void(const std::string&, const std::string&, bool, std::shared_ptr<const Settings>)>;
 	using ConfigureChannel = std::function<void(const std::string&, const boost::property_tree::ptree*,
-																							 const boost::property_tree::ptree*, std::shared_ptr<const Settings>)>;
+																							 const boost::property_tree::ptree*, std::shared_ptr<const Settings>,
+																				 const boost::property_tree::ptree&)>;
 	using Retain = std::function<void(const std::vector<std::string>&)>;
 	using Synchronize = std::function<void(const std::string&)>;
 	Control(utility::media::MediaProfilesManager& manager, const ServerConfigs& server,

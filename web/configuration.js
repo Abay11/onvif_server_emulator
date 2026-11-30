@@ -107,8 +107,9 @@
     target.replaceChildren();
     const channels = array(state.active_channels);
     const profiles = array(media.MediaProfiles);
-    const catalogs = Object.entries(media).map(([type, entries]) => [type, array(entries).filter((entry) => entry.token)])
-      .filter(([type, entries]) => type !== "MediaProfiles" && entries.length);
+    const catalogs = Object.entries(media).filter(([type]) => type !== "MediaProfiles" && type !== "AudioOutputs")
+      .map(([type, entries]) => [type, array(entries).filter((entry) => entry.token)])
+      .filter(([, entries]) => entries.length);
     const unassigned = {token: "", name: channels.length ? "Unassigned profiles" : "Media configuration"};
     for (const [index, channel] of [...channels, unassigned].entries()) {
       const groupProfiles = profiles.filter((profile) => (profile.channel || "") === channel.token);
@@ -242,7 +243,29 @@
         if (Array.isArray(source[field])) source[field] = source[field].map((item) => token(type, item));
     }
     for (const source of array(media.AudioSource)) source.SourceToken = token("AudioSources", source.SourceToken);
+    for (const output of array(media.AudioOutput)) output.OutputToken = newToken(`AudioOutput_${code}`);
     return channel;
+  }
+  const audioBackchannelTypes = ["AudioOutput", "AudioDecoder"];
+  function addAudioBackchannelCatalogs(channel, defaults) {
+    const catalog = channel.media;
+    for (const type of audioBackchannelTypes) {
+      if (array(catalog[type]).length) continue;
+      const config = defaults?.[type] || (type === "AudioOutput" ? {
+        token: newToken("AudioOutputConfig"), Name: "Audio output", OutputToken: newToken("AudioOutput"), OutputLevel: 100
+      } : {token: newToken("AudioDecoderConfig"), Name: "Audio decoder"});
+      catalog[type] = [clone(config)];
+    }
+  }
+  function choiceControl(title, value, options, update) {
+    const wrap = node("label", title), select = node("select");
+    for (const [key, text] of options) {
+      const option = node("option", text); option.value = key; select.append(option);
+    }
+    select.value = value;
+    select.addEventListener("change", () => update(select.value));
+    wrap.append(select);
+    return wrap;
   }
   function editChannels() {
     channelsDirty = false;
@@ -266,11 +289,12 @@
         const choice = node("option", channel.name); choice.value = index; return choice;
       }));
       if (selectedTemplate && Number(selectedTemplate) < document.channels.length) templates.value = selectedTemplate;
+      const openSingleChannel = list.childElementCount === 0 && document.channels.length === 1;
       const opened = new Set([...list.querySelectorAll("details[open]")].map((item) => item.dataset.channel));
       list.replaceChildren();
       for (const [index, channel] of document.channels.entries()) {
         const section = node("details");
-        section.dataset.channel = channel.token; section.open = opened.has(channel.token);
+        section.dataset.channel = channel.token; section.open = openSingleChannel || opened.has(channel.token);
         const title = node("summary", channel.name);
         const nameInput = input(channel, "name", channel.name, false, () => {
           title.textContent = channel.name;
@@ -280,6 +304,47 @@
         nameInput.querySelector("input").required = true;
         section.append(title, nameInput);
         const catalog = channel.media;
+        const audio = node("fieldset"); audio.append(node("legend", "Audio Output"));
+        const routing = channel.audioOutput;
+        const mode = routing.mode;
+        const defaults = array(entry.audio_output_defaults).find((item) => item.channel === channel.token);
+        audio.append(choiceControl("Destination", mode, [["disabled", "Disabled"], ["speaker", "Default speaker"], ["file", "File"]], (value) => {
+          if (value === "disabled") {
+            for (const type of audioBackchannelTypes) {
+              delete catalog[type];
+              for (const profile of catalog.MediaProfiles) delete profile[type];
+            }
+          } else {
+            addAudioBackchannelCatalogs(channel, defaults);
+          }
+          channel.audioOutput = value === "file" ? {mode: value, format: routing.format || "wav", directory: routing.directory || ""} : {mode: value};
+          changed(); render();
+        }));
+        if (mode === "file") {
+          audio.append(choiceControl("Capture format", routing.format, [["wav", "WAV"], ["raw", "Raw PCM"], ["mp3", "MP3"]], (value) => {
+            routing.format = value; changed();
+          }));
+          const directory = input(routing, "directory", routing.directory, false, changed);
+          const path = directory.querySelector("input"); path.required = true; path.pattern = "/.*";
+          audio.append(directory);
+        }
+        if (mode !== "disabled") {
+          for (const profile of catalog.MediaProfiles) {
+            if (!(profile.VideoSource && profile.VideoEncoder) && !(profile.AudioSource && profile.AudioEncoder)) continue;
+            const attached = node("label", profile.Name), check = node("input");
+            check.type = "checkbox"; check.checked = audioBackchannelTypes.every((type) => profile[type]);
+            check.indeterminate = !check.checked && audioBackchannelTypes.some((type) => profile[type]);
+            check.addEventListener("change", () => {
+              for (const type of audioBackchannelTypes) {
+                if (check.checked) profile[type] = catalog[type][0].token;
+                else delete profile[type];
+              }
+              changed();
+            });
+            attached.prepend(check); audio.append(attached);
+          }
+        }
+        section.append(audio);
         const components = [
           ["Audio", ["AudioSources", "AudioSource", "AudioEncoder", "AudioEncoderConfigurationOptions"], ["AudioSource", "AudioEncoder"]],
           ["PTZ", ["PTZ", "PTZConfigurationOptions"], ["PTZ"]],

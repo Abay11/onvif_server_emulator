@@ -538,7 +538,7 @@ std::string Control::Uri(const std::string& token)
 		if (videoAttached == encoder.empty() || audioAttached == audio.empty())
 			throw incomplete_configuration();
 		channel_(path(token), encoder.empty() ? nullptr : &manager_.GetConfigByToken(encoder, "VideoEncoder"),
-						 audio.empty() ? nullptr : &manager_.GetConfigByToken(audio, "AudioEncoder"), settings);
+						 audio.empty() ? nullptr : &manager_.GetConfigByToken(audio, "AudioEncoder"), settings, profile);
 	}
 	else
 	{

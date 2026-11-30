@@ -13,6 +13,7 @@ from selenium import webdriver
 from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import Select
 from selenium.webdriver.support.ui import WebDriverWait
 
 from config_validation_smoke import wait
@@ -156,20 +157,46 @@ def exercise(screenshot=None, read_only=False):
         assert sidebar("channels").text.endswith("NVR Channels")
         sidebar("channels").click()
         channel_editor = browser.find_element(By.ID, "channels-editor")
+        audio_output = channel_editor.find_element(By.XPATH, './/fieldset[legend="Audio Output"]')
+        assert audio_output.is_displayed(), "Audio Output should be visible when the topology has one channel"
+        assert [select.get_attribute("value") for select in audio_output.find_elements(By.TAG_NAME, "select")] == ["file", "wav"]
+        assert audio_output.find_element(By.CSS_SELECTOR, 'input[pattern]').get_attribute("value") == "/tmp"
+        assert [item.is_selected() for item in audio_output.find_elements(By.CSS_SELECTOR, 'input[type="checkbox"]')] == [True, True]
         count = channel_editor.find_element(By.CSS_SELECTOR, 'input[type="number"]')
         count.clear(); count.send_keys("2")
         next(button for button in channel_editor.find_elements(By.TAG_NAME, "button") if button.text == "Apply channel count").click()
-        added = channel_editor.find_elements(By.CSS_SELECTOR, ".channel-editor-list > details")[1]
+        def added_channel():
+            return channel_editor.find_elements(By.CSS_SELECTOR, ".channel-editor-list > details")[1]
+
+        def added_audio():
+            return added_channel().find_element(By.XPATH, './/fieldset[legend="Audio Output"]')
+
+        added = added_channel()
         added.find_element(By.TAG_NAME, "summary").click()
         assert "CH02 - Main stream" in added.text
+        cloned_profiles = added_audio().find_elements(By.CSS_SELECTOR, 'input[type="checkbox"]')
+        assert [item.is_selected() for item in cloned_profiles] == [True, True]
+        Select(added_audio().find_element(By.TAG_NAME, "select")).select_by_value("disabled")
+        assert not added_audio().find_elements(By.CSS_SELECTOR, 'input[type="checkbox"]')
+        Select(added_audio().find_element(By.TAG_NAME, "select")).select_by_value("file")
+        added_audio().find_element(By.CSS_SELECTOR, 'input[pattern]').send_keys("/tmp")
+        for item in added_audio().find_elements(By.CSS_SELECTOR, 'input[type="checkbox"]'):
+            item.click()
+        added = added_channel()
         next(button for button in added.find_elements(By.TAG_NAME, "button") if button.text == "Add stream").click()
         channel_editor.find_element(By.CSS_SELECTOR, 'button[type="submit"]').click()
         ready.until(lambda driver: "Configuration saved" in driver.find_element(By.ID, "channels-message").text)
         channels = json.loads(entry("channels.config")["document"])["channels"]
         first, second = channels
+        assert second["audioOutput"] == first["audioOutput"] == {"mode": "file", "format": "wav", "directory": "/tmp"}
         assert first["media"]["VideoSource"][0]["token"] == "VideoSrcConfigToken0"
         assert second["media"]["VideoSource"][0]["token"].startswith("VideoSourceConfig_CH02_")
         assert second["media"]["VideoSource"][0]["SourceToken"] == second["videoSource"]["token"]
+        for kind in ("AudioOutput", "AudioDecoder"):
+            token = second["media"][kind][0]["token"]
+            assert token != first["media"][kind][0]["token"]
+            assert all(profile[kind] == token for profile in second["media"]["MediaProfiles"][:2])
+        assert first["media"]["AudioOutput"][0]["OutputToken"] != second["media"]["AudioOutput"][0]["OutputToken"]
         for catalog in ("VideoEncoder", "VideoEncoderConfigurations"):
             assert [item["Name"] for item in second["media"][catalog]] == [
                 "CH02 - Video encoder 1", "CH02 - Video encoder 2", "CH02 - Video encoder 3"]

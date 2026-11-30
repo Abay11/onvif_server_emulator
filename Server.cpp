@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <set>
 #include "Server.h"
+#include "utility/ChannelTopology.h"
 #include "web/AdminUi.h"
 #include "utility/TlsContext.h"
 #include "../onvif_services/device_service.h"
@@ -228,14 +229,40 @@ void Server::init(std::function<void()> reboot)
 		audio.emplace(encoder.get<std::string>("Encoding"), encoder.get<unsigned>("Bitrate") * 1000,
 									encoder.get<unsigned>("SampleRate") * 1000);
 	}
+	gst_init(nullptr, nullptr);
+	const auto& channels = MediaProfilesManager()->Topology()->Channels();
+	auto outputSettings = [](const auto& channel, int level) -> rtsp::AudioBackchannelSettings {
+		return {channel.template get<std::string>("token"), channel.template get<std::string>("audioOutput.mode"),
+				channel.template get<std::string>("audioOutput.directory", ""), channel.template get<std::string>("audioOutput.format", ""),
+				level};
+	};
+	for (const auto& [_, channel] : channels)
+	{
+		const auto settings = outputSettings(channel, 100);
+		if (settings.mode != "disabled")
+			rtsp::AudioBackchannels::ValidatePlugins(settings);
+	}
 	rtspServer_ = new rtsp::Server(&*logger_, *server_configs_, audio, event_source_, Rules()->Scenes());
 	server_configs_->prepare_replay = [this](const auto& token) { rtspServer_->ConfigureRecording(token); };
 	// Keep profile URIs valid after disabling metadata, without requiring its payloader.
 	Metadata()->Bind({},
 			[this](const auto& path) { rtspServer_->SynchronizeProfile(path); },
 			[this](const auto& paths) { rtspServer_->RetainProfiles(paths); },
-			[this](const auto& path, const auto* video, const auto* audio, auto settings) {
-				rtspServer_->ConfigureChannelProfile(path, video, audio, std::move(settings));
+			[this, outputSettings](const auto& path, const auto* video, const auto* audio, auto settings, const auto& profile) {
+				std::optional<rtsp::AudioBackchannelSettings> receive;
+				const auto output = profile.template get<std::string>("AudioOutput", "");
+				const auto decoder = profile.template get<std::string>("AudioDecoder", "");
+				if (!output.empty() && !decoder.empty() && (video || audio))
+				{
+					const auto* manager = MediaProfilesManager();
+					const auto* topology = manager->Topology();
+					const auto owner = topology->Owner("AudioOutput", output);
+					const auto& channels = topology->Channels();
+					for (const auto& [_, channel] : channels)
+						if (channel.template get<std::string>("token") == owner)
+							receive = outputSettings(channel, manager->GetConfigByToken(output, "AudioOutput").template get<int>("OutputLevel"));
+				}
+				rtspServer_->ConfigureChannelProfile(path, video, audio, std::move(settings), std::move(receive));
 			});
 	Metadata()->Refresh();
 
@@ -290,6 +317,7 @@ void Server::run()
 				io->stop();
 		});
 		io->run();
+		rtspServer_->StopBackchannels();
 		server_configs_->archive->Suspend();
 	}
 	catch (...)

@@ -4,6 +4,8 @@
 
 namespace osrv
 {
+boost::property_tree::ptree DeviceIOCapabilities(IOnvifServer& server);
+
 class DeviceIOService : public IOnvifService
 {
 public:

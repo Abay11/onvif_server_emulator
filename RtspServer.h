@@ -1,6 +1,7 @@
 #pragma once
 
 #include <boost/property_tree/ptree_fwd.hpp>
+#include "rtsp/AudioBackchannel.h"
 
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
@@ -54,10 +55,12 @@ public:
 	void ConfigureProfile(const std::string& path, const std::string& encoder, std::shared_ptr<const metadata::Settings> settings, bool audio = false);
 	void ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
 															 const boost::property_tree::ptree* audio,
-															 std::shared_ptr<const metadata::Settings> settings);
+															 std::shared_ptr<const metadata::Settings> settings,
+										std::optional<AudioBackchannelSettings> backchannel = {});
 	void ConfigureRecording(const std::string& token);
 	void SynchronizeProfile(const std::string& path);
 	void RetainProfiles(const std::vector<std::string>& paths);
+	void StopBackchannels();
 
 private:
 	ILogger* logger_;
@@ -78,11 +81,13 @@ private:
 	GSource* session_cleanup_ = nullptr;
 	std::unique_ptr<MetadataStreams> metadata_;
 	std::unique_ptr<VideoProducerPool> producers_;
+	std::unique_ptr<AudioBackchannels> backchannels_;
 	struct Profiles;
 	std::shared_ptr<Profiles> profiles_;
 	std::string high_pipeline_, low_pipeline_, audio_pipeline_, test_audio_pipeline_;
 	void InstallProfile(const std::string& path, std::string pipeline, std::string producer,
-											std::shared_ptr<const metadata::Settings> settings);
+											std::shared_ptr<const metadata::Settings> settings,
+										std::optional<AudioBackchannelSettings> backchannel = {});
 	void Shutdown();
 };
 } // namespace rtsp

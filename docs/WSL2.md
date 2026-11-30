@@ -246,6 +246,9 @@ by editing files can be applied through ONVIF
 container. Do not edit only the ProbeMatch
 XAddr or use a container's `172.x` address as the public endpoint.
 
+For talkback destinations, see [audio backchannel](RTSP_BACKCHANNEL.md) for
+capture directory mounts and the WSLg playback socket.
+
 For file streaming, mount media separately:
 
 ```bash

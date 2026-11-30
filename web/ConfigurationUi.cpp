@@ -219,6 +219,21 @@ std::string ConfigurationUi::Read()
 		}
 		else
 			entry.put("document", bytes);
+		if (file == "channels.config")
+		{
+			Tree audioDefaults;
+			const auto document = Parse(bytes);
+			for (const auto& [_, channel] : document.get_child("channels", Empty))
+			{
+				const auto token = channel.get<std::string>("token");
+				Tree defaults;
+				defaults.put("channel", token);
+				for (const auto* type : {"AudioOutput", "AudioDecoder"})
+					defaults.put_child(type, utility::media::ChannelTopology::DefaultAudioConfiguration(type, token));
+				audioDefaults.push_back({"", std::move(defaults)});
+			}
+			entry.put_child("audio_output_defaults", std::move(audioDefaults));
+		}
 		if (!first)
 			result += ',';
 		first = false;
@@ -268,6 +283,19 @@ std::string ConfigurationUi::Change(const Tree& command)
 	if (file == "channels.config")
 	{
 		const utility::media::ChannelTopology topology(candidate);
+		try
+		{
+			topology.ValidateAudioOutputDirectories();
+		}
+		catch (const std::invalid_argument&)
+		{
+			Tree error, issues;
+			error.put("file", file);
+			error.put("path", "/channels");
+			error.put("message", "Each file-mode Audio Output needs an existing, writable capture directory.");
+			issues.push_back({"", std::move(error)});
+			throw utility::ConfigValidationError(std::move(issues));
+		}
 		const auto& media = topology.Media();
 		ValidateMedia(media, media, server_.GetServerConfigs()->rtsp_metadata_enabled_, server_.ConfigsPath(),
 									server_.GetServerConfigs()->HttpAddress());

@@ -261,6 +261,12 @@ RTSP tunnels on the main HTTP/HTTPS listeners. See [RTSP over HTTP/HTTPS](RTSP_H
 are hardcoded, so changing codec or resolution settings through SOAP does not
 guarantee a change to the actual stream.
 
+Eligible live profiles accept ONVIF audio backchannel through the same URI.
+Tagged media has one client-to-server audio track and a private receive session.
+RTP payload selection, destination state, and capture finalization are independent
+of the shared video producer. The RTSP session reserves the channel across all
+of its profiles. See [audio backchannel](RTSP_BACKCHANNEL.md).
+
 Metadata configuration/streaming is enabled by default through
 `common.config` (`rtsp_metadata.enabled=true`); an explicit false disables it. Media/Media2 expose event metadata configurations
 and profile associations. Profile-specific stable RTSP URIs have an application
@@ -350,11 +356,12 @@ PullMessages responds when an event is available or the timer expires. It uses
 `PullPoint.UseHttpServerPort=true` uses the main HTTP server; `false` creates a
 separate listener on `PullPoint.Port` (default: `5550`).
 
-Shutdown is partially implemented: `Server` stops discovery, releases the work
-guard of its own Asio context, and joins that context's thread. RTSP destruction
-closes clients/sessions, stops metadata subscriptions, quits its private GLib loop
-and joins its worker. A complete application signal shutdown remains unfinished,
-and the separate PullPoint HTTP listener runs in a detached thread. The Event service keeps file-level state and rejects
+On SIGINT or SIGTERM, the main web loop exits and RTSP drains active audio
+backchannel destinations. `Server` stops discovery, releases the work guard of
+its own Asio context, and joins that context's thread. RTSP destruction closes
+clients and sessions, stops metadata subscriptions, quits its private GLib loop,
+and joins its worker. The separate PullPoint HTTP listener runs in a detached
+thread. The Event service keeps file-level state and rejects
 reinitialization. Correct reinitialization of all subsystems and independence of multiple
 servers in a single process cannot currently be assumed. `SystemReboot` replaces
 the process image rather than reinitializing these objects. Linux closes all

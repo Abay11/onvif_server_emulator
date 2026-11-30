@@ -1,5 +1,6 @@
 #include "../utility/StreamTransport.h"
 #include "metadata_handlers.h"
+#include "audio_backchannel_handlers.h"
 #include "../utility/MetadataConfiguration.h"
 #include "media2_service.h"
 #include "ptz_service.h"
@@ -34,7 +35,6 @@ static const std::string AddConfiguration = "AddConfiguration";
 static const std::string CreateProfile = "CreateProfile";
 static const std::string DeleteProfile = "DeleteProfile";
 static const std::string GetAnalyticsConfigurations = "GetAnalyticsConfigurations";
-static const std::string GetAudioDecoderConfigurations = "GetAudioDecoderConfigurations";
 static const std::string GetAudioEncoderConfigurationOptions = "GetAudioEncoderConfigurationOptions";
 static const std::string GetAudioEncoderConfigurations = "GetAudioEncoderConfigurations";
 static const std::string GetAudioSourceConfigurations = "GetAudioSourceConfigurations";
@@ -88,7 +88,7 @@ struct AddConfigurationHandler : public OnvifRequestBase
 			throw no_config();
 		try
 		{
-			profiles_mgr_->AddConfigurations(profile_token, configurations);
+			profiles_mgr_->AddConfigurations(profile_token, configurations, true);
 		}
 		catch (const invalid_config_type&)
 		{
@@ -139,7 +139,7 @@ struct CreateProfileHandler : public OnvifRequestBase
 		}
 		try
 		{
-			profiles_mgr_->Create(profile_name, configurations);
+			profiles_mgr_->Create(profile_name, configurations, true);
 		}
 		catch (const invalid_config_type&)
 		{
@@ -701,7 +701,7 @@ public:
 			throw no_config();
 		try
 		{
-			profiles_mgr_->RemoveConfigurations(profile_token, configurations);
+			profiles_mgr_->RemoveConfigurations(profile_token, configurations, true);
 		}
 		catch (const invalid_config_type&)
 		{
@@ -1143,6 +1143,11 @@ void profile_to_soap(const ptree& profile_config, const ptree& configs_file, ptr
 
 	if (auto token = profile_config.get<std::string>("Metadata", ""); !token.empty())
 		result.put_child("tr2:Configurations.tr2:Metadata", metadata::ConfigurationXml(profilesMgr.GetConfigByToken(token, "Metadata"), configs_file));
+	for (const std::string type : {"AudioOutput", "AudioDecoder"})
+		if (auto token = profile_config.get<std::string>(type, ""); !token.empty())
+			result.put_child("tr2:Configurations.tr2:" + type, AudioBackchannelConfigurationXml(
+					profilesMgr, type, profilesMgr.GetConfigByToken(token, type)));
+
 }
 
 void fill_video_encoder(const pt::ptree& config_node, pt::ptree& videoencoder_node)
@@ -1168,6 +1173,12 @@ Media2Service::Media2Service(const std::string& service_uri, const std::string& 
 		: IOnvifService(service_uri, service_name, srv)
 {
 	AddMetadataHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, srv, true);
+	AddAudioBackchannelHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), true);
+	if (!srv->MediaProfilesManager()->AudioOutputs().empty())
+	{
+		const std::string key = "GetServiceCapabilities2.ProfileCapabilities.ConfigurationsSupported";
+		configs_ptree_->put(key, configs_ptree_->get<std::string>(key) + " AudioOutput AudioDecoder");
+	}
 	if (srv->GetServerConfigs()->rtsp_metadata_enabled_)
 		configs_ptree_->put("GetServiceCapabilities2.ProfileCapabilities.ConfigurationsSupported",
 			configs_ptree_->get<std::string>("GetServiceCapabilities2.ProfileCapabilities.ConfigurationsSupported") + " Metadata");

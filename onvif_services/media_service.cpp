@@ -1,5 +1,6 @@
 #include "../utility/StreamTransport.h"
 #include "metadata_handlers.h"
+#include "audio_backchannel_handlers.h"
 #include "../utility/MetadataConfiguration.h"
 #include "analytics_service.h"
 #include "media_service.h"
@@ -29,7 +30,6 @@
 namespace pt = boost::property_tree;
 
 // the list of implemented methods
-static const std::string GetAudioDecoderConfigurations = "GetAudioDecoderConfigurations";
 static const std::string GetAudioEncoderConfiguration = "GetAudioEncoderConfiguration";
 static const std::string GetAudioEncoderConfigurationOptions = "GetAudioEncoderConfigurationOptions";
 static const std::string GetAudioOutputs = "GetAudioOutputs";
@@ -51,30 +51,6 @@ namespace osrv
 {
 namespace media
 {
-struct GetAudioDecoderConfigurationsHandler : public OnvifRequestBase
-{
-	GetAudioDecoderConfigurationsHandler(const std::map<std::string, std::string>& xs,
-																			 const std::shared_ptr<pt::ptree>& configs)
-			: OnvifRequestBase(GetAudioDecoderConfigurations, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree ad_configs;
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-		envelope_tree.add_child("s:Body.trt:GetAudioDecoderConfigurationsResponse", ad_configs);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-};
-
 struct GetAudioEncoderConfigurationOptionsHandler : public OnvifRequestBase
 {
 	GetAudioEncoderConfigurationOptionsHandler(const std::map<std::string, std::string>& xs,
@@ -179,14 +155,22 @@ private:
 
 struct GetAudioOutputsHandler : public OnvifRequestBase
 {
-	GetAudioOutputsHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& configs)
-			: OnvifRequestBase(GetAudioOutputs, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs)
+	const utility::media::MediaProfilesManager& manager;
+	GetAudioOutputsHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& configs,
+												 const utility::media::MediaProfilesManager& profiles)
+			: OnvifRequestBase(GetAudioOutputs, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs), manager(profiles)
 	{
 	}
 
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
 	{
 		pt::ptree aoutputs;
+		for (const auto& [_, output] : manager.AudioOutputs())
+		{
+			pt::ptree entity;
+			entity.put("<xmlattr>.token", output.get<std::string>("token"));
+			aoutputs.add_child("trt:AudioOutputs", std::move(entity));
+		}
 		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
 		envelope_tree.add_child("s:Body.trt:GetAudioOutputsResponse", aoutputs);
 
@@ -686,13 +670,13 @@ MediaService::MediaService(const std::string& service_uri, const std::string& se
 	add("GetAudioEncoderConfigurations", Level::READ_MEDIA, "AudioEncoder", "AudioEncoder");
 	add("GetVideoEncoderConfigurations", Level::READ_MEDIA, "VideoEncoder", "VideoEncoder");
 	AddMetadataHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, srv, false);
-	requestHandlers_.push_back(
-			std::make_shared<media::GetAudioDecoderConfigurationsHandler>(xml_namespaces_, configs_ptree_));
+	AddAudioBackchannelHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, manager, false);
 	requestHandlers_.push_back(std::make_shared<media::GetAudioEncoderConfigurationOptionsHandler>(
 			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
 	requestHandlers_.push_back(std::make_shared<media::GetAudioEncoderConfigurationHandler>(
 			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
-	requestHandlers_.push_back(std::make_shared<media::GetAudioOutputsHandler>(xml_namespaces_, configs_ptree_));
+	requestHandlers_.push_back(
+			std::make_shared<media::GetAudioOutputsHandler>(xml_namespaces_, configs_ptree_, manager));
 	requestHandlers_.push_back(
 			std::make_shared<media::GetAudioSourcesHandler>(xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
 	requestHandlers_.push_back(std::make_shared<media::GetProfileHandler>(xml_namespaces_, configs_ptree_,
@@ -860,6 +844,11 @@ void fill_soap_media_profile(const pt::ptree& profileConfigs, pt::ptree& profile
 			if (configuration.get<std::string>("token") == token)
 				profileOutNode.add_child("tt:MetadataConfiguration",
 																 osrv::metadata::ConfigurationXml(configuration, profiles_cfg));
+	for (const std::string type : {"AudioOutput", "AudioDecoder"})
+		if (auto token = profileConfigs.get<std::string>(type, ""); !token.empty())
+			profileOutNode.put_child("tt:Extension.tt:" + type + "Configuration",
+					osrv::AudioBackchannelConfigurationXml(media, type, media.GetConfigByToken(token, type)));
+
 }
 
 std::string osrv::media::util::generate_rtsp_url(const osrv::ServerConfigs& server_configs,

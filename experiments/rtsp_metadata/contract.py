@@ -8,13 +8,15 @@ import subprocess
 from urllib.request import Request, urlopen
 
 COMMIT = "d7f3684501c4a6d58f879e72e1e3322c120f95e6"
+RELEASE_COMMITS = {"24.12": COMMIT, "26.06": "68ee1b540a40f848c9599eba2c55b87547c588d6"}
 LOCK = Path(__file__).with_name("imports.lock.json")
 
 
-def verify_repository(root):
+def verify_repository(root, release="24.12"):
     actual = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-    if actual != COMMIT:
-        raise ValueError(f"Expected ONVIF 24.12 commit {COMMIT}, found {actual}")
+    expected = RELEASE_COMMITS[release]
+    if actual != expected:
+        raise ValueError(f"Expected ONVIF {release} commit {expected}, found {actual}")
     subprocess.run(["git", "-C", str(root), "diff", "--exit-code", "HEAD", "--", "wsdl"], check=True)
 
 
@@ -29,13 +31,13 @@ def checked_imports(destination):
     return result
 
 
-def prepare(destination):
+def prepare(destination, release="24.12"):
     destination.mkdir(parents=True, exist_ok=True)
     root = destination / "specs"
     if not root.exists():
-        subprocess.run(["git", "clone", "--depth", "1", "--branch", "24.12",
+        subprocess.run(["git", "clone", "--depth", "1", "--branch", release,
                         "https://github.com/onvif/specs.git", str(root)], check=True)
-    verify_repository(root)
+    verify_repository(root, release)
     external = destination / "external"
     external.mkdir(exist_ok=True)
     for item in json.loads(LOCK.read_text()).values():
@@ -48,7 +50,7 @@ def prepare(destination):
                 raise ValueError(f"Downloaded schema hash mismatch: {item['url']}")
             path.write_bytes(data)
     checked_imports(destination)
-    print(f"Prepared ONVIF 24.12 schemas at {destination}")
+    print(f"Prepared ONVIF {release} schemas at {destination}")
 
 
 def load_schema(destination, resource_faults=False):
@@ -93,12 +95,12 @@ def load_media_schema(destination, media2=False):
                                "wsdl/ver10/media/wsdl/media.wsdl")
 
 
-def load_service_schema(destination, relative):
+def load_service_schema(destination, relative, release="24.12"):
     """Compile a pinned service WSDL with all imports restricted to the cache."""
     from lxml import etree
     from xmlschema import XMLSchema11
     root = destination / "specs"
-    verify_repository(root)
+    verify_repository(root, release)
     imports = checked_imports(destination)
     path = (root / relative).resolve()
     wsdl = etree.parse(str(path), etree.XMLParser(no_network=True, resolve_entities=False))
@@ -117,9 +119,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--release", choices=RELEASE_COMMITS, default="24.12", help="Release to prepare")
     args = parser.parse_args()
     if args.prepare:
-        prepare(args.destination)
+        prepare(args.destination, args.release)
     else:
         load_schema(args.destination)
         print("PASS pinned metadata schema and imports compile offline")

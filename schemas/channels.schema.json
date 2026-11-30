@@ -15,10 +15,22 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["token", "name", "videoSource", "media"],
+        "required": ["token", "name", "audioOutput", "videoSource", "media"],
         "properties": {
           "token": { "$ref": "#/$defs/identity" },
           "name": { "type": "string", "minLength": 1 },
+          "audioOutput": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode"],
+            "properties": {
+              "mode": { "enum": ["disabled", "speaker", "file"] },
+              "format": { "enum": ["mp3", "raw", "wav"] },
+              "directory": { "type": "string", "pattern": "^/[^\\u0000]*$" }
+            },
+            "if": { "properties": { "mode": { "const": "file" } } },
+            "then": { "required": ["format", "directory"] }
+          },
           "videoSource": {
             "type": "object",
             "additionalProperties": false,
@@ -35,12 +47,38 @@
               { "$ref": "media-profiles.schema.json" },
               {
                 "properties": {
+                  "AudioOutputs": false,
                   "MediaProfiles": { "minItems": 1 },
                   "VideoSource": { "minItems": 1 },
                   "VideoEncoder": { "minItems": 1 }
                 }
               }
             ]
+          }
+        },
+        "if": { "properties": { "audioOutput": { "properties": { "mode": { "const": "disabled" } } } } },
+        "then": {
+          "properties": {
+            "media": {
+              "properties": {
+                "AudioOutput": { "maxItems": 0 },
+                "AudioDecoder": { "maxItems": 0 },
+                "MediaProfiles": {
+                  "items": { "properties": { "AudioOutput": { "const": "" }, "AudioDecoder": { "const": "" } } }
+                }
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "media": {
+              "required": ["AudioOutput", "AudioDecoder"],
+              "properties": {
+                "AudioOutput": { "minItems": 1, "maxItems": 1 },
+                "AudioDecoder": { "minItems": 1, "maxItems": 1 }
+              }
+            }
           }
         }
       }

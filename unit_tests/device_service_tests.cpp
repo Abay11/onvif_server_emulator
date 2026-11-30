@@ -3,10 +3,13 @@
 #include "../include/LoggerFactories.h"
 #include "../onvif/OnvifRequest.h"
 #include "../onvif_services/IOnvifService.h"
+#include "../utility/MediaProfilesManager.h"
+#include <algorithm>
 #include <atomic>
 #include <future>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <thread>
+#include <tuple>
 
 #include <boost/test/unit_test.hpp>
 
@@ -52,13 +55,20 @@ struct DeviceEndpoint
 	std::shared_ptr<DeviceTestServer> server;
 	std::thread worker;
 	std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client;
-	DeviceEndpoint(std::function<void()> reboot = {}, osrv::AUTH_SCHEME scheme = osrv::AUTH_SCHEME::NONE)
+	DeviceEndpoint(std::function<void()> reboot = {}, osrv::AUTH_SCHEME scheme = osrv::AUTH_SCHEME::NONE,
+								 bool mediaServices = false)
 			: server(std::make_shared<DeviceTestServer>(path, reboot))
 	{
 		server->GetServerConfigs()->auth_scheme_ = scheme;
 		server->GetServerConfigs()->digest_session_ = std::make_shared<utility::digest::DigestSessionImpl>();
 		server->GetServerConfigs()->digest_session_->set_users_list(server->GetServerConfigs()->system_users_);
 		server->DeviceService()->Run();
+		if (mediaServices)
+		{
+			server->MediaService()->Run();
+			server->Media2Service()->Run();
+			server->DeviceIOService()->Run();
+		}
 		auto http = server->GetHttpServer();
 		http->config.address = "127.0.0.1";
 		http->config.port = 0;
@@ -83,6 +93,93 @@ struct DeviceEndpoint
 	}
 };
 } // namespace
+
+BOOST_AUTO_TEST_CASE(audio_output_inventory_and_capabilities_agree)
+{
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, true);
+	const auto& deviceIoHandlers = endpoint.server->DeviceIOService()->Handlers();
+	const auto handler = std::ranges::find_if(deviceIoHandlers, [](const auto& entry) {
+		return entry->name() == "GetAudioOutputs";
+	});
+	BOOST_REQUIRE(handler != deviceIoHandlers.end());
+	BOOST_CHECK((*handler)->security_level() == osrv::auth::SECURITY_LEVELS::READ_MEDIA);
+	BOOST_CHECK_EQUAL(endpoint.server->MediaProfilesManager()->AudioOutputs().size(), 1);
+
+	for (const size_t count : {0, 2})
+	{
+		pt::ptree outputs;
+		for (size_t i = 0; i < count; ++i)
+		{
+			pt::ptree output;
+			output.put("token", "AudioOutput_" + std::to_string(i));
+			outputs.push_back({"", output});
+		}
+		endpoint.server->MediaProfilesManager()->SharedConfigs()->put_child("AudioOutputs", outputs);
+		auto call = [&](const std::string& path, const std::string& ns, const std::string& action,
+									const std::string& parameters = "") {
+			auto response = endpoint.client->request("POST", path,
+					"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:q='" + ns +
+					"'><s:Body><q:" + action + ">" + parameters + "</q:" + action + "></s:Body></s:Envelope>",
+					{{"Connection", "close"}, {"Content-Type", "application/soap+xml; action=\"" +
+						(ns == osrv::SERVICE_URI::DEVICEIO ? "http://www.onvif.org/ver10/deviceio/wsdl" : ns) +
+						"/" + action + "\""}});
+			BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+			pt::ptree xml;
+			pt::read_xml(response->content, xml);
+			return xml.get_child("s:Envelope");
+		};
+		const auto io = call("/onvif/deviceio_service", osrv::SERVICE_URI::DEVICEIO, "GetAudioOutputs");
+		BOOST_CHECK_EQUAL(io.get<std::string>("<xmlattr>.xmlns:tmd"), osrv::SERVICE_URI::DEVICEIO);
+		const auto media = call("/onvif/media_service", osrv::SERVICE_URI::MEDIA, "GetAudioOutputs");
+		BOOST_CHECK_EQUAL(media.get<std::string>("<xmlattr>.xmlns:trt"), osrv::SERVICE_URI::MEDIA);
+		const auto& tokens = io.get_child("s:Body.tmd:GetAudioOutputsResponse");
+		const auto& entities = media.get_child("s:Body.trt:GetAudioOutputsResponse");
+		BOOST_REQUIRE_EQUAL(tokens.size(), count);
+		BOOST_REQUIRE_EQUAL(entities.size(), count);
+		auto entity = entities.begin();
+		for (const auto& [name, token] : tokens)
+		{
+			BOOST_CHECK_EQUAL(name, "tmd:Token");
+			BOOST_CHECK_EQUAL(entity->first, "trt:AudioOutputs");
+			BOOST_CHECK_EQUAL(token.data(), entity++->second.get<std::string>("<xmlattr>.token"));
+		}
+		const auto caps = call("/onvif/deviceio_service", osrv::SERVICE_URI::DEVICEIO, "GetServiceCapabilities");
+		BOOST_CHECK_EQUAL(caps.get<size_t>("s:Body.tmd:GetServiceCapabilitiesResponse.tmd:Capabilities.<xmlattr>.AudioOutputs"), count);
+		const auto device = call("/onvif/device_service", osrv::SERVICE_URI::DEVICE, "GetCapabilities", "<q:Category>All</q:Category>");
+		BOOST_CHECK_EQUAL(device.get<size_t>("s:Body.tds:GetCapabilitiesResponse.tds:Capabilities.tt:Extension.tt:DeviceIO.tt:AudioOutputs"), count);
+		const auto services = call("/onvif/device_service", osrv::SERVICE_URI::DEVICE, "GetServices",
+												 "<q:IncludeCapability>true</q:IncludeCapability>");
+		const auto& entries = services.get_child("s:Body.tds:GetServicesResponse");
+		const auto deviceIo = std::ranges::find_if(entries, [](const auto& entry) {
+			return entry.second.template get<std::string>("tds:Namespace") == osrv::SERVICE_URI::DEVICEIO;
+		});
+		BOOST_REQUIRE(deviceIo != entries.end());
+		BOOST_CHECK_EQUAL(deviceIo->second.get<size_t>("tds:Capabilities.tmd:Capabilities.<xmlattr>.AudioOutputs"), count);
+	}
+}
+
+BOOST_AUTO_TEST_CASE(audio_backchannel_operations_require_media_access)
+{
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, true);
+	for (const auto& [service, path, ns] : {
+			std::tuple{endpoint.server->MediaService(), "/onvif/media_service", osrv::SERVICE_URI::MEDIA},
+			std::tuple{endpoint.server->Media2Service(), "/onvif/media2_service", osrv::SERVICE_URI::MEDIA2}})
+	{
+		for (const std::string operation : {"GetAudioOutputConfigurations", "SetAudioDecoderConfiguration"})
+		{
+			const auto& handlers = service->Handlers();
+			const auto handler = std::ranges::find_if(handlers, [&](const auto& entry) { return entry->name() == operation; });
+			BOOST_REQUIRE(handler != handlers.end());
+			BOOST_CHECK((*handler)->security_level() == (operation.starts_with("Get") ? osrv::auth::SECURITY_LEVELS::READ_MEDIA
+																									: osrv::auth::SECURITY_LEVELS::ACTUATE));
+			const std::string body = "<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:q='" + ns +
+					"'><s:Body><q:" + operation + "/></s:Body></s:Envelope>";
+			const auto response = endpoint.client->request("POST", path, body, {{"Connection", "close"}});
+			BOOST_CHECK_EQUAL(response->status_code, "400 Bad Request");
+			BOOST_CHECK_NE(response->content.string().find("ter:NotAuthorized"), std::string::npos);
+		}
+	}
+}
 
 BOOST_AUTO_TEST_CASE(system_reboot_response_validation_and_access_class)
 {

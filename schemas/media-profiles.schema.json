@@ -410,6 +410,49 @@
         "additionalProperties": false
       }
     },
+    "AudioOutputs": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["token"],
+        "additionalProperties": false,
+        "properties": { "token": { "$ref": "#/$defs/audioOutputToken" } }
+      }
+    },
+    "AudioOutput": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["token", "Name", "OutputToken", "OutputLevel"],
+        "additionalProperties": false,
+        "properties": {
+          "token": { "$ref": "#/$defs/audioOutputToken" },
+          "Name": { "type": "string", "maxLength": 64 },
+          "OutputToken": { "$ref": "#/$defs/audioOutputToken" },
+          "OutputLevel": {
+            "oneOf": [
+              { "type": "integer", "minimum": 0, "maximum": 100 },
+              { "type": "string", "pattern": "^(0|[1-9][0-9]?|100)$" }
+            ]
+          }
+        }
+      }
+    },
+    "AudioDecoder": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["token", "Name"],
+        "additionalProperties": false,
+        "properties": {
+          "token": { "$ref": "#/$defs/audioOutputToken" },
+          "Name": { "type": "string", "maxLength": 64 }
+        }
+      }
+    },
     "AudioSources": {
       "type": "array",
       "items": {
@@ -866,5 +909,8 @@
     "PTZ",
     "PTZConfigurationOptions"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "audioOutputToken": { "type": "string", "minLength": 1, "maxLength": 64 }
+  }
 }

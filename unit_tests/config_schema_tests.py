@@ -88,6 +88,40 @@ class ConfigSchemaTests(unittest.TestCase):
                     {**channel, "token": f"Channel{index}"} for index in range(count)
                 ]}, 1 <= count <= 32)
 
+    def test_explicit_audio_output_and_bundled_catalogs(self):
+        config = deepcopy(self.configs["channels.config"])
+        channel = config["channels"][0]
+        media = channel["media"]
+        legacy = self.configs["media_profiles.config"]
+        self.assertEqual(channel["audioOutput"], {"mode": "file", "format": "wav", "directory": "/tmp"})
+        for kind in ("AudioOutput", "AudioDecoder"):
+            self.assertEqual(media[kind], legacy[kind])
+            token = media[kind][0]["token"]
+            for catalog in (media, legacy):
+                self.assertEqual({p["token"]: p[kind] for p in catalog["MediaProfiles"]},
+                                 {"ProfileToken0": token, "ProfileToken1": token})
+            entries = media.pop(kind)
+            self.check("channels.config", config, False)
+            media[kind] = []
+            self.check("channels.config", config, False)
+            media[kind] = entries * 2
+            self.check("channels.config", config, False)
+            media[kind] = entries
+
+        channel.pop("audioOutput")
+        self.check("channels.config", config, False)
+        channel["audioOutput"] = {}
+        self.check("channels.config", config, False)
+        channel["audioOutput"]["mode"] = "disabled"
+        self.check("channels.config", config, False)
+        for kind in ("AudioOutput", "AudioDecoder"):
+            media[kind] = []
+        self.check("channels.config", config, False)
+        for profile in media["MediaProfiles"]:
+            for kind in ("AudioOutput", "AudioDecoder"):
+                profile.pop(kind)
+        self.check("channels.config", config, True)
+
     def test_common_invalid_settings(self):
         cases = [
             ("addresses", "http_port", "65536"), ("addresses", "rtsp_port", -1),

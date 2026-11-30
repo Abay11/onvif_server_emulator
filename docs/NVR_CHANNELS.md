@@ -1,5 +1,25 @@
 # NVR channel topology
 
+## Audio Output
+
+Use **NVR Channels → Audio Output** to choose disabled, default speaker, or
+file capture for each channel. In file mode, choose WAV, raw PCM, or MP3 and
+enter an absolute directory that already exists and is writable in the emulator's
+filesystem. For a container, enter the container path of the mounted directory.
+Select the live profiles that should have both audio output and decoder attachments,
+then save and restart to activate the topology.
+
+Each channel in `channels.config` requires an `audioOutput.mode` of
+`disabled`, `speaker`, or `file`. File mode requires `format` (`wav`, `raw`, or
+`mp3`) and `directory`. Enabled channels declare exactly one entry in each of
+`media.AudioOutput` and `media.AudioDecoder`. The output entry's `OutputToken`
+identifies the physical output. Profile `AudioOutput` and `AudioDecoder` fields
+reference the corresponding configuration tokens. For existing channels without
+talkback settings, add `"audioOutput": {"mode": "disabled"}` before startup.
+Omit or empty both talkback catalogs and clear profile links for disabled channels.
+For an existing enabled channel that relied on generated catalogs, add both
+entries using its existing profile references and a unique physical output token.
+
 `server_configs/channels.config` holds the saved channel topology. The
 `channels` array contains between one and 32 entries. Each entry contains
 a stable channel `token`, a display `name`, a physical `videoSource` with
@@ -10,7 +30,7 @@ is defined by an entry in `MediaProfiles` referencing its video source and
 encoder configurations by token. The source configuration's `SourceToken`
 references the physical video source within the channel. Audio source
 configurations similarly reference that channel's physical audio sources.
-Leave the audio catalogs empty and omit the audio associations for a
+Leave the forward audio catalogs empty and omit their associations for a
 video-only channel. Profile and configuration tokens must be unique within
 their respective catalogs across the topology. Keep existing tokens when
 renaming a channel.

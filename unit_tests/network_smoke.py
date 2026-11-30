@@ -43,21 +43,41 @@ class Rtsp:
         self.buffer = b""
         self.sequence = 0
 
-    def request(self, method, url, headers=""):
+    def request(self, method, url, headers="", expected=200):
         self.sequence += 1
         self.socket.sendall((f"{method} {url} RTSP/1.0\r\nCSeq: {self.sequence}\r\n"
                              f"{headers}\r\n").encode())
+        while True:
+            self.read_until(1)
+            if self.buffer[0] != ord("$"):
+                break
+            self.interleaved()
         while b"\r\n\r\n" not in self.buffer:
-            self.buffer += self.socket.recv(65536)
+            self.read_until(len(self.buffer) + 1)
         raw, self.buffer = self.buffer.split(b"\r\n\r\n", 1)
         header = raw.decode()
-        assert header.startswith("RTSP/1.0 200"), header
+        assert header.startswith(f"RTSP/1.0 {expected} "), header
         length = re.search(r"Content-Length:\s*(\d+)", header, re.I)
         length = int(length.group(1)) if length else 0
-        while len(self.buffer) < length:
-            self.buffer += self.socket.recv(65536)
+        self.read_until(length)
         body, self.buffer = self.buffer[:length], self.buffer[length:]
         return header, body
+
+    def read_until(self, size):
+        while len(self.buffer) < size:
+            data = self.socket.recv(65536)
+            if not data:
+                raise EOFError("RTSP connection closed")
+            self.buffer += data
+
+    def interleaved(self):
+        self.read_until(4)
+        assert self.buffer[0] == ord("$"), self.buffer[:24]
+        channel = self.buffer[1]
+        end = 4 + int.from_bytes(self.buffer[2:4], "big")
+        self.read_until(end)
+        packet, self.buffer = self.buffer[4:end], self.buffer[end:]
+        return channel, packet
 
 
 def udp_pair():

@@ -38,13 +38,14 @@ def soap(scheme, port, service, operation, body='', context=None, expected=200):
     payload = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:t="{NAMESPACES[service]}">'
                f'<s:Body><t:{operation}>{body}</t:{operation}></s:Body></s:Envelope>')
     if service in SCHEMAS and expected == 200:
-        SCHEMAS[service].validate(ET.tostring(ET.fromstring(payload).find(f'{{{SOAP}}}Body')[0]))
+        from lxml import etree
+        SCHEMAS[service].validate(etree.tostring(etree.fromstring(payload.encode()).find(f'{{{SOAP}}}Body')[0]))
     status, _, data = request(scheme, port, f'/onvif/{service}_service', payload,
                               {'Content-Type': 'application/soap+xml'}, context)
     assert status == expected, (status, data)
     result = ET.fromstring(data)
     if expected == 200 and service in SCHEMAS:
-        SCHEMAS[service].validate(ET.tostring(result.find(f'{{{SOAP}}}Body')[0]))
+        SCHEMAS[service].validate(etree.tostring(etree.fromstring(data).find(f'{{{SOAP}}}Body')[0]))
     elif expected != 200 and FAULT_SCHEMA is not None:
         from lxml import etree
         FAULT_SCHEMA.assertValid(etree.fromstring(data))

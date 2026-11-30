@@ -247,7 +247,8 @@ SOAP operations do not necessarily change the RTSP pipelines.
 ### NVR channels (`channels.config`)
 
 The explicit topology defines one to 32 channels, their source identities,
-component inventory and media profiles. The bundled topology has one channel.
+component inventory and media profiles. The bundled channel enables talkback on
+both live profiles and saves WAV captures to `/tmp`.
 Use **NVR Channels** in the administration UI to stage
 changes for restart. See [NVR channel topology](docs/NVR_CHANNELS.md).
 

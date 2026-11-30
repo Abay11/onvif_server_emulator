@@ -1,4 +1,5 @@
 #include "device_service.h"
+#include "deviceio_service.h"
 #include "../utility/ChannelTopology.h"
 #include "../utility/MediaProfilesManager.h"
 
@@ -101,6 +102,7 @@ struct GetCapabilitiesHandler : public OnvifRequestBase
 		};
 
 		auto capabilities_config = service_configs_->get_child("GetCapabilities");
+		capabilities_config.put("Extension.DeviceIO.AudioOutputs", manager_.AudioOutputs().size());
 		if (const auto* topology = manager_.Topology())
 		{
 			capabilities_config.put("Extension.DeviceIO.VideoSources", topology->Channels().size());
@@ -247,7 +249,7 @@ struct GetServicesHandler : public OnvifRequestBase
 	GetServicesHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& configs,
 										 const std::shared_ptr<IOnvifServer>& srv)
 			: OnvifRequestBase(GetServices, auth::SECURITY_LEVELS::PRE_AUTH, xs, configs),
-				server_config_(srv->GetServerConfigs())
+				server_config_(srv->GetServerConfigs()), server_(*srv)
 	{
 	}
 
@@ -296,6 +298,11 @@ struct GetServicesHandler : public OnvifRequestBase
 
 			if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver10/device/wsdl")
 				xml_service_node.add_child("tds:Capabilities.tds:Capabilities", AuthenticationCapabilities(*server_config_));
+			if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver10/deviceIO/wsdl")
+			{
+				envelope_tree.put("<xmlattr>.xmlns:tmd", ns);
+				xml_service_node.add_child("tds:Capabilities.tmd:Capabilities", DeviceIOCapabilities(server_));
+			}
 
 			xml_service_node.put("tds:Version.tt:Major", node.get<std::string>("Version.Major"));
 			xml_service_node.put("tds:Version.tt:Minor", node.get<std::string>("Version.Minor"));
@@ -316,6 +323,7 @@ struct GetServicesHandler : public OnvifRequestBase
 
 private:
 	std::shared_ptr<ServerConfigs> server_config_;
+	IOnvifServer& server_;
 };
 
 struct GetScopesHandler : public OnvifRequestBase

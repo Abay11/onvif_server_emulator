@@ -17,6 +17,8 @@
 
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
+#include <gst/rtsp-server/rtsp-onvif-server.h>
+#include <gst/rtsp-server/rtsp-onvif-media-factory.h>
 
 GST_DEBUG_CATEGORY_STATIC(onvif_server_debug);
 #define GST_CAT_DEFAULT (onvif_server_debug)
@@ -186,11 +188,44 @@ static GstRTSPMediaFactory* onvif_factory_new(void)
 }
 } // namespace osrv::rtsp
 
-gchar* check_requirements_callback(GstRTSPClient* self, GstRTSPContext* ctx, char** arr, gpointer user_data)
+gchar* check_requirements_callback(GstRTSPClient* client, GstRTSPContext* context, char** requirements, gpointer)
 {
-	// TODO implement correct check
 	GString* unsupported = g_string_new("");
-
+	for (auto tag = requirements; *tag; ++tag)
+	{
+		if (std::string_view(*tag) == GST_RTSP_ONVIF_REPLAY_REQUIREMENT)
+			continue;
+		bool supported = false;
+		if (std::string_view(*tag) == GST_RTSP_ONVIF_BACKCHANNEL_REQUIREMENT && context && context->uri)
+		{
+			auto* mounts = gst_rtsp_client_get_mount_points(client);
+			std::unique_ptr<gchar, decltype(&g_free)> path(gst_rtsp_mount_points_make_path(mounts, context->uri), g_free);
+			int matched = 0;
+			if (path)
+			{
+				// An established session keeps its factory snapshot across SOAP changes.
+				auto* snapshot = context->session && context->method != GST_RTSP_DESCRIBE
+						? gst_rtsp_session_dup_media(context->session, path.get(), &matched) : nullptr;
+				if (snapshot)
+				{
+					supported = osrv::rtsp::AudioBackchannels::HasReceiveMedia(gst_rtsp_session_media_get_media(snapshot));
+					g_object_unref(snapshot);
+				}
+				else if (auto* factory = gst_rtsp_mount_points_match(mounts, path.get(), &matched))
+				{
+					supported = GST_IS_RTSP_ONVIF_MEDIA_FACTORY(factory) &&
+							gst_rtsp_onvif_media_factory_has_backchannel_support(GST_RTSP_ONVIF_MEDIA_FACTORY(factory));
+					gst_object_unref(factory);
+				}
+			}
+			gst_object_unref(mounts);
+		}
+		if (!supported)
+		{
+			if (unsupported->len) g_string_append(unsupported, ", ");
+			g_string_append(unsupported, *tag);
+		}
+	}
 	return g_string_free(unsupported, FALSE);
 }
 
@@ -229,7 +264,7 @@ void client_connected_callback(GstRTSPServer* self, GstRTSPClient* object, gpoin
 													new ClientJournal{journal, peer ? peer : "unknown"}, release_client_journal,
 													GConnectFlags(0));
 	}
-	g_signal_connect(object, "check-requirements", G_CALLBACK(check_requirements_callback), NULL);
+	g_signal_connect_after(object, "check-requirements", G_CALLBACK(check_requirements_callback), nullptr);
 	g_signal_connect(object, "play-request", G_CALLBACK(osrv::rtsp::MetadataStreams::OnPlay), nullptr);
 }
 
@@ -273,7 +308,9 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 		metadata_ = std::make_unique<MetadataStreams>(event_source_, *logger_, context_, std::move(scenes));
 
 	/* create a server instance */
-	server_ = gst_rtsp_server_new();
+	server_ = GST_RTSP_SERVER(gst_rtsp_onvif_server_new());
+	backchannels_ = std::make_unique<AudioBackchannels>(*logger_, context_);
+	backchannels_->AttachServer(server_);
 	g_object_set(server_, "service", "8554", NULL);
 	gst_rtsp_server_set_address(server_, server_configs_->ipv4_address_.c_str());
 	gst_rtsp_server_set_service(server_, server_configs_->rtsp_port_.c_str());
@@ -366,7 +403,8 @@ void Server::ConfigureProfile(const std::string& path, const std::string& encode
 
 void Server::ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
 																		 const boost::property_tree::ptree* audio,
-																		 std::shared_ptr<const metadata::Settings> settings)
+																		 std::shared_ptr<const metadata::Settings> settings,
+		std::optional<AudioBackchannelSettings> backchannel)
 {
 	std::string pipeline = "( ";
 	std::string producer;
@@ -417,20 +455,26 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 	if (settings)
 		pipeline += metadata_branch(index);
 	pipeline += " )";
-	InstallProfile(path, std::move(pipeline), std::move(producer), std::move(settings));
+	InstallProfile(path, std::move(pipeline), std::move(producer), std::move(settings), std::move(backchannel));
 }
 
 void Server::InstallProfile(const std::string& path, std::string pipeline, std::string producer,
-														std::shared_ptr<const metadata::Settings> settings)
+														std::shared_ptr<const metadata::Settings> settings,
+		std::optional<AudioBackchannelSettings> backchannel)
 {
 	if (settings && !metadata_)
 		throw std::logic_error("Metadata transport is disabled");
 	std::lock_guard lock(profiles_->mutex);
 	auto identity = pipeline + "\n" + producer + "\n" + (settings ? settings->identity : "");
+	if (backchannel)
+		identity += std::format("\n{}\n{}\n{}\n{}\n{}", backchannel->channel, backchannel->mode, backchannel->directory,
+				backchannel->format, backchannel->level);
 	auto& entry = profiles_->entries[path];
 	if (entry.identity == identity)
 		return;
-	auto factory = gst_rtsp_media_factory_new();
+	auto* factory = backchannel ? GST_RTSP_MEDIA_FACTORY(gst_rtsp_onvif_media_factory_new()) : gst_rtsp_media_factory_new();
+	if (backchannel)
+		backchannels_->AttachFactory(factory, std::move(*backchannel));
 	gst_rtsp_media_factory_set_launch(factory, pipeline.c_str());
 	gst_rtsp_media_factory_set_shared(factory, TRUE);
 	if (!producer.empty())
@@ -563,6 +607,7 @@ void Server::Shutdown()
 		if (auto source = g_main_context_find_source_by_id(context_, listener_)) g_source_destroy(source);
 		listener_ = 0;
 	}
+	StopBackchannels();
 	if (metadata_) metadata_->Stop();
 	auto clients = gst_rtsp_server_client_filter(server_,
 			+[](GstRTSPServer*, GstRTSPClient*, gpointer) { return GST_RTSP_FILTER_REF; }, nullptr);
@@ -576,6 +621,12 @@ void Server::Shutdown()
 	gst_rtsp_session_pool_filter(pool,
 			+[](GstRTSPSessionPool*, GstRTSPSession*, gpointer) { return GST_RTSP_FILTER_REMOVE; }, nullptr);
 	g_object_unref(pool);
+}
+
+void Server::StopBackchannels()
+{
+	if (backchannels_)
+		backchannels_->Stop();
 }
 
 unsigned short Server::Port() const

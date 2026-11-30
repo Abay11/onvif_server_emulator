@@ -5,6 +5,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <utility>
@@ -213,9 +214,10 @@ public:
 	void ActivateTopology(const std::string& path);
 	const ChannelTopology* Topology() const { return topology_.get(); }
 	bool Compatible(const boost::property_tree::ptree& profile, std::string_view type, std::string_view token) const;
+	const boost::property_tree::ptree& AudioOutputs() const;
 
 	void Create(const std::string& profileName,
-							const std::vector<std::pair<std::string, std::string>>& configurations = {}) const;
+							const std::vector<std::pair<std::string, std::string>>& configurations = {}, bool media2 = false) const;
 	void MetadataAvailable(bool available)
 	{
 		metadata_available_ = available;
@@ -224,9 +226,9 @@ public:
 	void AddConfiguration(const std::string& profileToken, const std::string& configType,
 												const std::string& configToken) const;
 	void AddConfigurations(const std::string& profileToken,
-												 const std::vector<std::pair<std::string, std::string>>& configurations) const;
+												 const std::vector<std::pair<std::string, std::string>>& configurations, bool media2 = false) const;
 	void RemoveConfigurations(const std::string& profileToken,
-														const std::vector<std::pair<std::string, std::string>>& configurations) const;
+														const std::vector<std::pair<std::string, std::string>>& configurations, bool media2 = false) const;
 	void RemoveConfiguration(std::string_view profileToken, std::string_view configType,
 													 std::string_view configToken = {}) const;
 
@@ -244,6 +246,8 @@ public:
 	};
 
 	const boost::property_tree::ptree& GetConfigByToken(std::string_view token, std::string_view configType) const;
+	void SetAudioBackchannelConfiguration(std::string_view type, std::string_view token,
+																			 const std::string& name, std::optional<int> outputLevel) const;
 
 	std::shared_ptr<boost::property_tree::ptree> SharedConfigs()
 	{
@@ -267,7 +271,7 @@ public:
 
 private:
 	void ApplyConfigurations(boost::property_tree::ptree& profile,
-													 const std::vector<std::pair<std::string, std::string>>& configurations) const;
+													 const std::vector<std::pair<std::string, std::string>>& configurations, bool media2 = false) const;
 	std::string newProfileToken(size_t n) const;
 	boost::property_tree::ptree::iterator getProfileNode(std::string_view profileToken) const;
 

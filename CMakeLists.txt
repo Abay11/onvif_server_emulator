@@ -24,7 +24,7 @@ include_directories(${Boost_INCLUDE_DIRS})
 add_definitions(-DBOOST_ASIO_USE_TS_EXECUTOR_AS_DEFAULT) # helps to solve errors while building Simple-Web-Server with BOOST.Asio version greater or equal 1.74
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(GSTREAMER REQUIRED gstreamer-rtsp-server-1.0 gstreamer-rtsp-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+pkg_check_modules(GSTREAMER REQUIRED gstreamer-rtsp-server-1.0>=1.20 gstreamer-rtsp-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-rtp-1.0 gstreamer-sdp-1.0)
 message(STATUS "gstreamer lib dir: ${GSTREAMER_LIBRARY_DIRS}")
 message(STATUS "gstreamer include dir ${GSTREAMER_INCLUDE_DIRS}")
 include_directories(${GSTREAMER_INCLUDE_DIRS})
@@ -78,6 +78,7 @@ FILE(GLOB SERVICES_SRC
 	"onvif_services/media2_service.h"
 	"onvif_services/media_service.cpp"
 	"onvif_services/metadata_handlers.cpp"
+	"onvif_services/audio_backchannel_handlers.cpp"
 	"onvif_services/metadata_handlers.h"
 	"onvif_services/media_service.h"
 	"onvif_services/physical_components/IPhysicalComponent.h"
@@ -189,6 +190,8 @@ add_library(onvif_server STATIC
 	RtspServer.h
 	rtsp/ArchiveReplay.cpp
 	rtsp/ArchiveReplay.h
+	rtsp/AudioBackchannel.cpp
+	rtsp/AudioBackchannel.h
 	rtsp/MetadataStream.cpp
 	rtsp/MetadataStream.h
 	rtsp/VideoProducerPool.cpp

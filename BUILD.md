@@ -53,7 +53,7 @@ To build OnvifServerEmulator:
 	- property-tree
 	- signals2
 	- test (optional, for unit-test purposes)
-* GStreamer libraries and plugins 1.16 or later:
+* GStreamer libraries and plugins 1.20 or later:
 	- core
 	- pango plugin
 	- plugins-base
@@ -62,11 +62,12 @@ To build OnvifServerEmulator:
 	- plugins-bad
 	- x264
 
-The default enabled metadata feature raises the effective GStreamer requirement
-to **1.20+** and needs the pinned gst-plugins-rs ONVIF plugin **0.13.7**.
+Audio backchannel uses the RTSP session snapshot API available since GStreamer
+**1.20**. The default enabled metadata feature needs the pinned gst-plugins-rs
+ONVIF plugin **0.13.7**.
 Building that plugin requires Rust 1.71+ and Cargo; the documented Docker build
-provides them. RTSP Server, app, video and RTSP development libraries are required
-by CMake. Streaming additionally uses GLib/GObject, Pango/Cairo and fonts;
+provides them. CMake requires the RTSP Server, app, video, RTSP, RTP and SDP
+development libraries. Streaming additionally uses GLib/GObject, Pango/Cairo and fonts;
 AAC/G726 encoding and file decoding use gst-libav/FFmpeg. The Dockerfile installs
 the base/good/bad/ugly/x/libav plugin packages and DejaVu fonts explicitly.
 
@@ -353,3 +354,7 @@ HTTPS is enabled by default on TCP 8443 alongside HTTP 8080. See
 For RTSP/RTP over the HTTP/HTTPS listeners, run
 `python3 unit_tests/rtsp_http_smoke.py --binary build/main --network-smoke` in the
 dev container. See [RTSP tunnel validation](docs/RTSP_HTTP.md).
+
+Run `python3 unit_tests/rtsp_backchannel_smoke.py --binary build/main` in the
+dev container for tagged receive and capture checks. Add `--speaker` after
+connecting the default audio device. See [audio backchannel](docs/RTSP_BACKCHANNEL.md).

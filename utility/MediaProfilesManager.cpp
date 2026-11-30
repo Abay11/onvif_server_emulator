@@ -187,8 +187,14 @@ bool MediaProfilesManager::Compatible(const pt::ptree& profile, std::string_view
 				 (analytics.empty() || contains("CompatibleAnalyticsConfigurations", analytics));
 }
 
+const pt::ptree& MediaProfilesManager::AudioOutputs() const
+{
+	static const pt::ptree empty;
+	return readerWriter_->ConfigsTree().get_child("AudioOutputs", empty);
+}
+
 void MediaProfilesManager::Create(const std::string& profileName,
-																	const std::vector<std::pair<std::string, std::string>>& configurations) const
+																	const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
 	auto& mediaProfilesTree = readerWriter_->ConfigsTree().get_child("MediaProfiles");
 	auto generatedToken = newProfileToken(mediaProfilesTree.size());
@@ -197,7 +203,7 @@ void MediaProfilesManager::Create(const std::string& profileName,
 	newProfileNode.add("token", generatedToken);
 	newProfileNode.add("fixed", false);
 	newProfileNode.add("Name", profileName);
-	ApplyConfigurations(newProfileNode, configurations);
+	ApplyConfigurations(newProfileNode, configurations, media2);
 
 	auto backup = mediaProfilesTree;
 	mediaProfilesTree.push_back(make_pair(std::string{}, newProfileNode));
@@ -241,7 +247,7 @@ void MediaProfilesManager::Delete(const std::string& profileToken) const
 }
 
 void MediaProfilesManager::ApplyConfigurations(
-		pt::ptree& profile, const std::vector<std::pair<std::string, std::string>>& configurations) const
+		pt::ptree& profile, const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
 	for (const auto& [type, token] : configurations)
 	{
@@ -252,6 +258,8 @@ void MediaProfilesManager::ApplyConfigurations(
 					return item.second.template get<std::string>("token") == token;
 				}))
 			throw osrv::invalid_token();
+		if (type == "AudioDecoder" && media2 && profile.get<std::string>("AudioOutput", "").empty())
+			throw osrv::configuration_conflict();
 		if (type == "Metadata" && !metadata_available_)
 			throw osrv::no_config();
 		if (topology_ && !profile.get_child_optional("channel"))
@@ -273,11 +281,11 @@ void MediaProfilesManager::AddConfiguration(const std::string& profileToken, con
 }
 
 void MediaProfilesManager::AddConfigurations(
-		const std::string& profileToken, const std::vector<std::pair<std::string, std::string>>& configurations) const
+		const std::string& profileToken, const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
 	auto profile = getProfileNode(profileToken);
 	auto updated = profile->second;
-	ApplyConfigurations(updated, configurations);
+	ApplyConfigurations(updated, configurations, media2);
 	auto backup = profile->second;
 	profile->second = std::move(updated);
 	try
@@ -298,7 +306,7 @@ void MediaProfilesManager::RemoveConfiguration(std::string_view profileToken, st
 }
 
 void MediaProfilesManager::RemoveConfigurations(
-		const std::string& profileToken, const std::vector<std::pair<std::string, std::string>>& configurations) const
+		const std::string& profileToken, const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
 	auto profile = getProfileNode(profileToken);
 	auto updated = profile->second;
@@ -306,7 +314,9 @@ void MediaProfilesManager::RemoveConfigurations(
 	{
 		if (std::ranges::find(osrv::CONFIGURATION_ENUMERATION, type) == osrv::CONFIGURATION_ENUMERATION.end())
 			throw osrv::invalid_config_type();
-		if (!token.empty())
+		if (media2 && (type == "AudioOutput" || type == "AudioDecoder"))
+			updated.erase(type);
+		else if (!token.empty())
 		{
 			auto found = std::ranges::find_if(updated, [&](const auto& field) {
 				return (type == "All" || field.first == type) &&
@@ -324,6 +334,9 @@ void MediaProfilesManager::RemoveConfigurations(
 		else
 			updated.erase(type);
 	}
+	if (media2 && !profile->second.get<std::string>("AudioOutput", "").empty() &&
+			updated.get<std::string>("AudioOutput", "").empty() && !updated.get<std::string>("AudioDecoder", "").empty())
+		throw osrv::configuration_conflict();
 	if (!updated.get<std::string>("Metadata", "").empty() && updated.get<std::string>("VideoSource", "").empty() &&
 			updated.get<std::string>("AudioSource", "").empty())
 		throw osrv::configuration_conflict();
@@ -420,6 +433,30 @@ const boost::property_tree::ptree& MediaProfilesManager::GetConfigByToken(std::s
 		throw osrv::no_config{};
 
 	return res_it->second;
+}
+
+void MediaProfilesManager::SetAudioBackchannelConfiguration(std::string_view type, std::string_view token,
+		const std::string& name, std::optional<int> outputLevel) const
+{
+	if (type != "AudioOutput" && type != "AudioDecoder")
+		throw osrv::invalid_config_type();
+	if (outputLevel && (type != "AudioOutput" || *outputLevel < ChannelTopology::AudioOutputLevelMin ||
+												 *outputLevel > ChannelTopology::AudioOutputLevelMax))
+		throw std::invalid_argument("Invalid audio output level");
+	auto& config = const_cast<pt::ptree&>(GetConfigByToken(token, type));
+	auto backup = config;
+	config.put("Name", name);
+	if (outputLevel)
+		config.put("OutputLevel", *outputLevel);
+	try
+	{
+		readerWriter_->Save();
+	}
+	catch (...)
+	{
+		config = std::move(backup);
+		throw;
+	}
 }
 
 boost::property_tree::ptree& MediaProfilesManager::GetProfileByName(const std::string& name)

@@ -3,6 +3,7 @@
 #include "IOnvifServer.h"
 
 #include "../onvif/OnvifRequest.h"
+#include "../Server.h"
 #include "../utility/ChannelTopology.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../utility/HttpHelper.h"
@@ -15,20 +16,39 @@
 // List of implemented methods
 const std::string GetVideoSources{"GetVideoSources"};
 const std::string GetAudioSources{"GetAudioSources"};
+const std::string GetAudioOutputs{"GetAudioOutputs"};
 
 namespace pt = boost::property_tree;
 
 namespace osrv
 {
-struct GetInputsHandler : public OnvifRequestBase
+pt::ptree DeviceIOCapabilities(IOnvifServer& server)
+{
+	const auto& manager = *server.MediaProfilesManager();
+	const auto& catalog = manager.ReaderWriter()->ConfigsTree();
+	const pt::ptree empty;
+	pt::ptree attributes;
+	attributes.put("AudioOutputs", manager.AudioOutputs().size());
+	attributes.put("AudioSources", catalog.get_child("AudioSources", empty).size());
+	if (const auto* topology = manager.Topology())
+		attributes.put("VideoSources", topology->Channels().size());
+	if (const auto configs = server.GetServerConfigs())
+		attributes.put("DigitalInputs", configs->digital_inputs_.size());
+	pt::ptree result;
+	result.put_child("<xmlattr>", std::move(attributes));
+	return result;
+}
+
+struct DeviceIOHandler : public OnvifRequestBase
 {
 private:
 	const std::shared_ptr<IOnvifServer> onvif_srv_;
 
 public:
-	GetInputsHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& serviceConfigs,
-												 const std::shared_ptr<IOnvifServer>& srv, const std::string& operation)
-			: OnvifRequestBase(operation, auth::SECURITY_LEVELS::READ_MEDIA, xs, serviceConfigs), onvif_srv_(srv)
+	DeviceIOHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& serviceConfigs,
+											 const std::shared_ptr<IOnvifServer>& srv, const std::string& operation)
+			: OnvifRequestBase(operation, operation == "GetServiceCapabilities" ? auth::SECURITY_LEVELS::PRE_AUTH :
+																									 auth::SECURITY_LEVELS::READ_MEDIA, xs, serviceConfigs), onvif_srv_(srv)
 	{
 	}
 
@@ -38,7 +58,14 @@ public:
 		pt::ptree response_node;
 
 		const auto& manager = *onvif_srv_->MediaProfilesManager();
-		if (name() == GetAudioSources)
+		if (name() == "GetServiceCapabilities")
+			response_node.put_child("tmd:Capabilities", DeviceIOCapabilities(*onvif_srv_));
+		else if (name() == GetAudioOutputs)
+		{
+			for (const auto& [_, audio] : manager.AudioOutputs())
+				response_node.add("tmd:Token", audio.get<std::string>("token"));
+		}
+		else if (name() == GetAudioSources)
 		{
 			for (const auto& [_, audio] : manager.ReaderWriter()->ConfigsTree().get_child("AudioSources"))
 				response_node.add("tmd:Token", audio.get<std::string>("Token"));
@@ -70,8 +97,8 @@ DeviceIOService::DeviceIOService(const std::string& service_uri, const std::stri
 																 std::shared_ptr<IOnvifServer> srv)
 		: IOnvifService(service_uri, service_name, srv)
 {
-	requestHandlers_.push_back(std::make_shared<GetInputsHandler>(xml_namespaces_, configs_ptree_, srv, GetVideoSources));
-	requestHandlers_.push_back(std::make_shared<GetInputsHandler>(xml_namespaces_, configs_ptree_, srv, GetAudioSources));
+	for (const auto& operation : {GetVideoSources, GetAudioSources, GetAudioOutputs, std::string("GetServiceCapabilities")})
+		requestHandlers_.push_back(std::make_shared<DeviceIOHandler>(xml_namespaces_, configs_ptree_, srv, operation));
 }
 
 } // namespace osrv

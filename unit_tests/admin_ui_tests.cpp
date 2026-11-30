@@ -3,6 +3,7 @@
 #include "../HttpServer.h"
 #include "../include/LoggerFactories.h"
 #include "../utility/AnalyticsRules.h"
+#include "../utility/ChannelTopology.h"
 #include "../utility/ConfigValidation.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../web/AdminUi.h"
@@ -188,11 +189,32 @@ BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)
 	boost::property_tree::read_json(endpoint.path + "/channels.config", saved);
 	BOOST_REQUIRE_EQUAL(saved.get_child("channels").size(), 1);
 
-	auto updated = old->second.get<std::string>("document");
-	const auto name = updated.find("Channel 1");
-	BOOST_REQUIRE(name != std::string::npos);
-	updated.replace(name, std::string("Channel 1").size(), "Lobby");
-	response = submit(updated);
+	auto updated = saved;
+	auto& channel = updated.get_child("channels").front().second;
+	channel.put("name", "Lobby");
+	channel.put("audioOutput.mode", "file");
+	channel.put("audioOutput.directory", endpoint.path);
+	channel.put("audioOutput.format", "invalid");
+	BOOST_CHECK_EQUAL(submit(utility::media::ChannelConfigJson(updated))->status_code, "422 Unprocessable Entity");
+	channel.put("audioOutput.format", "wav");
+	channel.put("audioOutput.directory", endpoint.path + "/absent");
+	BOOST_CHECK_EQUAL(submit(utility::media::ChannelConfigJson(updated))->status_code, "422 Unprocessable Entity");
+	Tree afterInvalid;
+	boost::property_tree::read_json(endpoint.path + "/channels.config", afterInvalid);
+	BOOST_CHECK(afterInvalid == saved);
+
+	channel.put("audioOutput.directory", endpoint.path);
+	const auto& defaults = old->second.get_child("audio_output_defaults").front().second;
+	for (const auto* type : {"AudioOutput", "AudioDecoder"})
+	{
+		Tree catalog;
+		catalog.push_back({"", defaults.get_child(type)});
+		channel.put_child(std::string("media.") + type, std::move(catalog));
+	}
+	auto& profile = channel.get_child("media.MediaProfiles").front().second;
+	profile.put("AudioOutput", defaults.get<std::string>("AudioOutput.token"));
+	profile.put("AudioDecoder", defaults.get<std::string>("AudioDecoder.token"));
+	response = submit(utility::media::ChannelConfigJson(updated));
 	BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
 	Tree result;
 	boost::property_tree::read_json(response->content, result);
@@ -200,6 +222,12 @@ BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)
 	BOOST_CHECK_EQUAL(submit(old->second.get<std::string>("document"))->status_code, "409 Conflict");
 	boost::property_tree::read_json(endpoint.path + "/channels.config", saved);
 	BOOST_CHECK_EQUAL(saved.get_child("channels").front().second.get<std::string>("name"), "Lobby");
+	const auto reloaded = utility::media::ChannelTopology::Load(endpoint.path + "/channels.config");
+	const auto& reloadedChannel = reloaded.Channels().front().second;
+	BOOST_CHECK_EQUAL(reloadedChannel.get<std::string>("audioOutput.format"), "wav");
+	BOOST_CHECK_EQUAL(reloadedChannel.get<std::string>("audioOutput.directory"), endpoint.path);
+	const auto& reloadedProfile = reloaded.Media().get_child("MediaProfiles").front().second;
+	BOOST_CHECK_EQUAL(reloadedProfile.get<std::string>("AudioDecoder"), profile.get<std::string>("AudioDecoder"));
 }
 
 BOOST_AUTO_TEST_CASE(browser_sessions_expire_and_share_onvif_accounts)
