@@ -108,15 +108,77 @@ struct Endpoint
 	}
 };
 const Headers RebootHeaders{{"Content-Type", "application/json"}, {"X-ONVIF-Admin", "reboot"}};
+struct AdminPage
+{
+	const char* path;
+	const char* section;
+	const char* title;
+};
+constexpr AdminPage AdminPages[] = {
+	{"/admin/", "overview", "Overview"},
+	{"/admin/configuration", "configuration", "Configuration"},
+	{"/admin/channels", "channels", "NVR Channels"},
+	{"/admin/network", "network", "Network configuration"},
+	{"/admin/users", "users", "Users &amp; authentication"},
+	{"/admin/recordings", "recordings", "Recording Storage"},
+	{"/admin/detectors", "detectors", "Detectors"},
+	{"/admin/journal", "journal", "Event journal"},
+	{"/admin/system", "system", "System"},
+};
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(AdminUi)
+BOOST_AUTO_TEST_CASE(each_admin_page_renders_only_its_own_section_and_marks_its_link)
+{
+	Endpoint endpoint;
+	for (const auto& page : AdminPages)
+	{
+		BOOST_TEST_CONTEXT(page.path)
+		{
+			auto response = endpoint.Request("GET", page.path);
+			BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+			for (const auto& [name, value] : Headers{{"Content-Type", "text/html; charset=utf-8"},
+					 {"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"}, {"X-Frame-Options", "DENY"},
+					 {"Referrer-Policy", "no-referrer"}})
+			{
+				const auto header = response->header.find(name);
+				BOOST_REQUIRE(header != response->header.end());
+				BOOST_TEST(header->second == value);
+			}
+			BOOST_TEST(response->header.count("Content-Security-Policy") == 1u);
+			const auto html = response->content.string();
+			BOOST_TEST(html.find(std::string("<title>") + page.title + " · ONVIF Server Emulator</title>") !=
+								 std::string::npos);
+			const auto section = html.find("<section ");
+			BOOST_REQUIRE(section != std::string::npos);
+			BOOST_TEST(html.find(std::string("<section id=\"") + page.section + "\"", section) == section);
+			BOOST_TEST(html.find("<section ", section + 1) == std::string::npos);
+			BOOST_TEST(html.find("<h1 ", section) < html.find("</section>", section));
+			const auto active = html.find("aria-current=\"page\"");
+			BOOST_REQUIRE(active != std::string::npos);
+			const auto link = std::string("href=\"") + page.path + "\" ";
+			BOOST_TEST(html.substr(active - link.size(), link.size()) == link);
+			BOOST_TEST(html.find("aria-current=\"page\"", active + 1) == std::string::npos);
+		}
+	}
+}
+
 BOOST_AUTO_TEST_CASE(administration_requires_enabled_administrator_and_revokes_sessions)
 {
 	Endpoint endpoint(true, false);
-	auto page = endpoint.Request("GET", "/admin/");
-	BOOST_TEST(page->status_code == "302 Found");
-	BOOST_TEST(page->header.find("Location")->second == "/admin/login");
+	for (const auto& page : AdminPages)
+	{
+		auto response = endpoint.Request("GET", page.path);
+		BOOST_TEST(response->status_code == "302 Found");
+		const auto location = response->header.find("Location");
+		BOOST_REQUIRE(location != response->header.end());
+		const auto expected = std::string_view(page.section) == "overview" ? std::string("/admin/login") :
+																																				std::string("/admin/login?page=") + page.section;
+		BOOST_TEST(location->second == expected);
+	}
+	auto entry = endpoint.Request("GET", "/admin");
+	BOOST_TEST(entry->status_code == "302 Found");
+	BOOST_TEST(entry->header.find("Location")->second == "/admin/");
 	BOOST_TEST(endpoint.Request("GET", "/admin/login")->content.string().find("autocomplete=\"current-password\"") != std::string::npos);
 	for (const auto* path : {"/admin/api/status", "/admin/api/configuration", "/admin/api/detectors", "/admin/api/journal", "/admin/api/reboot"})
 	{
@@ -158,6 +220,7 @@ BOOST_AUTO_TEST_CASE(administration_requires_enabled_administrator_and_revokes_s
 	BOOST_TEST(logout->status_code == "200 OK");
 	BOOST_TEST(logout->header.find("Set-Cookie")->second.find("Max-Age=0") != std::string::npos);
 	BOOST_TEST(endpoint.Request("GET", "/admin/api/status")->status_code == "401 Unauthorized");
+	BOOST_TEST(endpoint.Request("GET", "/admin/system")->status_code == "302 Found");
 }
 
 BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)

@@ -469,6 +469,8 @@
     finally { loading = false; finish(); }
   }
   el("detector-refresh").addEventListener("click", () => { if (mayLeave()) { editing = false; load(true); } });
+  window.addEventListener("beforeunload", (event) => { if (editing) { event.preventDefault(); event.returnValue = ""; } });
   draw(); load();
-  setInterval(() => load(), 5000);
+  const poll = setInterval(() => load(), 5000);
+  window.addEventListener("pagehide", () => clearInterval(poll));
 })();

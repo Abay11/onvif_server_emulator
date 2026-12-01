@@ -1,6 +1,6 @@
 # Detector administration
 
-Open `/admin/#detectors` on the existing ONVIF HTTP listener. The detector panel
+Open `/admin/detectors` on either enabled ONVIF HTTP/HTTPS listener. The detector page
 lists built-in detectors and rule-based analytics, displays current settings, and
 provides a uniform-color schematic frame with editable geometry overlays. It
 uses embedded HTML/CSS/JavaScript and the same C++ configuration and validation

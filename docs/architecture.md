@@ -114,9 +114,15 @@ context in `Server` handles simulated network delays in the Event service.
 
 ## Administration WebUI
 
-`Server::init()` registers the embedded WebUI at `/admin/` on the shared HTTP
-server. Its JSON API selects non-secret startup settings and reads current media
-profile associations from the manager's shared tree. The configuration editor
+`Server::init()` registers the embedded WebUI on the shared HTTP server used by
+both listeners. A fixed route table combines the shared HTML shell with one
+section fragment and its scripts. Overview is at `/admin/`. CMake embeds the
+shell, fragments, styles and scripts into the executable. Each page refreshes
+shared reachability and session status. Journal and detector polling end when
+the browser leaves their respective pages. Recording Storage loads on entry,
+and System owns the restart dialog and reconnection. The JSON API selects
+non-secret startup settings and reads current media profile associations from
+the manager's shared tree. The configuration editor
 validates complete JSON documents, checks media references and native metadata/analytics
 semantics, then persists before replacing the shared media tree. Other service files
 are saved for restart. Opaque revisions reject stale edits, and write errors have

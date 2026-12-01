@@ -9,7 +9,30 @@ needed. HTML, CSS and JavaScript are embedded into the executable at CMake
 configuration time and served locally without external fonts, scripts or CDNs.
 Rebuilding after an asset change automatically regenerates the embedded assets.
 
-The first version provides:
+## Pages
+
+Each sidebar link opens a separate page. Open a path directly, bookmark it, or
+use the browser's Back and Forward controls. Each page shows connection status
+and a Sign out control. Leaving a page with unsaved edits opens the browser's
+discard confirmation. Cancel to keep editing the current draft.
+
+| Page | Path |
+| --- | --- |
+| Overview | `/admin/` |
+| Configuration | `/admin/configuration` |
+| NVR Channels | `/admin/channels` |
+| Network configuration | `/admin/network` |
+| Users & authentication | `/admin/users` |
+| Recording Storage | `/admin/recordings` |
+| Detectors | `/admin/detectors` |
+| Event journal | `/admin/journal` |
+| System | `/admin/system` |
+
+Existing bookmarks such as `/admin/#network` open the corresponding page.
+Unknown fragments keep Overview open. If sign-in is required, the browser
+opens the bookmarked page after sign-in.
+
+The WebUI provides the following controls and status information.
 
 - Application reachability, process ID, uptime and automatic status refresh every
   five seconds while the tab is visible.
@@ -23,8 +46,8 @@ The first version provides:
 
 The Users & authentication section manages accounts and the saved ONVIF scheme,
 with the active scheme shown separately. Account and scheme changes require restart.
-The overview shows active settings; [configuration administration](CONFIGURATION_UI.md)
-supports media profile/configuration editing and validated JSON file saves.
+Overview shows reachability, network endpoints and device identity.
+See [configuration administration](CONFIGURATION_UI.md) for media profile editing and validated JSON file saves.
 The separate **Network configuration** sidebar section edits HTTP/HTTPS, addresses,
 advertised web protocol, ports, Discovery and PullPoint connections. Network changes
 require restart; active values remain separate from saved settings.
@@ -42,7 +65,9 @@ responding, rather than a health probe of every subsystem.
 
 ## Access and restart
 
-`/admin/` redirects unauthenticated browsers to `/admin/login`. Use the login
+Every page redirects unauthenticated browsers to `/admin/login` and returns
+them to the requested page after sign-in. Plain sign-in and unknown return
+destinations open Overview. Use the login
 and password of any enabled account with `type: "administrator"` in `users.config`.
 Operator, User, disabled accounts and incorrect credentials are rejected with the
 same generic sign-in error. This is mandatory even when SOAP authentication is
@@ -58,18 +83,18 @@ forwarding headers.
 The server retains at most 1024 unexpired sessions. At capacity, sign-in returns
 503 until sessions expire or users sign out.
 
-All registered page/API handlers check the session before executing. Public
-resources are the sign-in page/API and non-secret CSS/JavaScript assets. APIs
-return HTTP 401 with `AuthenticationRequired` when a session is missing or expired;
-client code returns to sign-in. No credentials or session tokens are stored in
-localStorage or sessionStorage. POST `/admin/api/logout` with
+Page and application API handlers check the session before executing. The
+`/admin` redirect, sign-in page and sign-in API are public entry points. APIs
+return HTTP 401 with `AuthenticationRequired` when a session is missing or expired.
+The browser opens sign-in and carries the current page along as the return destination.
+No credentials or session tokens are stored in localStorage or sessionStorage. POST `/admin/api/logout` with
 `X-ONVIF-Admin: logout` revokes the session and clears its cookie. Login/logout and
 all existing writes retain same-origin checks. An administrator can edit
 `users.config` through the existing editor; saved account changes take effect for
 both SOAP and WebUI on restart. Ensure an enabled administrator remains available;
 if none remain, restore one in `users.config` outside the WebUI and restart.
 
-Restart uses the same callback and pending guard as ONVIF
+Open System at `/admin/system` and confirm **Restart application**. This uses the same callback and pending guard as ONVIF
 [`SystemReboot`](SYSTEM_REBOOT.md). The response is written before the callback
 executes. This restarts the application inside its container, preserving its PID,
 arguments and environment. Streams and subscriptions disconnect. Invalid edited
@@ -92,7 +117,7 @@ These are emulator administration endpoints, separate from the ONVIF contract.
 
 | Request | Response |
 | --- | --- |
-| `GET /admin/` | HTML for an administrator session; otherwise redirect to `/admin/login` |
+| GET on a page path above | HTML for an administrator session or a redirect to sign-in |
 | `GET /admin/login` | Public sign-in form |
 | `POST /admin/api/login` | Verify administrator credentials and create a browser session |
 | `POST /admin/api/logout` | Revoke the session and clear its cookie |
@@ -131,9 +156,15 @@ missing/invalid confirmation receives 400; an unavailable reboot callback receiv
 
 ## Implementation and validation
 
-`web/AdminUi.cpp` registers the routes during `Server::init()`, after subsystem
-initialization. `web/index.html`, `app.css` and `app.js` are embedded through
-`web/Assets.h.in`. `utility/ApplicationReboot.*` shares response completion and
+`web/AdminUi.cpp` registers exact page routes during `Server::init()`, after subsystem
+initialization. It renders the shared `web/shell.html` with the matching fragment
+from `web/pages/`, the sidebar, and the scripts for that page. CMake embeds these
+assets through `web/Assets.h.in` and tracks them as configuration inputs.
+Every page refreshes shared status while visible. Recording Storage loads its
+controls on entry and after a recording action. Journal and detector polling
+run only on their respective pages and stop on departure. System owns the
+restart confirmation and reconnection.
+`utility/ApplicationReboot.*` shares response completion and
 restart suppression between the SOAP handler and administration API. Status and
 profile mutations use the same HTTP event loop (the existing single-worker
 configuration).
@@ -157,8 +188,8 @@ PID with a new instance, and continued SOAP restart support. With
 CTest includes administration HTTP tests, live profile updates, startup settings
 versus edited files, missing callback handling and the shared pending flag.
 
-For browser acceptance, check desktop and narrow layouts, keyboard navigation,
-dialog cancellation/confirmation, offline status and reconnect after restart.
+Chromium checks cover desktop and narrow layouts, keyboard navigation, browser
+history, scoped polling, dialog cancellation and confirmation, and sign-in after restart.
 A process without a reboot callback should display a disabled restart button.
 The Linux checks do not replace the [Windows/VMS acceptance checks](WSL2.md).
 
@@ -256,7 +287,7 @@ pause/resume, filter changes, reconnect, missing-history notices and layout.
 
 ## Detector panel
 
-Open `/admin/#detectors` for built-in detector settings, the rule-based hierarchy,
+Open `/admin/detectors` for built-in detector settings, the rule-based hierarchy,
 uniform-frame geometry previews, vertex editing, enable switches and rule CRUD.
 See [Detector administration](DETECTORS_UI.md) for API, coordinates, persistence
 and runtime pause semantics. Rules and detector/type settings persist; rule engine
@@ -274,9 +305,11 @@ for runtime packaging, HTTP 422/503 details and tests.
 
 ## Sign-in validation
 
-`python3 unit_tests/web_login_browser.py --binary build/main` checks desktop/mobile
-layout in Chromium, both administrator accounts, incorrect/disabled/non-admin
-credentials, HttpOnly cookies, replay after logout and sign-in after restart.
+`python3 unit_tests/web_login_browser.py --binary build/main` checks page
+navigation and layout, legacy bookmarks, return destinations, administrator
+accounts, access rejection, HttpOnly cookies, replay after logout and sign-in
+after restart. Run `python3 unit_tests/https_smoke.py --browser` to exercise
+sign-in from a protected HTTPS link and the Network editor.
 Screenshots default to `/tmp/web-login-preview`. `admin_ui_tests.cpp` covers
 page/API guards before mutations, same-origin login/logout, session rotation and
 expiry with an injected clock. Existing Python WebUI checks use `admin_session.py`

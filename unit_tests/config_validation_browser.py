@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Optional Chromium/Selenium check for save validation modals and retained drafts."""
-from admin_session import browser_login
+from admin_session import browser_login, navigate_sidebar
 import argparse
 import json
 import os
@@ -14,7 +14,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
-from config_validation_smoke import request, wait
+from config_validation_smoke import wait
 
 
 def main():
@@ -26,18 +26,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix="config-modal-") as directory:
         configs = Path(directory) / "configs"
         shutil.copytree(root / "server_configs", configs)
-        target = configs / "media_profiles.config"
-        config = json.loads(target.read_text())
+        target = configs / "channels.config"
+        original = target.read_bytes()
+        config = json.loads(original)
         config["TypoSetting"] = "never-echo-this-secret"
-        target.write_text(json.dumps(config))
-        before = target.read_bytes()
+        invalid = json.dumps(config).encode()
         env = dict(os.environ, ONVIF_ADVERTISED_IPV4="127.0.0.1", ONVIF_DISCOVERY_INTERFACE_IPV4="127.0.0.1")
         with (Path(directory) / "server.log").open("w+") as log:
             process = subprocess.Popen([str(args.binary.resolve()), str(configs)], env=env,
                                        stdout=log, stderr=subprocess.STDOUT)
             browser = None
             try:
-                state = wait(process)
+                wait(process)
+                # Startup validates the topology. Introduce the invalid disk setting
+                # afterward so a detector rule save exercises the write gate.
+                target.write_bytes(invalid)
                 options = webdriver.ChromeOptions()
                 for option in ("--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking", "--window-size=1440,1000"):
                     options.add_argument(option)
@@ -45,7 +48,7 @@ def main():
                 ready = WebDriverWait(browser, 20)
                 browser.execute_cdp_cmd("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
                 browser_login(browser)
-                browser.get("http://127.0.0.1:8080/admin/#detectors")
+                browser.get("http://127.0.0.1:8080/admin/detectors")
                 ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#detector-catalog details")) == 6)
                 family = browser.find_elements(By.CSS_SELECTOR, "#detector-catalog details")[0]
                 family.find_element(By.TAG_NAME, "summary").click()
@@ -56,9 +59,9 @@ def main():
                 browser.find_element(By.CSS_SELECTOR, "#detector-settings button[type='submit']").click()
                 ready.until(lambda driver: driver.find_element(By.ID, "config-error-dialog").get_property("open"))
                 popup = browser.find_element(By.ID, "config-error-dialog")
-                assert "media_profiles.config" in popup.text and "TypoSetting" in popup.text
+                assert "channels.config" in popup.text and "TypoSetting" in popup.text
                 assert "never-echo-this-secret" not in popup.text
-                assert target.read_bytes() == before
+                assert target.read_bytes() == invalid
                 if args.screenshot:
                     browser.save_screenshot(str(args.screenshot))
                 popup.find_element(By.TAG_NAME, "button").click()
@@ -71,26 +74,28 @@ def main():
                 browser.switch_to.active_element.send_keys("\ue00c")  # Escape dismisses the native dialog.
                 ready.until(lambda driver: not driver.find_element(By.ID, "config-error-dialog").get_property("open"))
                 name.send_keys("Popup browser test")
-                del config["TypoSetting"]
-                target.write_text(json.dumps(config))
-                request("/admin/api/reboot", {"confirm": True}, expected=202, marker="reboot")
-                wait(process, state["instance_id"])
-                # Restart invalidates the browser session; sign in and re-enter the test draft.
-                browser_login(browser)
-                browser.get("http://127.0.0.1:8080/admin/#detectors")
-                ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#detector-catalog details")) == 6)
-                family = browser.find_elements(By.CSS_SELECTOR, "#detector-catalog details")[0]
-                family.find_element(By.TAG_NAME, "summary").click()
-                next(button for button in family.find_elements(By.TAG_NAME, "button") if button.text == "Create rule").click()
-                name = ready.until(lambda driver: driver.find_element(By.CSS_SELECTOR, "#detector-settings input[data-validation-path='Name']"))
-                name.clear(); name.send_keys("Popup browser test")
+                target.write_bytes(original)
                 browser.find_element(By.CSS_SELECTOR, "#detector-settings button[type='submit']").click()
-                ready.until(lambda _: any(rule["Name"] == "Popup browser test"
-                                          for rule in json.loads(target.read_text())["Analytics"][0]["rules"]))
                 ready.until(lambda driver: "Detector settings updated." in driver.find_element(By.ID, "detector-message").text)
+                analytics = json.loads(target.read_bytes())["channels"][0]["media"]["Analytics"]
+                assert any(rule["Name"] == "Popup browser test" for rule in analytics[0]["rules"])
                 assert not browser.find_element(By.ID, "config-error-dialog").get_property("open")
+                saved = target.read_bytes()
+                coordinate = "#detector-settings .detector-point input"
+                point = browser.find_element(By.CSS_SELECTOR, coordinate)
+                saved_value = point.get_property("value")
+                point.clear()
+                point.send_keys("17")
+                assert "Unsaved changes" in browser.find_element(By.ID, "detector-message").text
+                navigate_sidebar(browser, "journal", accept=True)
+                ready.until(lambda driver: driver.current_url.endswith("/admin/journal"))
+                assert target.read_bytes() == saved
+                browser.back()
+                rule = '//*[@id="detector-catalog"]//button[normalize-space()="Popup browser test"]'
+                ready.until(lambda driver: driver.find_element(By.XPATH, rule)).click()
+                assert browser.find_element(By.CSS_SELECTOR, coordinate).get_property("value") == saved_value
                 print("PASS Chromium: save opens schema error modal, no value leakage, draft retained, local validation modal, "
-                      "Escape/close, and successful save after correction")
+                      "Escape/close, corrected save and confirmed draft discard on navigation")
             except BaseException:
                 if browser and args.screenshot:
                     browser.save_screenshot(str(args.screenshot))

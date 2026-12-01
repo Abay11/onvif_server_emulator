@@ -1,7 +1,8 @@
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
-  let files = [], busy = false, dirty = false;
+  let files = [], busy = false, schemeDirty = false, accountDirty = false;
+  const dirty = () => schemeDirty || accountDirty;
   const entry = (name) => files.find((file) => file.name === name);
   const documentFor = (name) => JSON.parse(entry(name).document);
   function node(tag, text) {
@@ -17,7 +18,7 @@
     element.addEventListener("click", action); return element;
   }
   function render() {
-    $("authentication-scheme").value = documentFor("common.config").authentication;
+    if (!schemeDirty) $("authentication-scheme").value = documentFor("common.config").authentication;
     const accounts = documentFor("users.config");
     $("users-body").replaceChildren();
     for (const [index, user] of accounts.users.entries()) {
@@ -44,7 +45,7 @@
     const result = await response.json(); files = result.files; render(); $("users-workspace").inert = false;
     if (result.restart_required) message("Saved configuration requires an application restart. Accounts and authentication still use the values loaded at startup.");
   }
-  async function save(name, document) {
+  async function save(name, document, creating = false) {
     if (busy) return;
     busy = true; $("users-workspace").inert = true; $("users-refresh").disabled = true;
     try {
@@ -58,11 +59,13 @@
         message([result.message || result.error, ...(result.validation_errors || []).map((issue) => `${issue.path}: ${issue.message}`)].join(" "), true);
         return;
       }
-      dirty = false;
-      if (name === "users.config") $("user-create").reset();
+      if (name === "common.config") schemeDirty = false;
+      if (creating) {
+        accountDirty = false;
+        $("user-create").reset();
+      }
       await load();
       message("Saved. Restart the application in System to apply account and authentication changes. Restart signs out all browser sessions.");
-      window.dispatchEvent(new Event("admin-configuration-saved"));
     } catch (error) { message(`Save could not be confirmed: ${error.message}. Reload to inspect saved values before retrying.`, true); }
     finally { busy = false; $("users-workspace").inert = false; $("users-refresh").disabled = false; }
   }
@@ -73,14 +76,20 @@
     event.preventDefault(); const next = documentFor("users.config"), login = $("user-login").value;
     if (next.users.some((user) => user.login === login)) { message("This login already exists.", true); return; }
     next.users.push({login, password: $("user-password").value, type: $("user-role").value, enabled: $("user-enabled").checked});
-    save("users.config", next);
+    save("users.config", next, true);
   });
-  $("users-workspace").addEventListener("input", () => { dirty = true; });
+  $("authentication-form").addEventListener("input", () => { schemeDirty = true; });
+  $("user-create").addEventListener("input", () => { accountDirty = true; });
   $("users-refresh").addEventListener("click", async () => {
-    if (busy || (dirty && !window.confirm("Discard unsaved user and authentication changes?"))) return;
-    try { await load(); dirty = false; $("user-create").reset(); } catch (error) { message(`Users unavailable: ${error.message}`, true); }
+    if (busy || (dirty() && !window.confirm("Discard unsaved user and authentication changes?"))) return;
+    try {
+      await load();
+      schemeDirty = accountDirty = false;
+      $("authentication-scheme").value = documentFor("common.config").authentication;
+      $("user-create").reset();
+    } catch (error) { message(`Users unavailable: ${error.message}`, true); }
   });
-  window.addEventListener("beforeunload", (event) => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
+  window.addEventListener("beforeunload", (event) => { if (dirty()) { event.preventDefault(); event.returnValue = ""; } });
   $("users-workspace").inert = true;
   load().catch((error) => { message(`Users unavailable: ${error.message}`, true); $("users-workspace").inert = true; });
 })();

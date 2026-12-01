@@ -229,24 +229,32 @@ target_compile_definitions(onvif_server PRIVATE
 
 # Embed the UI so native and container builds need no extra runtime asset mount.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/login.html"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/login.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/session.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/app.css"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/app.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/journal.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/detectors.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js")
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html" ADMIN_HTML)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html" ADMIN_SHELL)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/login.html" LOGIN_HTML)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/login.js" LOGIN_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/session.js" SESSION_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/app.css" ADMIN_CSS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/app.js" ADMIN_JS)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/journal.js" JOURNAL_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/detectors.js" DETECTORS_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js" CONFIGURATION_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js" USERS_JS)
+foreach(page overview configuration channels network users recordings detectors journal system)
+    set(fragment "${CMAKE_CURRENT_SOURCE_DIR}/web/pages/${page}.html")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fragment}")
+    string(TOUPPER "${page}" page_name)
+    file(READ "${fragment}" "ADMIN_PAGE_${page_name}")
+endforeach()
 configure_file(web/Assets.h.in generated/AdminAssets.h @ONLY)
 target_include_directories(onvif_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 

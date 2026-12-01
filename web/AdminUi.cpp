@@ -33,6 +33,63 @@ using Status = SimpleWeb::StatusCode;
 using Response = std::shared_ptr<HttpServer::Response>;
 using Request = std::shared_ptr<HttpServer::Request>;
 
+struct Page
+{
+	std::string_view path;
+	std::string_view label;
+	std::string_view icon;
+	std::string_view content;
+	std::string_view script = {};
+
+	std::string_view Id() const
+	{
+		const auto slug = path.substr(std::string_view("/admin/").size());
+		return slug.empty() ? "overview" : slug;
+	}
+};
+
+constexpr Page Pages[] = {
+	{"/admin/", "Overview", "▦", admin_assets::page::Overview},
+	{"/admin/configuration", "Configuration", "≡", admin_assets::page::Configuration, "configuration.js"},
+	{"/admin/channels", "NVR Channels", "⊞", admin_assets::page::Channels, "configuration.js"},
+	{"/admin/network", "Network configuration", "⌘", admin_assets::page::Network, "configuration.js"},
+	{"/admin/users", "Users &amp; authentication", "♙", admin_assets::page::Users, "users.js"},
+	{"/admin/recordings", "Recording Storage", "▣", admin_assets::page::Recordings, "configuration.js"},
+	{"/admin/detectors", "Detectors", "◇", admin_assets::page::Detectors, "detectors.js"},
+	{"/admin/journal", "Event journal", "☷", admin_assets::page::Journal, "journal.js"},
+	{"/admin/system", "System", "⏻", admin_assets::page::System},
+};
+
+std::string RenderPage(const Page& selected)
+{
+	std::ostringstream navigation, scripts;
+	for (const auto& page : Pages)
+	{
+		navigation << "      <a class=\"nav-link\" href=\"" << page.path << '"';
+		if (&page == &selected)
+			navigation << " aria-current=\"page\"";
+		navigation << "><span aria-hidden=\"true\">" << page.icon << "</span> " << page.label << "</a>\n";
+	}
+	if (!selected.script.empty())
+		scripts << "  <script src=\"/admin/" << selected.script << "\" defer></script>\n";
+	std::string html(admin_assets::Shell);
+	for (const auto& [placeholder, value] :
+			{std::pair{"%TITLE%", std::string(selected.label)}, {"%NAVIGATION%", navigation.str()},
+			 {"%SCRIPTS%", scripts.str()}, {"%CONTENT%", std::string(selected.content)}})
+		html.replace(html.find(placeholder), std::char_traits<char>::length(placeholder), value);
+	return html;
+}
+
+std::string RenderNavigationScript()
+{
+	std::ostringstream script;
+	script << "\"use strict\";\nconst adminPages = new Map([\n";
+	for (const auto& page : Pages)
+		script << "  [\"" << page.Id() << "\", \"" << page.path << "\"],\n";
+	script << "]);\n";
+	return script.str();
+}
+
 SimpleWeb::CaseInsensitiveMultimap Headers(const std::string& content_type)
 {
 	return {{"Content-Type", content_type},
@@ -307,15 +364,25 @@ void RegisterAdminUi(IOnvifServer& server)
 			response->write(Status::success_ok, std::string(contents), Headers(type));
 		};
 	};
-	asset("^/admin/$", admin_assets::Html, "text/html; charset=utf-8");
+	for (const auto& page : Pages)
+		http->resource["^" + std::string(page.path) + "$"]["GET"] =
+				[html = RenderPage(page), cfg](Response response, Request request) {
+					cfg->journal->Client("WebUI", request->remote_endpoint().address().to_string(), "administrator");
+					response->write(Status::success_ok, html, Headers("text/html; charset=utf-8"));
+				};
 	asset(R"(^/admin/app\.css$)", admin_assets::Css, "text/css; charset=utf-8");
 	asset(R"(^/admin/app\.js$)", admin_assets::Js, "text/javascript; charset=utf-8");
+	asset(R"(^/admin/journal\.js$)", admin_assets::Journal, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/detectors\.js$)", admin_assets::Detectors, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/configuration\.js$)", admin_assets::Configuration, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/users\.js$)", admin_assets::Users, "text/javascript; charset=utf-8");
 	asset("^/admin/login/?$", admin_assets::Login, "text/html; charset=utf-8");
 	asset(R"(^/admin/login\.js$)", admin_assets::LoginJs, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/session\.js$)", admin_assets::SessionJs, "text/javascript; charset=utf-8");
+	http->resource[R"(^/admin/navigation\.js$)"]["GET"] =
+			[script = RenderNavigationScript()](Response response, Request) {
+				response->write(Status::success_ok, script, Headers("text/javascript; charset=utf-8"));
+			};
 	http->resource["^/admin/api/login$"]["POST"] = [authentication](Response response, Request request) {
 		if (!SameOrigin(request, "login"))
 		{
@@ -643,12 +710,14 @@ void RegisterAdminUi(IOnvifServer& server)
 	for (auto& [resource, methods] : http->resource)
 	{
 		const auto& path = resource.str;
-		if (!path.starts_with("^/admin") || path == "^/admin/login/?$" || path == "^/admin/api/login$" ||
+		if (!path.starts_with("^/admin") || path == "^/admin$" || path == "^/admin/login/?$" ||
+				path == "^/admin/api/login$" || path == R"(^/admin/navigation\.js$)" ||
 				path == R"(^/admin/app\.css$)" || path == R"(^/admin/login\.js$)" || path == R"(^/admin/session\.js$)" ||
-				path == R"(^/admin/app\.js$)" || path == R"(^/admin/detectors\.js$)" || path == R"(^/admin/configuration\.js$)")
+				path == R"(^/admin/app\.js$)" || path == R"(^/admin/journal\.js$)" ||
+				path == R"(^/admin/detectors\.js$)" || path == R"(^/admin/configuration\.js$)")
 			continue;
 		for (auto& [method, handler] : methods)
-			handler = [handler, authentication, cfg, api = path.starts_with("^/admin/api/")](Response response,
+			handler = [handler, authentication, api = path.starts_with("^/admin/api/")](Response response,
 																																											 Request request) {
 				if (authentication->Username(SessionToken(request)).empty())
 				{
@@ -657,13 +726,19 @@ void RegisterAdminUi(IOnvifServer& server)
 					else
 					{
 						auto headers = Headers("text/plain; charset=utf-8");
-						headers.emplace("Location", "/admin/login");
+						std::string login = "/admin/login";
+						for (const auto& page : Pages)
+							if (page.path == request->path && page.path != "/admin/")
+							{
+								login += "?page=";
+								login += page.Id();
+								break;
+							}
+						headers.emplace("Location", std::move(login));
 						response->write(Status::redirection_found, "", headers);
 					}
 					return;
 				}
-				if (request->path == "/admin/")
-					cfg->journal->Client("WebUI", request->remote_endpoint().address().to_string(), "administrator");
 				handler(response, request);
 			};
 	}

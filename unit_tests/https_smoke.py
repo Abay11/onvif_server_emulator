@@ -260,13 +260,15 @@ def browser_check():
         options.add_argument(arg)
     with webdriver.Chrome(service=Service('/usr/bin/chromedriver'), options=options) as driver:
         driver.execute_cdp_cmd('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
-        driver.get('https://127.0.0.1:8443/admin/login')
+        driver.get('https://127.0.0.1:8443/admin/network')
+        assert driver.current_url == 'https://127.0.0.1:8443/admin/login?page=network'
         driver.find_element(By.ID, 'login-username').send_keys('a')
         driver.find_element(By.ID, 'login-password').send_keys('a1')
         driver.find_element(By.ID, 'login-submit').click()
         ready = WebDriverWait(driver, 15)
-        ready.until(lambda d: d.current_url.endswith('/admin/'))
-        driver.find_element(By.CSS_SELECTOR, '.nav-link[href="#network"]').click()
+        ready.until(lambda d: d.current_url == 'https://127.0.0.1:8443/admin/network')
+        assert driver.get_cookie('onvif_admin_session')['secure']
+        assert driver.find_element(By.CSS_SELECTOR, '.nav-link[aria-current="page"]').get_attribute('href') == driver.current_url
         ready.until(lambda d: d.find_element(By.ID, 'network-title').is_displayed())
         ready.until(lambda d: not d.find_element(By.ID, 'network-workspace').get_property('inert'))
         assert not any(item.text == 'HTTP / HTTPS connections' for item in driver.find_elements(By.CSS_SELECTOR, '#configuration-catalog button'))
@@ -282,7 +284,7 @@ def browser_check():
         assert 'restart' in driver.find_element(By.ID, 'network-restart').text.lower()
         assert Select(driver.find_element(By.CSS_SELECTOR, '[data-network-path="advertised.web_scheme"]')).first_selected_option.get_attribute('value') == 'https'
         assert driver.find_element(By.CSS_SELECTOR, '[data-network-path="addresses.https_port"]').get_attribute('value') == '9443'
-        print('PASS HTTPS browser: Network configuration navigation, advertised HTTPS selection, port save, restart notice')
+        print('PASS HTTPS browser: protected deep-link return, Secure session, advertised HTTPS selection, port save, restart notice')
 
 
 def main():

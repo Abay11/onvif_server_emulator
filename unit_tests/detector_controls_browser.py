@@ -42,9 +42,10 @@ def main():
                 ready = WebDriverWait(browser, 20)
                 browser.execute_cdp_cmd("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
                 browser_login(browser)
-                browser.get("http://127.0.0.1:8080/admin/#detectors")
+                browser.get("http://127.0.0.1:8080/admin/detectors")
                 ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#detector-catalog details")) == 6)
                 assert not browser.find_elements(By.CSS_SELECTOR, "#detector-catalog input[type=checkbox]")
+                source = browser.find_element(By.ID, "detector-channel").get_property("value")
 
                 def motion():
                     return browser.find_element(By.CSS_SELECTOR, '#detector-catalog button[aria-label^="Motion Alarm:"]')
@@ -74,13 +75,14 @@ def main():
                 timeout.send_keys("7")
                 assert not manual().is_enabled()  # Prevent execution using unsaved settings.
                 save()
-                assert json.loads(target.read_text())["MotionAlarm"]["EventGenerationTimeout"] == "7"
+                saved = json.loads(target.read_text())["ChannelDetectors"][source]["MotionAlarm"]
+                assert int(saved["EventGenerationTimeout"]) == 7
                 assert manual().is_enabled()
                 setting("Enabled").click()
                 save()
                 assert "detector-disabled" in motion().get_attribute("class")
                 assert not manual().is_enabled()
-                request("/admin/api/detectors", {"action": "manual", "id": "MotionAlarm"}, expected=409)
+                request("/admin/api/detectors", {"action": "manual", "id": "MotionAlarm", "source": source}, expected=409)
                 setting("Enabled").click()
                 save()
                 assert "detector-enabled" in motion().get_attribute("class")

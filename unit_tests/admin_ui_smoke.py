@@ -76,6 +76,7 @@ def main():
         set_credentials("a", "admin-secret-must-not-leak")
         users_file.write_text(json.dumps(users))
         common["advertised"]["ipv4"] = "192.0.2.123"
+        common["authentication"] = "none"
         common_file.write_text(json.dumps(common))
         device_file = configs / "device.config"
         device = json.loads(device_file.read_text())

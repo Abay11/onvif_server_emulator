@@ -1,0 +1,13 @@
+      <section id="configuration" aria-labelledby="configuration-title">
+        <div class="section-heading"><div><h1 id="configuration-title">Configuration</h1><p>Manage media profiles, ONVIF configurations and application settings.</p></div><button id="configuration-refresh" class="button secondary" type="button">Reload configuration</button></div>
+        <p id="configuration-message" class="notice" role="status" aria-live="polite" hidden></p>
+        <p id="configuration-restart" class="notice" role="status" hidden></p>
+        <div id="configuration-workspace" class="detector-layout">
+          <aside id="configuration-catalog" class="panel detector-catalog" aria-label="Configuration catalog"><p>Loading configuration…</p></aside>
+          <article class="panel"><div class="panel-heading"><h3 id="configuration-selected">Select a configuration</h3></div><div id="configuration-editor" class="detector-settings"><p>Select a profile, configuration or file.</p></div></article>
+        </div>
+        <h3>Active settings from this application run</h3>
+        <div class="panel config-panel" id="settings"><p class="loading">Loading application settings…</p></div>
+        <article class="panel table-panel"><div class="panel-heading"><h2>Media profiles</h2><span class="tag">Current associations</span></div><div class="table-scroll"><table><caption class="sr-only">Current media profile configuration associations</caption><thead><tr><th>Profile</th><th>Video encoder</th><th>Audio encoder</th><th>Metadata</th></tr></thead><tbody id="profiles-body"><tr><td colspan="4">Loading profiles…</td></tr></tbody></table></div><p class="table-note">Profile associations describe configuration; some streaming parameters are fixed by the emulator.</p></article>
+        <article class="panel table-panel"><div class="panel-heading"><h2>ONVIF services</h2><span class="tag">Configured endpoints</span></div><div class="table-scroll"><table><caption class="sr-only">Configured ONVIF services and advertisement settings</caption><thead><tr><th>Service</th><th>Endpoint</th><th>Discovery listing</th></tr></thead><tbody id="services-body"><tr><td colspan="3">Loading services…</td></tr></tbody></table></div></article>
+      </section>

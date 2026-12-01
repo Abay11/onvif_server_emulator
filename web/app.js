@@ -69,11 +69,8 @@
     return `${minutes}m ${seconds % 60}s`;
   }
 
-  function render(data) {
-    current = data;
-    const settings = data.settings;
-    byId("authentication-active").textContent = `Active scheme: ${settings.application.onvif_authentication}`;
-    const profiles = data.profiles;
+  function renderOverview(data) {
+    const {settings, profiles} = data;
     byId("uptime").textContent = uptime(data.uptime_seconds);
     byId("process").textContent = `Process ${data.pid} · Current run`;
     const listeners = [];
@@ -83,13 +80,6 @@
     byId("http-bind").textContent = `${settings.network.bind_ipv4} · ${listeners.map(([name]) => name).join(" + ")}`;
     byId("profile-count").textContent = profiles.length;
     byId("metadata-status").textContent = `Metadata transport ${settings.media.metadata_enabled === "true" ? "enabled" : "disabled"}`;
-    byId("last-update").textContent = `Updated ${new Date().toLocaleTimeString()}`;
-    restartButton.disabled = busy || !data.reboot_available || data.reboot_pending;
-    restartButton.title = data.reboot_available ? "" : "Restart is unavailable in this application";
-    connection(busy || data.reboot_pending ? "Restarting" : "Online", busy || data.reboot_pending ? "connecting" : "online");
-    const signature = JSON.stringify([settings, profiles]);
-    if (signature === configSignature) return;
-    configSignature = signature;
     list(byId("network-summary"), [
       ["service_endpoint", settings.network.service_endpoint], ["http_endpoint", settings.network.http_endpoint], ["https_endpoint", settings.network.https_endpoint],
       ["rtsp_endpoint", settings.network.rtsp_endpoint],
@@ -97,20 +87,25 @@
       ["RTP / RTCP ports", `${settings.network.rtp_port_min}–${settings.network.rtp_port_max}`]
     ]);
     list(byId("device-summary"), Object.entries(settings.device));
-    const container = byId("settings");
-    const opened = new Set([...document.querySelectorAll("#settings details[open], #network-active-settings details[open]")].map((entry) => entry.dataset.section));
+  }
+
+  function renderSettings(container, settings, keys) {
+    const opened = new Set([...container.querySelectorAll("details[open]")].map((entry) => entry.dataset.section));
     const firstRender = !container.querySelector("details");
     container.replaceChildren();
-    byId("network-active-settings").replaceChildren();
-    for (const key of ["application", "network", "discovery", "events", "media", "simulation"]) {
+    for (const key of keys) {
       const details = node("details");
       details.dataset.section = key;
       details.open = opened.has(key) || (firstRender && key === "application");
       const values = node("dl", undefined, "key-values");
       list(values, Object.entries(settings[key]).filter(([name]) => name !== "onvif_authentication"));
       details.append(node("summary", labels[key]), values);
-      (["network", "discovery", "events"].includes(key) ? byId("network-active-settings") : container).append(details);
+      container.append(details);
     }
+  }
+
+  function renderConfiguration({profiles, settings}) {
+    renderSettings(byId("settings"), settings, ["application", "media", "simulation"]);
     const profileBody = byId("profiles-body");
     profileBody.replaceChildren();
     const profileGroups = new Map();
@@ -153,6 +148,23 @@
     }
   }
 
+  function render(data) {
+    current = data;
+    byId("last-update").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    if (restartButton) {
+      restartButton.disabled = busy || !data.reboot_available || data.reboot_pending;
+      restartButton.title = data.reboot_available ? "" : "Restart is unavailable in this application";
+    }
+    connection(busy || data.reboot_pending ? "Restarting" : "Online", busy || data.reboot_pending ? "connecting" : "online");
+    if (byId("overview")) renderOverview(data);
+    const signature = JSON.stringify([data.settings, data.profiles]);
+    if (signature === configSignature) return;
+    configSignature = signature;
+    if (byId("configuration")) renderConfiguration(data);
+    if (byId("network")) renderSettings(byId("network-active-settings"), data.settings, ["network", "discovery", "events"]);
+    if (byId("users")) byId("authentication-active").textContent = `Active scheme: ${data.settings.application.onvif_authentication}`;
+  }
+
   async function getStatus() {
     const response = await window.adminFetch("/admin/api/status", {cache: "no-store", signal: AbortSignal.timeout(4000)});
     if (!response.ok) throw new Error(`Status request failed (HTTP ${response.status}).`);
@@ -162,7 +174,7 @@
   async function refresh(manual = false) {
     if (busy || refreshing) return;
     refreshing = true;
-    refreshButton.disabled = true;
+    if (refreshButton) refreshButton.disabled = true;
     try {
       render(await getStatus());
       if (manual || statusError) notify("");
@@ -170,11 +182,11 @@
     } catch (error) {
       statusError = true;
       connection("Offline", "offline");
-      restartButton.disabled = true;
+      if (restartButton) restartButton.disabled = true;
       notify(`Application status is unavailable. ${error.message} Displayed settings may be out of date.`, "error");
     } finally {
       refreshing = false;
-      refreshButton.disabled = busy;
+      if (refreshButton) refreshButton.disabled = busy;
     }
   }
 
@@ -183,7 +195,6 @@
     busy = true;
     const previousInstance = current.instance_id;
     restartButton.disabled = true;
-    refreshButton.disabled = true;
     restartButton.textContent = "Restarting…";
     connection("Restarting", "connecting");
     notify("Restarting the application. Waiting for it to reconnect…");
@@ -220,133 +231,17 @@
     } finally {
       busy = false;
       restartButton.textContent = "Restart application";
-      refreshButton.disabled = false;
       await refresh();
     }
   }
 
-  // Each view owns a cursor. Filtering and pausing never consume the server's
-  // history or interfere with other browsers and ONVIF consumers.
-  let journalCursor = 0;
-  let journalInstance = null;
-  let journalPaused = false;
-  let journalGeneration = 0;
-  let journalTimer;
-  let journalRequest = null;
-  let journalRows = [];
-  let journalDropped = 0;
-  let journalFilter = {category: "", level: "", q: ""};
-
-  function drawJournal() {
-    const body = byId("journal-body");
-    body.replaceChildren();
-    for (const entry of journalRows) {
-      const row = node("tr");
-      const time = node("td", new Date(entry.time).toLocaleString(), "journal-time");
-      time.title = entry.time;
-      const type = node("td");
-      type.append(node("span", entry.level, `badge journal-${entry.level}`), node("span", entry.category, "subline"));
-      row.append(time, type, node("td", entry.source, "journal-source mono"), node("td", entry.message, "journal-message"));
-      body.append(row);
-    }
-    if (!journalRows.length) {
-      const row = node("tr");
-      const empty = node("td", "No matching events in the retained history.");
-      empty.colSpan = 4;
-      row.append(empty);
-      body.append(row);
-    }
-    byId("journal-gap").hidden = !journalDropped;
-    byId("journal-gap").textContent = `${journalDropped} earlier events are no longer in the server buffer. History is incomplete.`;
-  }
-
-  async function updateJournal() {
-    clearTimeout(journalTimer);
-    if (journalPaused || document.hidden) {
-      journalTimer = setTimeout(updateJournal, 1000);
-      return;
-    }
-    const generation = journalGeneration;
-    const controller = new AbortController();
-    journalRequest = controller;
-    const timeout = setTimeout(() => controller.abort(), 5000);
-    let delay = 1000;
-    try {
-      const query = new URLSearchParams({...journalFilter, after: String(journalCursor), limit: "100"});
-      const response = await window.adminFetch(`/admin/api/journal?${query}`, {cache: "no-store", signal: controller.signal});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const batch = await response.json();
-      if (generation !== journalGeneration) return;
-      if (journalInstance && journalInstance !== batch.instance_id) {
-        journalInstance = batch.instance_id;
-        journalCursor = 0;
-        journalRows = [];
-        journalDropped = 0;
-        drawJournal();
-        byId("journal-state").textContent = "Application restarted. Loading the new journal…";
-        delay = 0;
-      } else {
-        journalInstance = batch.instance_id;
-        if (batch.reset) { journalRows = []; journalDropped = 0; }
-        journalCursor = batch.cursor;
-        journalDropped += batch.dropped;
-        // Keep browser memory and DOM bounded independently of server retention.
-        journalRows = [...batch.entries].reverse().concat(journalRows).slice(0, 500);
-        drawJournal();
-        byId("journal-state").textContent = `${batch.has_more ? "Catching up" : "Live"} · ${journalRows.length} most recent matching events shown · Updated ${new Date().toLocaleTimeString()}`;
-        delay = batch.has_more ? 100 : 1000;
-      }
-    } catch (error) {
-      if (generation === journalGeneration && !journalPaused) {
-        byId("journal-state").textContent = `Journal disconnected (${error.message}). Retrying without advancing the cursor…`;
-        delay = 3000;
-      }
-    } finally {
-      clearTimeout(timeout);
-      if (journalRequest === controller) journalRequest = null;
-      if (generation === journalGeneration) journalTimer = setTimeout(updateJournal, delay);
-    }
-  }
-
-  byId("journal-filters").addEventListener("submit", (event) => {
-    event.preventDefault();
-    journalFilter = {category: byId("journal-category").value, level: byId("journal-level").value, q: byId("journal-search").value};
-    ++journalGeneration;
-    journalRequest?.abort();
-    journalCursor = 0;
-    journalRows = [];
-    journalDropped = 0;
-    byId("journal-gap").hidden = true;
-    byId("journal-state").textContent = journalPaused ? "Updates paused. Resume to apply filters." : "Loading filtered history…";
-    drawJournal();
-    updateJournal();
-  });
-  byId("journal-pause").addEventListener("click", () => {
-    journalPaused = !journalPaused;
-    ++journalGeneration;
-    journalRequest?.abort();
-    byId("journal-pause").setAttribute("aria-pressed", String(journalPaused));
-    byId("journal-pause").textContent = journalPaused ? "Resume updates" : "Pause updates";
-    byId("journal-state").textContent = journalPaused ? "Updates paused. Internal collection continues." : "Reconnecting…";
-    updateJournal();
-  });
-  updateJournal();
-
-  refreshButton.addEventListener("click", () => refresh(true));
-  restartButton.addEventListener("click", () => {
+  refreshButton?.addEventListener("click", () => refresh(true));
+  restartButton?.addEventListener("click", () => {
     dialog.returnValue = "cancel";
     dialog.showModal();
   });
-  dialog.addEventListener("close", () => { if (dialog.returnValue === "restart") restart(); });
-  function navigation() {
-    const target = location.hash || "#overview";
-    for (const link of document.querySelectorAll(".nav-link")) {
-      if (link.getAttribute("href") === target) link.setAttribute("aria-current", "location");
-      else link.removeAttribute("aria-current");
-    }
-  }
-  window.addEventListener("hashchange", navigation);
-  navigation();
+  dialog?.addEventListener("close", () => { if (dialog.returnValue === "restart") restart(); });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
   refresh();
   setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 })();

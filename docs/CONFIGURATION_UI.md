@@ -1,14 +1,13 @@
 # Configuration administration
 
-Open `/admin/#configuration` on either enabled ONVIF HTTP/HTTPS port. The catalog contains media
+Open `/admin/configuration` on either enabled ONVIF HTTP/HTTPS port. The catalog contains media
 profiles, ONVIF configuration entities and an advanced editor for supported
 JSON `.config` files. The active settings and association tables below the editor
 remain a view of the running application. Account passwords are never returned.
 
 ## Network configuration
 
-Network settings have their own sidebar section at `/admin/#network`, separate
-from the media/configuration catalog. It contains HTTP/HTTPS enable checkboxes,
+Network settings are available at `/admin/network`. The page contains HTTP/HTTPS enable checkboxes,
 listening ports, certificate/key paths, bind and advertised IPv4, advertised
 protocol and port overrides, RTSP and RTP/RTCP ports, Discovery and PullPoint
 connections. Each form saves its corresponding file and retains drafts on
@@ -63,7 +62,7 @@ an advertised encoder setting does not guarantee the actual media changes.
 ## Configuration files and restart
 
 The advanced editor exposes registered files except `users.config`, managed in
-**Users & authentication**. That section provides account creation, deletion and
+**Users & authentication** at `/admin/users`. That page provides account creation, deletion and
 enable/disable controls plus the ONVIF authentication selector. It shows the active
 scheme separately from the saved scheme; both account and scheme edits require
 restart through System. Existing passwords remain write-only and are preserved

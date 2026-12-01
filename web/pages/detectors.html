@@ -1,0 +1,14 @@
+      <section id="detectors" aria-labelledby="detector-title">
+        <div class="section-heading"><div><h1 id="detector-title">Detectors</h1><p>Inspect and control built-in detectors and rule-based analytics.</p></div><button id="detector-refresh" class="button secondary" type="button">Refresh detectors</button></div>
+        <p id="detector-message" class="notice" role="status" aria-live="polite">Loading detectors…</p>
+        <div class="detector-layout">
+          <aside class="panel detector-catalog" aria-label="Detector list" id="detector-catalog"></aside>
+          <article class="panel detector-editor">
+            <div class="panel-heading"><h3 id="detector-selected-title">Select a detector or rule</h3><span class="tag">Simulated scene</span></div>
+            <canvas id="detector-scene" width="960" height="540" aria-label="Configured detector geometry over a uniform simulated frame"></canvas>
+            <p id="detector-coordinate-note" class="table-note">The scene is a schematic, not live camera video.</p>
+            <div id="detector-settings" class="detector-settings"></div>
+          </article>
+        </div>
+        <p class="table-note">Rules are saved to channels.config. Detector settings persist. Rule engine and individual rule enable switches reset on restart. Queued events remain available to clients.</p>
+      </section>

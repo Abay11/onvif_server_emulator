@@ -17,7 +17,11 @@
         signal: AbortSignal.timeout(10000)
       });
       password.value = "";
-      if (response.ok) { window.location.replace("/admin/"); return; }
+      if (response.ok) {
+        const page = new URLSearchParams(location.search).get("page") ?? location.hash.slice(1);
+        window.location.replace(adminPages.get(page) ?? adminPages.get("overview"));
+        return;
+      }
       error.textContent = response.status === 401 ? "Invalid username or password, or this account cannot administer the emulator." :
         "Sign-in is unavailable. Please try again.";
     } catch {

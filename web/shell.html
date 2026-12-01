@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>%TITLE% · ONVIF Server Emulator</title>
+  <link rel="stylesheet" href="/admin/app.css">
+  <script src="/admin/navigation.js" defer></script>
+  <script src="/admin/session.js" defer></script>
+  <script src="/admin/app.js" defer></script>
+%SCRIPTS%</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <aside class="sidebar" aria-label="Administration navigation">
+    <a class="brand" href="/admin/" aria-label="ONVIF Server Emulator home"><span class="brand-icon" aria-hidden="true">◈</span><span>ONVIF<span class="brand-subtitle">Server Emulator</span></span></a>
+    <div class="nav-label">WORKSPACE</div>
+    <nav>
+%NAVIGATION%    </nav>
+    <div class="sidebar-footer"><span class="sidebar-caption">LOCAL ADMINISTRATION</span><span>Application control panel</span><span class="access-label">Administrator access</span></div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar"><span><span class="muted">Workspace</span><span class="breadcrumb" aria-hidden="true">/</span>Administration</span><div class="topbar-actions"><span id="connection" class="connection connecting"><span class="status-dot"></span><span id="connection-label">Connecting</span></span><button class="button secondary" id="sign-out" type="button">Sign out</button></div></header>
+    <main id="main" tabindex="-1">
+      <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+%CONTENT%
+      <footer class="page-footer"><span>© 2020–2026 Alim Abaev · <a href="https://github.com/Abay11/onvif_server_emulator/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0-only</a> · <a href="https://github.com/Abay11/onvif_server_emulator" target="_blank" rel="noopener noreferrer">Source</a> · No warranty. Redistribution permitted under GPLv3.</span><span id="last-update">Not connected yet</span></footer>
+    </main>
+  </div>
+  <dialog id="configuration-saved-dialog" aria-labelledby="configuration-saved-title">
+    <h2 id="configuration-saved-title">Configuration saved</h2>
+    <p>These changes take full effect only after restarting the application. Use System / Restart application when you are ready.</p>
+    <form method="dialog" class="dialog-actions"><button class="button secondary" autofocus>Close</button></form>
+  </dialog>
+  <dialog id="config-error-dialog" aria-labelledby="config-error-title" aria-describedby="config-error-summary">
+    <h2 id="config-error-title">Settings could not be applied</h2>
+    <p id="config-error-summary"></p>
+    <ul id="config-error-details" class="validation-issues"></ul>
+    <form method="dialog" class="dialog-actions"><button class="button secondary" autofocus>Close</button></form>
+  </dialog>
+  <noscript><p class="noscript">Enable JavaScript to view current settings and restart the application.</p></noscript>
+</body>
+</html>

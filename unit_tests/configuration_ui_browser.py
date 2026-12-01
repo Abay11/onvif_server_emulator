@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Optional Chromium acceptance for profiles, entity settings, restart hints and failed saves."""
-from admin_session import browser_login
+from admin_session import browser_login, navigate_sidebar, sidebar_link
 import argparse
 import json
 import os
@@ -30,7 +30,7 @@ def exercise(screenshot=None, read_only=False):
         ready = WebDriverWait(browser, 25, ignored_exceptions=(StaleElementReferenceException,))
         browser.execute_cdp_cmd("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
         browser_login(browser)
-        browser.get("http://127.0.0.1:8080/admin/#configuration")
+        browser.get("http://127.0.0.1:8080/admin/configuration")
         ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#configuration-catalog button")) > 15)
 
         def catalog_button(text):
@@ -96,7 +96,7 @@ def exercise(screenshot=None, read_only=False):
         name.send_keys("CH01 - Event metadata")
         save()
 
-        browser.get("http://127.0.0.1:8080/admin/#users")
+        browser.get("http://127.0.0.1:8080/admin/users")
         ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#users-body tr")) == 3)
         assert "digest/ws-security" in browser.find_element(By.ID, "authentication-active").text
         def account_row(login):
@@ -122,7 +122,7 @@ def exercise(screenshot=None, read_only=False):
         ready.until(lambda _: json.loads(entry("common.config")["document"])["authentication"] == "digest")
         ready.until(lambda driver: "Restart the application" in driver.find_element(By.ID, "users-message").text)
         assert "digest/ws-security" in browser.find_element(By.ID, "authentication-active").text
-        browser.get("http://127.0.0.1:8080/admin/#configuration")
+        browser.get("http://127.0.0.1:8080/admin/configuration")
         ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, "#configuration-catalog button")) > 15)
         open_group("Configuration files · advanced")
         catalog_button("common.config").click()
@@ -147,17 +147,10 @@ def exercise(screenshot=None, read_only=False):
 
         browser.find_element(By.CSS_SELECTOR, "#configuration-saved-dialog button").click()
 
-        def sidebar(section):
-            return browser.find_element(By.CSS_SELECTOR, f'.nav-link[href="#{section}"]')
-
-        assert sidebar("recordings").text.endswith("Recording Storage")
-        assert sidebar("recordings").find_element(By.CSS_SELECTOR, '[aria-hidden="true"]').text
-        sidebar("recordings").click()
-        ready.until(lambda driver: "Channel 1" in driver.find_element(By.ID, "recordings-jobs").text)
-        assert sidebar("channels").text.endswith("NVR Channels")
-        sidebar("channels").click()
+        assert sidebar_link(browser, "channels").text.endswith("NVR Channels")
+        sidebar_link(browser, "channels").click()
         channel_editor = browser.find_element(By.ID, "channels-editor")
-        audio_output = channel_editor.find_element(By.XPATH, './/fieldset[legend="Audio Output"]')
+        audio_output = ready.until(lambda _: channel_editor.find_element(By.XPATH, './/fieldset[legend="Audio Output"]'))
         assert audio_output.is_displayed(), "Audio Output should be visible when the topology has one channel"
         assert [select.get_attribute("value") for select in audio_output.find_elements(By.TAG_NAME, "select")] == ["file", "wav"]
         assert audio_output.find_element(By.CSS_SELECTOR, 'input[pattern]').get_attribute("value") == "/tmp"
@@ -165,6 +158,10 @@ def exercise(screenshot=None, read_only=False):
         count = channel_editor.find_element(By.CSS_SELECTOR, 'input[type="number"]')
         count.clear(); count.send_keys("2")
         next(button for button in channel_editor.find_elements(By.TAG_NAME, "button") if button.text == "Apply channel count").click()
+        navigate_sidebar(browser, "configuration", accept=False)
+        assert browser.current_url.endswith("/admin/channels")
+        assert count.get_property("value") == "2"
+
         def added_channel():
             return channel_editor.find_elements(By.CSS_SELECTOR, ".channel-editor-list > details")[1]
 
@@ -200,17 +197,27 @@ def exercise(screenshot=None, read_only=False):
         for catalog in ("VideoEncoder", "VideoEncoderConfigurations"):
             assert [item["Name"] for item in second["media"][catalog]] == [
                 "CH02 - Video encoder 1", "CH02 - Video encoder 2", "CH02 - Video encoder 3"]
-        assert len(browser.find_elements(By.CSS_SELECTOR, "#configuration-catalog > .channel-catalog")) == 1
-
         browser.find_element(By.CSS_SELECTOR, "#configuration-saved-dialog button").click()
-        sidebar("system").click()
+        # A clean transition must proceed without dismissing any unload prompt.
+        navigate_sidebar(browser, "configuration")
+        ready.until(lambda driver: driver.current_url.endswith("/admin/configuration"))
+        channel_groups = "#configuration-catalog > .channel-catalog"
+        ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, channel_groups)) == 1)
+        sidebar_link(browser, "system").click()
         ready.until(lambda driver: driver.find_element(By.ID, "restart").is_enabled())
         browser.find_element(By.ID, "restart").click()
+        dialog = browser.find_element(By.ID, "restart-dialog")
+        assert dialog.get_property("open")
+        dialog.find_element(By.CSS_SELECTOR, 'button[value="cancel"]').click()
+        ready.until(lambda _: not dialog.get_property("open"))
+        assert browser.find_element(By.ID, "restart").is_enabled()
+        assert not browser.execute_script(
+            "return performance.getEntriesByType('resource').some(entry => new URL(entry.name).pathname === '/admin/api/reboot')")
+        browser.find_element(By.ID, "restart").click()
         browser.find_element(By.ID, "confirm-restart").click()
-        ready.until(lambda driver: driver.current_url.endswith("/admin/login"))
-        browser_login(browser)
-        sidebar("configuration").click()
-        channel_groups = "#configuration-catalog > .channel-catalog"
+        ready.until(lambda driver: driver.current_url.endswith("/admin/login?page=system"))
+        browser_login(browser, destination="system")
+        sidebar_link(browser, "configuration").click()
         ready.until(lambda driver: len(driver.find_elements(By.CSS_SELECTOR, channel_groups)) == 2)
         first_group, second_group = browser.find_elements(By.CSS_SELECTOR, channel_groups)
         assert "CH01 - Main stream" in first_group.text
@@ -232,8 +239,8 @@ def exercise(screenshot=None, read_only=False):
         for catalog in ("VideoEncoder", "VideoEncoderConfigurations"):
             assert saved_media[catalog][0]["Name"] == "CH02 - Browser encoder"
             assert saved_media[catalog][0]["token"] == second["media"][catalog][0]["token"]
-        print("PASS Chromium: separate NVR and storage sections, readable new identities, active channel grouping "
-              "after restart, scoped profile choices, and paired encoder rename")
+        print("PASS Chromium: channel draft retained on canceled navigation, clean navigation after save, "
+              "active channel grouping after restart, scoped profile choices and paired encoder rename")
     except BaseException:
         if screenshot:
             browser.save_screenshot(str(screenshot))

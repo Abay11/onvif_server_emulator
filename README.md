@@ -122,8 +122,9 @@ Open `https://<emulator-host>:8443/admin/` or `http://<emulator-host>:8080/admin
 for application status, active settings, media profile associations, a live
 system/detector journal with filters, detector/rule management with geometry
 previews, editable media profiles and ONVIF configurations, a JSON configuration
-editor, and application restart. The page uses the same listener as ONVIF and
-is bundled into the executable.
+editor, and application restart. The pages use the same listeners as ONVIF and
+are bundled into the executable. Open `/admin/configuration` for the editor,
+`/admin/detectors` for detector controls, or `/admin/system` to restart.
 Sign in with any enabled `administrator` account from `users.config`, using the
 same login and password as ONVIF. WebUI sign-in is mandatory even when SOAP
 `authentication` is `none`. Sessions expire after eight hours and on application
@@ -279,7 +280,7 @@ changes for restart. See [NVR channel topology](docs/NVR_CHANNELS.md).
 ### Network Endpoints (`common.config`)
 
 HTTP and HTTPS are both enabled by default (8080 and 8443). Use the WebUI
-**Network configuration** section or `http.enabled` and
+**Network configuration** page at `/admin/network` or `http.enabled` and
 `https.enabled` in `common.config` to select allowed connections. Changes require
 restart; at least one listener must stay enabled. See [HTTPS configuration](docs/HTTPS.md)
 for certificates, the `advertised.web_scheme` selector and validation. Select

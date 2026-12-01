@@ -1,12 +1,13 @@
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
+  const view = document.querySelector("main > section").id;
   const truth = (value) => value === true || value === "true";
   const array = (value) => Array.isArray(value) ? value : [];
   const clone = (value) => structuredClone(value);
   const kinds = ["VideoSource", "VideoEncoder", "AudioSource", "AudioEncoder", "AudioOutput", "AudioDecoder", "Metadata", "Analytics", "PTZ", "Receiver"];
   const ownerByType = new Map();
-  let state, media, dirty = false, channelsDirty = false, busy = false;
+  let state, media, dirty = false, busy = false;
   const label = (text) => text.replace(/([a-z])([A-Z])/g, "$1 $2");
   function node(tag, text, className) {
     const item = document.createElement(tag);
@@ -18,7 +19,7 @@
     const item = node("button", text, `button ${kind}`);
     item.type = "button"; item.addEventListener("click", action); return item;
   }
-  function message(text, failure = false, view = "configuration") {
+  function message(text, failure = false) {
     const notice = $(`${view}-message`);
     notice.textContent = text;
     notice.className = `notice ${failure ? "error" : "success"}`;
@@ -34,39 +35,46 @@
     target.hidden = !issues.length;
     if (!$("config-error-dialog").open) $("config-error-dialog").showModal();
   }
-  function leave() { return !dirty || window.confirm("Discard unsaved configuration changes?"); }
-  function markDirty(view = "configuration") {
-    if (view === "channels") channelsDirty = true;
-    else dirty = true;
-    message("Unsaved changes. Save configuration to apply them.", false, view);
+  function leave() {
+    return !dirty || window.confirm(view === "channels" ? "Discard unsaved channel changes?" : "Discard unsaved configuration changes?");
+  }
+  function markDirty() {
+    dirty = true;
+    message("Unsaved changes. Save configuration to apply them.");
   }
   function mediaEntry() { return state.files.find((item) => item.name === "media_profiles.config"); }
   function restartNotice(required) {
-    $("configuration-restart").hidden = !required;
-    $("configuration-restart").textContent = "Saved settings require an application restart to take full effect. Active values in the overview still describe this run.";
-    $("channels-restart").hidden = !required;
-    $("channels-restart").textContent = "Restart the application to apply saved changes.";
+    const notice = $(`${view}-restart`);
+    notice.hidden = !required;
+    notice.textContent = "Saved settings require an application restart. Open System to apply them.";
+  }
+  async function loadConfiguration() {
+    const response = await window.adminFetch("/admin/api/configuration", {cache: "no-store", signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
   }
   async function load() {
     try {
-      const response = await window.adminFetch("/admin/api/configuration", {cache: "no-store", signal: AbortSignal.timeout(10000)});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      state = await response.json(); media = JSON.parse(mediaEntry().document);
-      ownerByType.clear();
-      for (const channel of array(state.active_channels)) {
-        for (const [type, tokens] of Object.entries(channel.configurations || {})) {
-          if (!ownerByType.has(type)) ownerByType.set(type, new Map());
-          for (const token of tokens) ownerByType.get(type).set(token, channel.token);
+      state = await loadConfiguration();
+      if (view === "configuration") {
+        media = JSON.parse(mediaEntry().document);
+        ownerByType.clear();
+        for (const channel of array(state.active_channels)) {
+          for (const [type, tokens] of Object.entries(channel.configurations || {})) {
+            if (!ownerByType.has(type)) ownerByType.set(type, new Map());
+            for (const token of tokens) ownerByType.get(type).set(token, channel.token);
+          }
         }
+        catalog();
       }
-      restartNotice(state.restart_required); catalog();
+      restartNotice(state.restart_required);
       return true;
     } catch (error) {
-      for (const view of ["configuration", "channels"]) message(`Configuration unavailable: ${error.message}`, true, view);
+      message(`Configuration unavailable: ${error.message}`, true);
       return false;
     }
   }
-  async function save(file, document, success, view = "configuration", revision = state.files.find((item) => item.name === file).revision) {
+  async function save(file, document, success, revision = state.files.find((item) => item.name === file).revision) {
     if (busy) return;
     busy = true; $(`${view}-workspace`).inert = true;
     try {
@@ -75,13 +83,11 @@
         body: JSON.stringify({file, revision, document}), signal: AbortSignal.timeout(20000)
       });
       const result = await response.json();
-      if (!response.ok) { popup(result.message || result.error, result.validation_errors || []); message(result.message || result.error, true, view); return; }
-      if (view === "channels") channelsDirty = false;
-      else dirty = false;
+      if (!response.ok) { popup(result.message || result.error, result.validation_errors || []); message(result.message || result.error, true); return; }
+      dirty = false;
       if (await load()) {
-        if (success) success(); else $("configuration-editor").replaceChildren(node("p", "Saved. Select an item to continue editing."));
-        if (view === "configuration" && !channelsDirty) editChannels();
-        message(result.restart_required ? "Configuration saved. Changes take full effect only after restarting the application." : "Configuration saved and applied. Existing RTSP sessions retain their previous settings; reconnect to use the updated profile or metadata.", false, view);
+        if (success) success(); else $(`${view}-editor`).replaceChildren(node("p", "Saved. Select an item to continue editing."));
+        message(result.restart_required ? "Configuration saved. Changes take full effect only after restarting the application." : "Configuration saved and applied. Existing RTSP sessions retain their previous settings; reconnect to use the updated profile or metadata.");
         if (result.restart_required) $("configuration-saved-dialog").showModal();
       }
     } catch (error) { popup(`Save could not be confirmed: ${error.message}. Reload to inspect the current file before retrying.`); }
@@ -133,7 +139,7 @@
     for (const entry of state.files.filter((item) => item.name !== "users.config")) files.append(button(entry.name, () => { if (leave()) editFile(entry); }));
     target.append(files);
   }
-  function form(title, note, view = "configuration") {
+  function form(title, note) {
     if (view === "configuration") $("configuration-selected").textContent = title;
     const editor = node("form", undefined, "detector-form configuration-form");
     editor.append(node("p", note, "table-note"));
@@ -268,11 +274,11 @@
     return wrap;
   }
   function editChannels() {
-    channelsDirty = false;
-    const changed = () => markDirty("channels");
+    dirty = false;
+    const changed = markDirty;
     const entry = state.files.find((item) => item.name === "channels.config");
     const document = JSON.parse(entry.document);
-    const editor = form("Saved topology", "You can use an existing channel as a template when increasing the channel count.", "channels");
+    const editor = form("Saved topology", "You can use an existing channel as a template when increasing the channel count.");
     const active = array(state.active_channels);
     editor.append(node("p", `Active channels (${active.length}): ${active.map((channel) => channel.name).join(", ")}`, "table-note"));
     const controls = node("fieldset"); controls.append(node("legend", "Saved topology"));
@@ -434,8 +440,8 @@
       changed(); render();
     }));
     render(); editor.append(controls, list);
-    actions(editor, () => save("channels.config", JSON.stringify(document), editChannels, "channels", entry.revision),
-      () => { editChannels(); message("", false, "channels"); });
+    actions(editor, () => save("channels.config", JSON.stringify(document), editChannels, entry.revision),
+      () => { editChannels(); message(""); });
   }
   function editProfile(original) {
     dirty = !original;
@@ -524,103 +530,99 @@
     text.addEventListener("input", () => markDirty()); editor.append(text);
     actions(editor, () => {
       try { JSON.parse(text.value); } catch { popup("Enter a valid JSON document"); return; }
-      save(entry.name, text.value, () => editFile(state.files.find((item) => item.name === entry.name)), "configuration", entry.revision);
+      save(entry.name, text.value, () => editFile(state.files.find((item) => item.name === entry.name)), entry.revision);
     });
   }
-  $("configuration-refresh").addEventListener("click", async () => {
-    if (!leave() || busy) return;
-    dirty = false;
-    if (await load()) { $("configuration-editor").replaceChildren(node("p", "Select a profile, configuration or file.")); message(""); }
-  });
-  $("channels-refresh").addEventListener("click", async () => {
-    if (busy || (channelsDirty && !window.confirm("Discard unsaved channel changes?"))) return;
-    if (await load()) { editChannels(); message("", false, "channels"); }
-  });
-  window.addEventListener("beforeunload", (event) => { if (dirty || channelsDirty) { event.preventDefault(); event.returnValue = ""; } });
-  window.addEventListener("admin-configuration-saved", async () => {
-    if (!dirty && !busy && await load() && !channelsDirty) editChannels();
-  });
-  const networkForms = [...document.querySelectorAll("[data-network-file]")];
-  const networkDirty = new Set();
-  let networkFiles = [], networkBusy = false;
-  const networkDefaults = {
-    "http.enabled": true, "https.enabled": true, "addresses.https_port": 8443,
-    "https.certificate": "", "https.private_key": "", "advertised.ipv4": "127.0.0.1",
-    "advertised.web_scheme": "auto", "advertised.http_port": 0, "advertised.https_port": 0,
-    "advertised.rtsp_port": 0, "advertised.pullpoint_port": 0, "rtp.port_min": 50000,
-    "rtp.port_max": 50199, "enabled": true, "interface_ipv4": ""
-  };
-  function networkMessage(text, failure = false) {
-    $("network-message").textContent = text;
-    $("network-message").className = `notice ${failure ? "error" : "success"}`;
-    $("network-message").hidden = !text;
-  }
-  function networkLock(value) {
-    networkBusy = value; $("network-workspace").inert = value; $("network-refresh").disabled = value;
-  }
-  async function loadNetwork() {
-    const response = await window.adminFetch("/admin/api/configuration", {cache: "no-store", signal: AbortSignal.timeout(10000)});
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const result = await response.json();
-    for (const form of networkForms) {
-      const file = form.dataset.networkFile;
-      if (networkDirty.has(file)) continue;
-      const entry = result.files.find((item) => item.name === file);
-      networkFiles = networkFiles.filter((item) => item.name !== file).concat(entry);
-      const document = JSON.parse(entry.document);
-      for (const control of form.querySelectorAll("[data-network-path]")) {
-        const path = control.dataset.networkPath;
-        const value = path.split(".").reduce((value, key) => value?.[key], document) ?? networkDefaults[path] ?? "";
-        if (control.type === "checkbox") control.checked = truth(value); else control.value = value;
+  function initCatalog() {
+    $(`${view}-refresh`).addEventListener("click", async () => {
+      if (busy || !leave()) return;
+      if (await load()) {
+        dirty = false;
+        if (view === "channels") editChannels();
+        else $("configuration-editor").replaceChildren(node("p", "Select a profile, configuration or file."));
+        message("");
       }
+    });
+    window.addEventListener("beforeunload", (event) => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
+    load().then((loaded) => { if (loaded && view === "channels") editChannels(); });
+  }
+  function initNetwork() {
+    const networkForms = [...document.querySelectorAll("[data-network-file]")];
+    const networkDirty = new Set();
+    let networkFiles = [], networkBusy = false;
+    const networkDefaults = {
+      "http.enabled": true, "https.enabled": true, "addresses.https_port": 8443,
+      "https.certificate": "", "https.private_key": "", "advertised.ipv4": "127.0.0.1",
+      "advertised.web_scheme": "auto", "advertised.http_port": 0, "advertised.https_port": 0,
+      "advertised.rtsp_port": 0, "advertised.pullpoint_port": 0, "rtp.port_min": 50000,
+      "rtp.port_max": 50199, "enabled": true, "interface_ipv4": ""
+    };
+    function networkMessage(text, failure = false) {
+      $("network-message").textContent = text;
+      $("network-message").className = `notice ${failure ? "error" : "success"}`;
+      $("network-message").hidden = !text;
     }
-    $("network-restart").hidden = !result.restart_required;
-    $("network-restart").textContent = "Saved settings require an application restart. Reconnect to the new address if the port or allowed connections change.";
-  }
-  for (const form of networkForms) {
-    form.addEventListener("input", () => { networkDirty.add(form.dataset.networkFile); networkMessage("Unsaved network settings."); });
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault(); if (networkBusy) return;
-      const file = form.dataset.networkFile;
-      const entry = networkFiles.find((item) => item.name === file);
-      if (!entry) { networkMessage("Reload network settings before saving.", true); return; }
-      const document = JSON.parse(entry.document);
-      for (const control of form.querySelectorAll("[data-network-path]")) {
-        const path = control.dataset.networkPath.split(".");
-        let parent = document;
-        for (const key of path.slice(0, -1)) parent = parent[key] ??= {};
-        parent[path.at(-1)] = control.type === "checkbox" ? control.checked : control.dataset.networkType === "number" ? Number(control.value) : control.value;
+    function networkLock(value) {
+      networkBusy = value; $("network-workspace").inert = value; $("network-refresh").disabled = value;
+    }
+    async function loadNetwork() {
+      const result = await loadConfiguration();
+      for (const form of networkForms) {
+        const file = form.dataset.networkFile;
+        if (networkDirty.has(file)) continue;
+        const entry = result.files.find((item) => item.name === file);
+        networkFiles = networkFiles.filter((item) => item.name !== file).concat(entry);
+        const document = JSON.parse(entry.document);
+        for (const control of form.querySelectorAll("[data-network-path]")) {
+          const path = control.dataset.networkPath;
+          const value = path.split(".").reduce((value, key) => value?.[key], document) ?? networkDefaults[path] ?? "";
+          if (control.type === "checkbox") control.checked = truth(value); else control.value = value;
+        }
       }
+      $("network-restart").hidden = !result.restart_required;
+      $("network-restart").textContent = "Saved settings require an application restart. Reconnect to the new address if the port or allowed connections change.";
+    }
+    for (const form of networkForms) {
+      form.addEventListener("input", () => { networkDirty.add(form.dataset.networkFile); networkMessage("Unsaved network settings."); });
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault(); if (networkBusy) return;
+        const file = form.dataset.networkFile;
+        const entry = networkFiles.find((item) => item.name === file);
+        if (!entry) { networkMessage("Reload network settings before saving.", true); return; }
+        const document = JSON.parse(entry.document);
+        for (const control of form.querySelectorAll("[data-network-path]")) {
+          const path = control.dataset.networkPath.split(".");
+          let parent = document;
+          for (const key of path.slice(0, -1)) parent = parent[key] ??= {};
+          parent[path.at(-1)] = control.type === "checkbox" ? control.checked : control.dataset.networkType === "number" ? Number(control.value) : control.value;
+        }
+        networkLock(true);
+        try {
+          const response = await window.adminFetch("/admin/api/configuration", {
+            method: "POST", headers: {"Content-Type": "application/json", "X-ONVIF-Admin": "configuration"},
+            body: JSON.stringify({file, revision: entry.revision, document: JSON.stringify(document)}), signal: AbortSignal.timeout(20000)
+          });
+          const result = await response.json();
+          if (!response.ok) { popup(result.message || result.error, result.validation_errors || []); networkMessage(result.message || result.error, true); return; }
+          networkDirty.delete(file); await loadNetwork();
+          networkMessage("Network settings saved. Restart the application to apply them; reconnect to the new address if needed.");
+          if (result.restart_required) $("configuration-saved-dialog").showModal();
+        } catch (error) { networkMessage(`Save could not be confirmed: ${error.message}. Reload to inspect saved settings.`, true); }
+        finally { networkLock(false); }
+      });
+    }
+    $("network-refresh").addEventListener("click", async () => {
+      if (networkBusy || (networkDirty.size && !window.confirm("Discard unsaved network settings?"))) return;
       networkLock(true);
       try {
-        const response = await window.adminFetch("/admin/api/configuration", {
-          method: "POST", headers: {"Content-Type": "application/json", "X-ONVIF-Admin": "configuration"},
-          body: JSON.stringify({file, revision: entry.revision, document: JSON.stringify(document)}), signal: AbortSignal.timeout(20000)
-        });
-        const result = await response.json();
-        if (!response.ok) { popup(result.message || result.error, result.validation_errors || []); networkMessage(result.message || result.error, true); return; }
-        networkDirty.delete(file); await loadNetwork();
-        networkMessage("Network settings saved. Restart the application to apply them; reconnect to the new address if needed.");
-        window.dispatchEvent(new Event("admin-configuration-saved"));
-        if (result.restart_required) $("configuration-saved-dialog").showModal();
-      } catch (error) { networkMessage(`Save could not be confirmed: ${error.message}. Reload to inspect saved settings.`, true); }
+        networkDirty.clear(); await loadNetwork(); networkMessage("");
+      } catch (error) { networkMessage(`Network settings unavailable: ${error.message}`, true); }
       finally { networkLock(false); }
     });
-  }
-  $("network-refresh").addEventListener("click", async () => {
-    if (networkBusy || (networkDirty.size && !window.confirm("Discard unsaved network settings?"))) return;
+    window.addEventListener("beforeunload", (event) => { if (networkDirty.size) { event.preventDefault(); event.returnValue = ""; } });
     networkLock(true);
-    try {
-      networkDirty.clear(); await loadNetwork(); networkMessage("");
-    } catch (error) { networkMessage(`Network settings unavailable: ${error.message}`, true); }
-    finally { networkLock(false); }
-  });
-  window.addEventListener("beforeunload", (event) => { if (networkDirty.size) { event.preventDefault(); event.returnValue = ""; } });
-  window.addEventListener("admin-configuration-saved", () => {
-    if (!networkBusy) loadNetwork().catch((error) => networkMessage(`Network settings unavailable: ${error.message}`, true));
-  });
-  networkLock(true);
-  loadNetwork().then(() => networkLock(false)).catch((error) => { networkLock(false); $("network-workspace").inert = true; networkMessage(`Network settings unavailable: ${error.message}`, true); });
+    loadNetwork().then(() => networkLock(false)).catch((error) => { networkLock(false); $("network-workspace").inert = true; networkMessage(`Network settings unavailable: ${error.message}`, true); });
+  }
   function recordingsMessage(text) {
     $("recordings-message").textContent = text;
     $("recordings-message").hidden = !text;
@@ -674,8 +676,9 @@
       }
     } catch (error) { recordingsMessage(error.message); }
   }
-  $("recordings-refresh").addEventListener("click", loadRecordings);
-  window.addEventListener("hashchange", () => { if (location.hash === "#recordings") loadRecordings(); });
-  if (location.hash === "#recordings") loadRecordings();
-  load().then((loaded) => { if (loaded) editChannels(); });
+  if (view === "network") initNetwork();
+  else if (view === "recordings") {
+    $("recordings-refresh").addEventListener("click", loadRecordings);
+    loadRecordings();
+  } else initCatalog();
 })();

@@ -1,8 +1,19 @@
 "use strict";
+function replaceLegacyBookmark() {
+  const overview = adminPages.get("overview");
+  const target = adminPages.get(location.hash.slice(1));
+  if (location.pathname === overview && target) location.replace(target);
+}
+
+replaceLegacyBookmark();
+window.addEventListener("hashchange", replaceLegacyBookmark);
+
 window.adminFetch = async (url, options = {}) => {
   const response = await fetch(url, {...options, credentials: "same-origin"});
   if (response.status === 401) {
-    window.location.replace("/admin/login");
+    const page = [...adminPages].find(([, path]) => path === location.pathname)?.[0];
+    const login = page && page !== "overview" ? `/admin/login?page=${page}` : "/admin/login";
+    window.location.replace(login);
     throw new Error("Administrator sign-in required");
   }
   return response;
