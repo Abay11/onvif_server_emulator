@@ -1,49 +1,90 @@
 # ONVIF Server Emulator
 
-ONVIF Server Emulator is a C++20 application for Linux that emulates an IP camera
-or network video recorder (NVR) for testing ONVIF clients. It provides SOAP
-services over HTTP, media streaming over RTSP/RTP, and IPv4 WS-Discovery.
+[![Docker distribution workflow](https://github.com/Abay11/onvif_server_emulator/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Abay11/onvif_server_emulator/actions/workflows/docker-publish.yml)
+[![Docker image for linux/amd64](https://img.shields.io/badge/Docker-linux%2Famd64-1d63ed?logo=docker&logoColor=white)](https://github.com/Abay11/onvif_server_emulator/pkgs/container/onvif_server_emulator)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599c?logo=cplusplus&logoColor=white)](BUILD.md)
+[![GPL-3.0-only license](https://img.shields.io/badge/License-GPL--3.0--only-6d3cab)](LICENSE)
 
-Full ONVIF functionality is not yet supported. The project is under active
-development, with the goal of progressively expanding coverage to support the
-full range of ONVIF features.
+**Test an ONVIF client or video management system without a physical camera.**
+
+This C++20 Linux application emulates an IP camera or network video recorder (NVR).
+Discover it on your LAN, open a live RTSP stream, trigger a synthetic detector
+event, or exercise recording search and replay.
+
+[Quick start](#quick-start) · [WebUI preview](#webui-preview) · [Test scenarios](#what-you-can-test) ·
+[LAN deployment](#linux-lan-access-and-discovery) · [Build from source](BUILD.md) ·
+[Releases](https://github.com/Abay11/onvif_server_emulator/releases)
+
+## Quick start
+
+Start the published `linux/amd64` image and bind the web and RTSP ports to your
+machine's loopback interface.
+
+```bash
+docker run --rm -d --init --name onvif-emulator \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 -p 127.0.0.1:8554:8554 \
+  ghcr.io/abay11/onvif_server_emulator:latest
+```
+
+| To try | Open or add |
+| --- | --- |
+| Administration WebUI | [http://127.0.0.1:8080/admin/](http://127.0.0.1:8080/admin/) |
+| JPEG snapshot | [http://127.0.0.1:8080/snapshot.jpeg](http://127.0.0.1:8080/snapshot.jpeg) |
+| ONVIF device in a client | `http://127.0.0.1:8080/onvif/device_service` |
+| Live main stream in VLC | `rtsp://127.0.0.1:8554/Live&HighStream` with RTP over RTSP/TCP |
+
+For the bundled local demo, sign in with administrator login `a` and password
+`a1`. SOAP uses Digest or WS-Security by default. Change the example credentials
+before exposing the server on a LAN.
+
+```bash
+vlc --rtsp-tcp 'rtsp://127.0.0.1:8554/Live&HighStream'
+```
+
+Use `docker logs onvif-emulator` to see startup output and
+`docker stop onvif-emulator` to stop the demo. This setup supports manual client
+connection over TCP. For multicast discovery and UDP media, follow
+[Linux LAN deployment](#linux-lan-access-and-discovery) or the
+[Windows/WSL2 networking guide](docs/WSL2.md).
+
+## WebUI preview
+
+[![Detectors page showing a Field Detector rule, its polygon over the simulated scene, and the administration sidebar](docs/images/webui-detectors.png)](docs/images/webui-detectors.png)
+
+The **Detectors** page shows the region for a sample Field Detector rule. Drag
+its vertices to change the region, or run the detector once to step the
+simulation. [Administration WebUI guide](docs/WEB_UI.md)
+
+## What you can test
+
+| Workflow | How to try it |
+| --- | --- |
+| Discover and connect a device | Send an IPv4 WS-Discovery Probe on the LAN, then query Device, Media, or Media2 over HTTP/HTTPS. [Networking and endpoints](#network-endpoints-commonconfig) |
+| Play a stream or send talkback audio | Open a live profile, choose TCP, UDP, or an HTTP/HTTPS tunnel, or send backchannel audio to a WAV capture. [Live delivery](docs/NVR_CHANNELS.md#live-delivery) · [RTSP tunnels](docs/RTSP_HTTP.md) · [Talkback](docs/RTSP_BACKCHANNEL.md) |
+| Reproduce an analytics event | Configure a rule in **Detectors**, select **Run detector once**, and watch for notifications in the **Event journal** or a PullPoint client. [Detector controls](docs/DETECTORS_UI.md) · [Analytics rules and modules](docs/ANALYTICS.md) · [PullPoint](docs/EVENT_DELIVERY.md#pullpoint-behavior) |
+| Consume metadata alongside video | Attach a metadata configuration to a profile to receive event notifications and, when configured, synthetic scene frames over RTSP. [Live metadata setup](docs/RTSP_METADATA.md) |
+| Search an archive and replay a time range | Start a simulated job in **Recording Storage**, search its archive, and request a replay URI for an archived interval. [Recording and replay](docs/NVR_CHANNELS.md#recording) |
+
+<p align="center">
+  <img src="server_configs/rs/snapshot.jpeg" width="440" alt="Bundled synthetic snapshot showing a courtyard, lawn, and walkway">
+  <br>
+  <em><a href="server_configs/rs/README.md#neutral-snapshot">Bundled synthetic image</a> served by <code>/snapshot.jpeg</code>.</em>
+</p>
+
+The emulator implements a subset of ONVIF operations. Analytics use deterministic
+synthetic inputs, and replay generates media for simulated recording intervals.
 See the [architecture overview](docs/architecture.md) for implementation details
-and current limitations.
-
-See the [dependency and third-party inventory](docs/DEPENDENCIES.md) for runtime,
-build and test components, their licenses, and inspected package versions.
-
-## License
-
-Copyright (C) 2020-2026 Alim Abaev. The project's original code, documentation,
-configuration and project-created assets are licensed under **GPL-3.0-only**,
-to the extent copyright applies. Commercial use and redistribution are permitted
-under its terms. This program comes without warranty. See [LICENSE](LICENSE)
-and [NOTICE](NOTICE). Third-party components retain their own licenses; see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-For binary/container releases, download the matching source companion from the
-[project's releases](https://github.com/Abay11/onvif_server_emulator/releases).
-[Distribution instructions](docs/DISTRIBUTION.md) describe the archives, exact
-dependency sources and native-build obligations. These new files do not repair
-previously published images automatically.
+and limits.
 
 ## Run the Published Docker Image
 
-The public image includes the application, default configuration and runtime
-dependencies. No Git clone, compiler or local build is required. Use Docker Engine
-on Linux with an x86-64 CPU (`linux/amd64`); the current release workflow does not
-publish an ARM64 image. The Compose instructions below also require Docker Compose v2.
-
-Download the image without signing in to GHCR:
-
-```bash
-docker pull ghcr.io/abay11/onvif_server_emulator:latest
-```
+The image includes the application, default configuration, and runtime dependencies.
+Pull it from GHCR without a registry login. The release workflow targets
+`linux/amd64`. The Compose deployment uses Docker Compose v2.
 
 ### Linux: LAN access and discovery
 
-Run with the Docker host's LAN IPv4 (replace `192.168.1.10` in both variables):
+On Linux, use the Docker host's LAN IPv4 in both environment variables.
 
 ```bash
 docker run -d --init --network host \
@@ -79,22 +120,10 @@ For Windows clients and LAN discovery, use **Docker Engine inside WSL2 mirrored
 networking** and follow [the Windows/WSL2 guide](docs/WSL2.md), including firewall
 setup. Docker Desktop's WSL integration is a different network topology.
 
-For a limited local test on Linux or Docker Desktop, use:
-
-```bash
-docker run -d --init \
-  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 -p 127.0.0.1:8554:8554 \
-  --name onvif-emulator \
-  ghcr.io/abay11/onvif_server_emulator:latest
-```
-
-Manually add `http://127.0.0.1:8080/onvif/device_service` to the client and select
-RTP interleaved over RTSP/TCP, for example
-`vlc --rtsp-tcp 'rtsp://127.0.0.1:8554/Live&HighStream'`.
-These TCP mappings do not provide LAN discovery or UDP media. On macOS, full
-WS-Discovery/UDP operation through Docker Desktop is not a validated deployment
-profile. Apple Silicon also requires amd64 emulation (`--platform linux/amd64`);
-native ARM64 images and their operation are not currently provided by the workflow.
+For local TCP testing on Linux or Docker Desktop, use the [quick start](#quick-start).
+On Apple Silicon, add `--platform linux/amd64` to run the image under emulation.
+The validated LAN discovery and UDP media deployment uses Linux host networking
+on native Linux or in the documented WSL2 setup.
 
 ### Docker Compose
 
@@ -182,8 +211,11 @@ container with the same network, environment and mount options:
 docker pull ghcr.io/abay11/onvif_server_emulator:latest
 docker stop onvif-emulator
 docker rm onvif-emulator
-# Repeat your docker run command above.
+# Repeat your original docker run command.
 ```
+
+For the [quick start](#quick-start) container, Docker removes it on stop, so
+skip the `docker rm` line.
 
 For Compose, use `docker compose pull` followed by `docker compose up -d`.
 Pulling alone does not update an existing container, and restarting it does not
@@ -192,12 +224,6 @@ switch images. To roll back, use the saved digest instead of `:latest` in
 `docker compose up -d`. Restore the matching configuration backup if necessary.
 Published version tags can also be selected instead of `latest`; use a tag that
 exists on the [package page](https://github.com/Abay11/onvif_server_emulator/pkgs/container/onvif_server_emulator).
-
-## Third-Party Libraries
-
-- [Boost](https://www.boost.org/)
-- [GStreamer](https://github.com/GStreamer/gstreamer)
-- [Simple-Web-Server](https://gitlab.com/eidheim/Simple-Web-Server)
 
 ## Building
 
@@ -398,3 +424,27 @@ They generate PullPoint events using deterministic synthetic input.
 See [Analytics Rules](docs/ANALYTICS.md) for SOAP operations,
 configuration, examples and limitations. This feature does not claim Profile M
 certification or analyze live video.
+
+## Third-Party Libraries
+
+- [Boost](https://www.boost.org/)
+- [GStreamer](https://github.com/GStreamer/gstreamer)
+- [Simple-Web-Server](https://gitlab.com/eidheim/Simple-Web-Server)
+
+See the [dependency inventory](docs/DEPENDENCIES.md) for build, runtime, and
+test components, their licenses, and inspected package versions.
+
+## License
+
+Copyright (C) 2020-2026 Alim Abaev. The project's original code, documentation,
+configuration and project-created assets are licensed under **GPL-3.0-only**,
+to the extent copyright applies. Commercial use and redistribution are permitted
+under its terms. This program comes without warranty. See [LICENSE](LICENSE)
+and [NOTICE](NOTICE). Third-party components retain their own licenses; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+For binary/container releases, download the matching source companion from the
+[project's releases](https://github.com/Abay11/onvif_server_emulator/releases).
+[Distribution instructions](docs/DISTRIBUTION.md) describe the archives, exact
+dependency sources and native-build obligations for each release.
+Check older releases individually for matching source assets.
