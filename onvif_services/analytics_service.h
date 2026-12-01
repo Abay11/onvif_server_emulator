@@ -10,6 +10,11 @@
 
 class ILogger;
 
+namespace utility
+{
+class AnalyticsRules;
+}
+
 namespace utility::media
 {
 class MediaProfilesManager;
@@ -27,7 +32,14 @@ void fillConfiguration(const boost::property_tree::ptree& json, boost::property_
 void fillConfiguration(const boost::property_tree::ptree& json, boost::property_tree::ptree& xml,
 											 const boost::property_tree::ptree& profiles);
 
-void fillModules(const boost::property_tree::ptree& modules, boost::property_tree::ptree& out, std::string_view xns);
+void fillInstalledModules(const boost::property_tree::ptree& configuration, boost::property_tree::ptree& out,
+													std::string_view element);
+boost::property_tree::ptree supportedModules(const boost::property_tree::ptree& configuration);
+boost::property_tree::ptree executeModuleRequest(const std::string& operation, const std::string& xml,
+																								 utility::media::MediaProfilesManager& manager,
+																								 utility::AnalyticsRules& rules);
+boost::property_tree::ptree serviceCapabilities(const boost::property_tree::ptree& configured);
+inline constexpr bool ModuleSupport = true;
 
 } // namespace analytics
 

@@ -188,10 +188,10 @@ public:
 
 	// read configs from JSON file
 	void Read();
-	// save current configs into a file
-	void Save() const;
+	// Persist the current catalog. Callers that only change analytics settings can skip route refresh.
+	void Save(bool notify = true) const;
 	// Validate and persist exact JSON bytes, preserving empty arrays and objects.
-	void SaveJson(const std::string& candidate) const;
+	void SaveJson(const std::string& candidate, bool notify = true) const;
 	void BeforeSave(std::function<void(const std::string&)> validate) { before_save_ = std::move(validate); }
 	void UseSnapshot(const boost::property_tree::ptree& tree,
 									 std::function<void(const boost::property_tree::ptree&)> persist);

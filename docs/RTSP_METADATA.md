@@ -126,8 +126,15 @@ Media and Media2 include these modules in the analytics configuration; Analytics
 supports `GetAnalyticsModules`, `GetSupportedAnalyticsModules` and
 `GetSupportedMetadata`. The latter returns representative frames whose geometry
 is in the top-left image quadrant. The module QName prefix `osrv` is bound to
-`urn:onvif-server-emulator:analytics`. These are built-in, read-only modules with no
-configurable parameters; module CRUD and options are not advertised.
+`urn:onvif-server-emulator:analytics`. The fixed ObjectTracker module has two
+settings available through the [Analytics service](ANALYTICS.md#scene-module-and-metadata-delivery).
+`ClassificationLikelihood` controls the likelihood written to the classification
+of each tracker object and defaults to 1. `IncludeBodyDescriptor` defaults to
+true and controls whether human tracker objects carry `tt:HumanBody`.
+Changes take effect on newly published frames for the addressed analytics
+configuration, including in an open RTSP session. Configurations sharing a
+video source use independent settings. Source tracking supplies object IDs and
+geometry, and the synthetic samples drive rule events.
 
 Omitting `tt:AnalyticsEngineConfiguration` selects all available modules. An empty
 element selects none. To select ObjectTracker explicitly, include this

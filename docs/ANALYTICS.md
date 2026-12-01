@@ -553,23 +553,62 @@ modes against a running server with disposable configuration and auth disabled.
 
 ## Scene module and metadata delivery
 
-MotionRegionDetector is a rule, not an analytics module. Cell scene descriptions
-are unsupported. The fixed read-only `SyntheticObjectTracker` module describes
-Line Detector simulator samples; see
-[RTSP metadata](RTSP_METADATA.md#synthetic-scene-description) for configuration,
-module selection, scene/event correlation and simulation limits.
-`GetAnalyticsModules`, `GetSupportedAnalyticsModules` and `GetSupportedMetadata`
-expose this module and its sample frame. `SupportedMetadata=true` advertises the
-last operation. Module creation/modification and module options remain unsupported
-and their capabilities remain false. The scene module uses the pinned ONVIF 24.12
-contract set documented in the metadata guide; the rule references above apply
-to the rule interface.
+The fixed `ObjectTracker`, `LicensePlateRecognition` and `FaceRecognition` scene
+modules use type QNames in `urn:onvif-server-emulator:analytics`.
+`GetSupportedAnalyticsModules` describes the types supported by a configuration.
+`GetAnalyticsModules` and Media/Media2 analytics configuration reads show its
+installed instances. `GetSupportedMetadata` returns representative frames for
+the module types. Installed-module reads include legacy `analyticsModules`
+entries with their configured values. See [RTSP metadata](RTSP_METADATA.md#synthetic-scene-description)
+for scene selection and event correlation.
 
-Rule notifications can be delivered independently through PullPoint and RTSP event
-metadata. Scene frames are selected separately and do not include LPR, face or
-motion-region scene analysis. RTSP metadata support does not establish all features
-needed for a complete Profile M product. Event-service restart and shutdown
-limitations are described in the architecture.
+`GetAnalyticsModuleOptions` returns the constraints supported by an analytics
+configuration. Send the optional `Type` QName before `ConfigurationToken` to
+filter by type. The tracker advertises a `tt:FloatRange` from 0 to 1 for
+`ClassificationLikelihood`. Unconstrained parameters and module types with no
+configurable parameters have no options entries.
+
+`ModifyAnalyticsModules` accepts partial updates by configuration token and
+installed instance name. Include the instance Type and a `tt:Parameters`
+element containing a `tt:SimpleItem` for each value to change.
+`ClassificationLikelihood` is an XML Schema float
+with a default of 1, and `IncludeBodyDescriptor` is a boolean with a default of
+true. The complete batch must validate and save before the values take effect.
+A rejected update or save failure rolls back the transaction. The
+supported-metadata query uses the module's representative sample frame.
+
+The optional `objectTrackerSettings` object belongs to each `Analytics` entry in
+the catalog. The running server saves it in `channels.config`. The legacy media
+catalog uses the same fields and defaults in `media_profiles.config`. Values are
+stored as JSON numbers and booleans. This fragment belongs inside an analytics
+configuration.
+
+```json
+{
+  "objectTrackerSettings": {
+    "ClassificationLikelihood": 0.75,
+    "IncludeBodyDescriptor": false
+  }
+}
+```
+
+Keep a configuration copy before updating
+if you need to roll back to a binary with the older schema. Restore that copy,
+or remove `objectTrackerSettings` from the configuration before starting the
+older binary to use its original tracker behavior.
+
+The built-in module instances are fixed. Create and delete requests that target
+these instances return `ter:Action/ter:FixedModules`. Module mutations require
+ACTUATE access and module reads require READ_MEDIA. Analytics
+`GetServiceCapabilities` and Device `GetServices` advertise
+`AnalyticsModuleSupport` and `AnalyticsModuleOptionsSupported` when capabilities
+are requested. The legacy Device `GetCapabilities` Analytics section carries
+`AnalyticsModuleSupport`.
+
+The module contract follows Analytics Service 24.12 §§6.1 and 6.3–6.4 and the
+Analytics, Device, Media and Media2 WSDLs and their schemas from the pinned
+ONVIF 24.12 release. [Analytics Service 24.12](https://www.onvif.org/specs/2412/ONVIF-Analytics-Service-Spec-v2412.pdf)
+· [Pinned WSDLs and schemas](https://github.com/onvif/specs/tree/d7f3684501c4a6d58f879e72e1e3322c120f95e6)
 
 ## Validation
 
@@ -585,12 +624,19 @@ python3 unit_tests/analytics_smoke.py --host 127.0.0.1 --capture /tmp/analytics-
 python3 unit_tests/network_smoke.py --host 127.0.0.1 --advertised-ip 127.0.0.1 --multicast-interface LOCAL_IPV4
 ```
 
+`python3 unit_tests/analytics_modules_smoke.py --binary build/main --contract /contract`
+starts and restarts the source-built server with its own disposable configuration.
+It checks option discovery, SOAP faults and access, capabilities, and persisted
+values through Analytics, Media, and Media2. Mount the pinned schema cache at
+`/contract` to validate the SOAP messages.
+
 The Analytics smoke test creates two Motion Region rules, one Line Detector and
 one LineCounting rule, then replaces one Motion Region rule with a Field Detector.
 It checks SOAP faults, Media/Media2, PullPoint motion/crossing and zone occupancy
 events, aggregated counts and a scheduled reset, and deletes its rules.
-It needs four free rule slots
-and the default synthetic tick interval. Optional response capture supports
+It needs four free rule slots. In the disposable `event.config`, set the enabled
+generators' `EventGenerationTimeout` to 1 and `PullPoint.Timeout` to 2 so events
+and pull responses arrive within the script's receive windows. Optional response capture supports
 external schema validation without adding a runtime XML library dependency.
 
 The Line Detector suite additionally checks defaults and reload, option filtering,

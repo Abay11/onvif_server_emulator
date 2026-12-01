@@ -770,6 +770,14 @@
             "uniqueItems": true,
             "items": { "enum": ["ObjectTracker", "LicensePlateRecognition", "FaceRecognition"] }
           },
+          "objectTrackerSettings": {
+            "type": "object",
+            "properties": {
+              "ClassificationLikelihood": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 },
+              "IncludeBodyDescriptor": { "type": "boolean", "default": true }
+            },
+            "additionalProperties": false
+          },
           "compatibleModuleAnalytics": {
             "oneOf": [
               {

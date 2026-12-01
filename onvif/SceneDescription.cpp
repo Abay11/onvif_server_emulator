@@ -29,11 +29,15 @@ HumanBody SampleHumanBody()
 }
 const std::vector<Module>& Modules()
 {
-	static const std::vector<Module> modules{
-			{ModuleName, ModuleType}, {LprModule, "osrv:LicensePlateRecognition"}, {FaceModule, "osrv:FaceRecognition"}};
+	static const std::vector<Module> modules{{ModuleName,
+																						ModuleType,
+																						{{ClassificationLikelihood, "xs:float", "1", ParameterRange{0, 1}},
+																						 {IncludeBodyDescriptor, "xs:boolean", "true", std::nullopt}}},
+																					 {LprModule, "osrv:LicensePlateRecognition", {}},
+																					 {FaceModule, "osrv:FaceRecognition", {}}};
 	return modules;
 }
-std::string Buffer::Sample(const std::string& source, const std::vector<std::string>& configurations,
+std::string Buffer::Sample(const std::string& source, const std::vector<Configuration>& configurations,
 													 const std::string& input_id, double x, double y, const std::string& utc_time,
 													 const std::string& classification, std::optional<LicensePlate> plate, ImagePtr image,
 													 const std::string& module, std::optional<Vehicle> vehicle, const std::string& parent,
@@ -74,7 +78,7 @@ std::string Buffer::Sample(const std::string& source, const std::vector<std::str
 	Publish(source, configurations, utc_time, deleted, found->second.image ? found->second.id : std::string{}, module);
 	return found->second.id;
 }
-void Buffer::Forget(const std::string& source, const std::vector<std::string>& configurations,
+void Buffer::Forget(const std::string& source, const std::vector<Configuration>& configurations,
 										const std::string& input_id, const std::string& utc_time)
 {
 	std::lock_guard lock(mutex_);
@@ -88,7 +92,7 @@ void Buffer::Forget(const std::string& source, const std::vector<std::string>& c
 	src->second.objects.erase(object);
 	Publish(source, configurations, utc_time, {id});
 }
-void Buffer::Publish(const std::string& source, const std::vector<std::string>& configurations,
+void Buffer::Publish(const std::string& source, const std::vector<Configuration>& configurations,
 										 const std::string& utc_time, const std::vector<std::string>& deleted,
 										 const std::string& image_object_id, const std::string& module)
 {
@@ -97,14 +101,22 @@ void Buffer::Publish(const std::string& source, const std::vector<std::string>& 
 		auto frame = std::make_shared<Frame>();
 		frame->sequence = ++sequence_;
 		frame->video_source = source;
-		frame->configuration = configuration;
+		frame->configuration = configuration.token;
 		frame->utc_time = utc_time;
 		frame->image_object_id = image_object_id;
 		frame->module = module;
 		frame->deleted = deleted;
 		for (const auto& [_, object] : sources_.at({source, module}).objects)
-			frame->objects.push_back(object);
-		latest_[{source, configuration, module}] = frame;
+		{
+			auto& published = frame->objects.emplace_back(object);
+			if (module == ModuleName)
+			{
+				published.classification_likelihood = configuration.tracker.likelihood;
+				if (!configuration.tracker.include_body)
+					published.body.reset();
+			}
+		}
+		latest_[{source, configuration.token, module}] = frame;
 		frames_.push_back(std::move(frame));
 		if (frames_.size() > MaxFrames)
 			frames_.pop_front();
@@ -181,7 +193,7 @@ boost::property_tree::ptree FrameXml(const Frame& frame)
 		if (!object.classification.empty())
 		{
 			node.put("tt:Appearance.tt:Class.tt:Type", object.classification);
-			node.put("tt:Appearance.tt:Class.tt:Type.<xmlattr>.Likelihood", 1);
+			node.put("tt:Appearance.tt:Class.tt:Type.<xmlattr>.Likelihood", object.classification_likelihood);
 		}
 		if (object.vehicle)
 		{

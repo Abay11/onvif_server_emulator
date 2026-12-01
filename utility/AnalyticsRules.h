@@ -17,6 +17,8 @@ namespace osrv { class DetectorControls; }
 
 namespace utility
 {
+boost::property_tree::ptree ParseAnalyticsXml(const std::string& xml);
+
 class RuleFault : public std::runtime_error
 {
 public:
@@ -39,6 +41,7 @@ public:
 	AnalyticsRules(const Tree& profiles, SaveRules save, Clock clock = std::chrono::system_clock::now,
 			lpr::Images images = {}, face::Images faces = {});
 	Tree Execute(const std::string& operation, const std::string& xml);
+	void CommitTrackerSettings(const std::string& token, const Tree& settings, const std::function<void()>& persist);
 	Tree Snapshot() const;
 	Tree DefaultRule(const std::string& token, const std::string& type) const;
 	void BindControls(std::shared_ptr<osrv::DetectorControls> controls);
@@ -65,6 +68,7 @@ public:
 	static constexpr const char* Topic = "tns1:RuleEngine/MotionRegionDetector/Motion";
 
 private:
+	std::vector<osrv::scene::Configuration> TrackerConfigurations(const std::string& videoSource) const;
 	Message Notification(const std::string& token, const Tree& rule, const std::string& operation, bool state) const;
 	Message CountNotification(const std::string& token, const Tree& rule, const std::string& operation, int count) const;
 	Message FieldNotification(const std::string& token, const Tree& rule, const std::string& operation,

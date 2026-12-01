@@ -196,6 +196,17 @@ def main():
                 return
         raise TimeoutError("No LPR descriptor in scene-only stream")
 
+    def tracker_settings(client, likelihood, descriptor):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            root = client.document()
+            for appearance in root.findall(f".//{{{T}}}Frame[@Source='{MODULE}']/{{{T}}}Object/{{{T}}}Appearance"):
+                kind = appearance.find(f"{{{T}}}Class/{{{T}}}Type")
+                if kind.text == "Human" and float(kind.get("Likelihood")) == likelihood:
+                    if (appearance.find(f"{{{T}}}HumanBody") is not None) == descriptor:
+                        return
+        raise TimeoutError("Tracker settings did not reach the active RTSP stream")
+
     def quiet(client):
         for _ in range(3):
             root = client.document()
@@ -205,7 +216,16 @@ def main():
     rule_created = False
     plate_rule_created = False
     face_rule_created = False
+    tracker_modified = False
     subscription = None
+
+    def modify_tracker(likelihood, descriptor):
+        analytics("ModifyAnalyticsModules", '<m:ConfigurationToken>AnalyticsConfig_0</m:ConfigurationToken>'
+                  f'<m:AnalyticsModule Name="{MODULE}" Type="osrv:{MODULE}"><tt:Parameters>'
+                  f'<tt:SimpleItem Name="ClassificationLikelihood" Value="{likelihood}"/>'
+                  f'<tt:SimpleItem Name="IncludeBodyDescriptor" Value="{descriptor}"/>'
+                  '</tt:Parameters></m:AnalyticsModule>')
+
     try:
         caps = analytics("GetServiceCapabilities")
         assert caps.find(f".//{{{ANALYTICS}}}Capabilities").get("SupportedMetadata") == "true"
@@ -244,6 +264,12 @@ def main():
         with ExitStack() as stack:
             first = receiver(stack, "ProfileToken0")
             frame(first)
+            modify_tracker("0.25", "false")
+            tracker_modified = True
+            tracker_settings(first, 0.25, False)
+            modify_tracker("1", "true")
+            tracker_modified = False
+            tracker_settings(first, 1, True)
             plate_frame(first)  # Scene observations exist before an LPR rule is created.
             isolated = receiver(stack, "ProfileToken1", "udp")
             quiet(isolated)
@@ -397,8 +423,10 @@ def main():
         print("PASS scene TCP/UDP, fixed module discovery, schema/geometry, analytics selection, profile isolation, "
               "active-session snapshots, line ObjectId/UtcTime and LPR plate/country/confidence/box/UtcTime "
               "across scene/RTSP/PullPoint, downloadable PNG ImageRef and matching base64 Image, independent modules, "
-              "Face ObjectId/UtcTime and nonempty HumanFace/HumanBody descriptors in SOAP and RTP")
+              "Face ObjectId/UtcTime, HumanFace/HumanBody descriptors, and active tracker settings in RTP")
     finally:
+        if tracker_modified:
+            modify_tracker("1", "true")
         if subscription:
             call(subscription, "Unsubscribe")
         if rule_created:

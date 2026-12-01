@@ -27,32 +27,47 @@ const std::string Schema = "http://www.onvif.org/ver10/schema";
 const std::string Analytics = "http://www.onvif.org/ver20/analytics/wsdl";
 const std::string Rules = "http://www.onvif.org/ver20/analytics";
 
-// Resolve both element names and QName values using their in-scope namespaces.
-Tree canonical(const Tree& input, std::map<std::string, std::string> ns = {})
+using Namespaces = std::map<std::string, std::string>;
+
+void readNamespaces(const Tree& node, Namespaces& ns)
 {
-	if (auto attrs = input.get_child_optional("<xmlattr>"))
+	if (auto attrs = node.get_child_optional("<xmlattr>"))
 		for (const auto& [key, value] : *attrs)
 			if (key == "xmlns")
 				ns[""] = value.data();
 			else if (key.starts_with("xmlns:"))
 				ns[key.substr(6)] = value.data();
-	auto qname = [&](std::string value) {
-		boost::algorithm::trim(value);
-		auto colon = value.find(':');
-		auto prefix = colon == std::string::npos ? "" : value.substr(0, colon);
-		auto local = colon == std::string::npos ? value : value.substr(colon + 1);
-		auto uri = ns[prefix];
-		std::string tag = "unknown";
-		if (uri == Schema)
-			tag = "tt";
-		else if (uri == Analytics)
-			tag = "tan";
-		else if (uri == Rules)
-			tag = "axt";
-		else if (uri == "http://www.w3.org/2003/05/soap-envelope")
-			tag = "s";
-		return tag + ":" + local;
-	};
+}
+
+std::string qname(std::string value, const Namespaces& ns)
+{
+	boost::algorithm::trim(value);
+	auto colon = value.find(':');
+	auto prefix = colon == std::string::npos ? "" : value.substr(0, colon);
+	auto local = colon == std::string::npos ? value : value.substr(colon + 1);
+	if (local.empty() || local.find_first_of(": \t\r\n") != std::string::npos ||
+			(colon != std::string::npos && prefix.empty()))
+		return {};
+	const auto binding = ns.find(prefix);
+	if (!prefix.empty() && (binding == ns.end() || binding->second.empty()))
+		return {};
+	const auto uri = binding == ns.end() ? std::string_view{} : std::string_view(binding->second);
+	if (uri == Schema)
+		return "tt:" + local;
+	if (uri == Analytics)
+		return "tan:" + local;
+	if (uri == Rules)
+		return "axt:" + local;
+	if (uri == "http://www.w3.org/2003/05/soap-envelope")
+		return "s:" + local;
+	if (uri == osrv::scene::ModuleNamespace)
+		return "osrv:" + local;
+	return "{" + std::string(uri) + "}" + local;
+}
+
+// Resolve element names and QName values where they are declared.
+Tree canonical(const Tree& input, const Namespaces& ns)
+{
 	Tree result;
 	result.data() = input.data();
 	for (const auto& [key, value] : input)
@@ -61,22 +76,17 @@ Tree canonical(const Tree& input, std::map<std::string, std::string> ns = {})
 		{
 			for (const auto& [attr, content] : value)
 				if (attr != "xmlns" && !attr.starts_with("xmlns:"))
-					result.put("<xmlattr>." + attr, attr == "Type" ? qname(content.data()) : content.data());
+					result.put("<xmlattr>." + attr, attr == "Type" ? qname(content.data(), ns) : content.data());
 		}
 		else if (key != "<xmlcomment>")
 		{
-			auto outer = ns;
-			if (auto attrs = value.get_child_optional("<xmlattr>"))
-				for (const auto& [attr, content] : *attrs)
-					if (attr == "xmlns")
-						ns[""] = content.data();
-					else if (attr.starts_with("xmlns:"))
-						ns[attr.substr(6)] = content.data();
-			auto child = canonical(value, ns);
-			if (qname(key) == "tan:RuleType")
-				child.data() = qname(value.data());
-			result.add_child(qname(key), child);
-			ns = std::move(outer);
+			auto bindings = ns;
+			readNamespaces(value, bindings);
+			auto name = qname(key, bindings);
+			auto child = canonical(value, bindings);
+			if (name == "tan:RuleType" || name == "tan:Type")
+				child.data() = qname(value.data(), bindings);
+			result.push_back({name, std::move(child)});
 		}
 	}
 	return result;
@@ -211,6 +221,11 @@ Tree readRule(const Tree& xml, const Tree& src, const Tree* previous)
 }
 } // namespace
 
+Tree ParseAnalyticsXml(const std::string& xml)
+{
+	return canonical(exns::to_ptree(xml), {});
+}
+
 bool AnalyticsRules::SupportsRule(const Tree& cfg, std::string_view type)
 {
 	const auto supported = cfg.get_child_optional("supportedRules");
@@ -302,6 +317,16 @@ AnalyticsRules::Tree AnalyticsRules::Snapshot() const
 	std::lock_guard lock(mutex_);
 	return profiles_;
 }
+void AnalyticsRules::CommitTrackerSettings(const std::string& token, const Tree& settings,
+																					 const std::function<void()>& persist)
+{
+	std::lock_guard lock(mutex_);
+	auto& current = config(profiles_, token);
+	auto updated = current;
+	updated.put_child(osrv::scene::TrackerSettingsKey, settings);
+	persist();
+	current.swap(updated);
+}
 void AnalyticsRules::BindControls(std::shared_ptr<osrv::DetectorControls> controls)
 {
 	std::lock_guard lock(mutex_);
@@ -354,7 +379,7 @@ AnalyticsRules::Tree AnalyticsRules::Execute(const std::string& operation, const
 	std::lock_guard lock(mutex_);
 	try
 	{
-		auto document = canonical(exns::to_ptree(xml));
+		auto document = ParseAnalyticsXml(xml);
 		if (document.size() != 1 || document.count("s:Envelope") != 1)
 			throw RuleFault("InvalidRule");
 		const auto& envelope = document.get_child("s:Envelope");
@@ -629,6 +654,26 @@ std::deque<AnalyticsRules::Message> AnalyticsRules::Sample(double x, double y, d
 	return result;
 }
 
+std::vector<osrv::scene::Configuration> AnalyticsRules::TrackerConfigurations(const std::string& videoSource) const
+{
+	namespace scene = osrv::scene;
+	std::vector<scene::Configuration> configurations;
+	const Tree empty;
+	for (const auto& [_, cfg] : profiles_.get_child("Analytics"))
+	{
+		auto token = cfg.get<std::string>("token");
+		if (!SupportsModule(cfg, scene::ModuleName, true) ||
+				source(profiles_, token).get<std::string>("SourceToken") != videoSource)
+			continue;
+		const auto& settings = cfg.get_child(scene::TrackerSettingsKey, empty);
+		scene::TrackerSettings tracker;
+		tracker.likelihood = settings.get(scene::ClassificationLikelihood, tracker.likelihood);
+		tracker.include_body = settings.get(scene::IncludeBodyDescriptor, tracker.include_body);
+		configurations.push_back({std::move(token), tracker});
+	}
+	return configurations;
+}
+
 std::deque<AnalyticsRules::Message> AnalyticsRules::SampleObject(const std::string& videoSource,
 																																 const std::string& objectId, double x, double y,
 																																 const std::string& classification)
@@ -642,11 +687,7 @@ std::deque<AnalyticsRules::Message> AnalyticsRules::SampleObject(const std::stri
 	auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
 	auto utc = datetime::posix_datetime_to_utc(boost::posix_time::ptime(boost::gregorian::date(1970, 1, 1)) +
 																						 boost::posix_time::microseconds(micros));
-	std::vector<std::string> configurations;
-	for (const auto& [_, cfg] : profiles_.get_child("Analytics"))
-		if (source(profiles_, cfg.get<std::string>("token")).get<std::string>("SourceToken") == videoSource &&
-				SupportsModule(cfg, osrv::scene::ModuleName, true))
-			configurations.push_back(cfg.get<std::string>("token"));
+	auto configurations = TrackerConfigurations(videoSource);
 	auto sceneId =
 			configurations.empty()
 					? objectId
@@ -715,11 +756,7 @@ void AnalyticsRules::ForgetObject(const std::string& videoSource, const std::str
 	auto utc = datetime::posix_datetime_to_utc(boost::posix_time::ptime(boost::gregorian::date(1970, 1, 1)) +
 																						 boost::posix_time::microseconds(micros));
 	const auto pendingStart = pending_fields_.size();
-	std::vector<std::string> configurations;
-	for (const auto& [_, cfg] : profiles_.get_child("Analytics"))
-		if (source(profiles_, cfg.get<std::string>("token")).get<std::string>("SourceToken") == videoSource)
-			configurations.push_back(cfg.get<std::string>("token"));
-	scenes_->Forget(videoSource, configurations, objectId, utc);
+	scenes_->Forget(videoSource, TrackerConfigurations(videoSource), objectId, utc);
 	for (const auto& [_, cfg] : profiles_.get_child("Analytics"))
 	{
 		auto token = cfg.get<std::string>("token");
@@ -885,11 +922,11 @@ std::deque<AnalyticsRules::Message> AnalyticsRules::SamplePlate(const std::strin
 	auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
 	auto utc = datetime::posix_datetime_to_utc(boost::posix_time::ptime(boost::gregorian::date(1970, 1, 1)) +
 																						 boost::posix_time::microseconds(micros));
-	std::vector<std::string> configurations;
+	std::vector<osrv::scene::Configuration> configurations;
 	for (const auto& [_, cfg] : profiles_.get_child("Analytics"))
 		if (source(profiles_, cfg.get<std::string>("token")).get<std::string>("SourceToken") == videoSource &&
 				SupportsModule(cfg, osrv::scene::LprModule, true))
-			configurations.push_back(cfg.get<std::string>("token"));
+			configurations.push_back({cfg.get<std::string>("token"), {}});
 	// Scene observations precede rule filtering and event throttling. Length-prefix the country to keep IDs unambiguous.
 	if (!configurations.empty())
 	{
@@ -1009,11 +1046,11 @@ std::deque<AnalyticsRules::Message> AnalyticsRules::SampleFace(const std::string
 	auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
 	auto utc = datetime::posix_datetime_to_utc(boost::posix_time::ptime(boost::gregorian::date(1970, 1, 1)) +
 																						 boost::posix_time::microseconds(micros));
-	std::vector<std::string> configurations;
+	std::vector<osrv::scene::Configuration> configurations;
 	for (const auto& [_, cfg] : profiles_.get_child("Analytics"))
 		if (source(profiles_, cfg.get<std::string>("token")).get<std::string>("SourceToken") == videoSource &&
 				SupportsModule(cfg, osrv::scene::FaceModule, true))
-			configurations.push_back(cfg.get<std::string>("token"));
+			configurations.push_back({cfg.get<std::string>("token"), {}});
 	std::string objectId;
 	if (!configurations.empty())
 		objectId = scenes_->Sample(videoSource, configurations, "face:" + std::to_string(sample.imageIndex), 0, 0.125, utc,

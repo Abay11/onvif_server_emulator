@@ -1,7 +1,8 @@
 #include "device_service.h"
-#include "deviceio_service.h"
 #include "../utility/ChannelTopology.h"
 #include "../utility/MediaProfilesManager.h"
+#include "analytics_service.h"
+#include "deviceio_service.h"
 
 #include "../onvif/OnvifRequest.h"
 
@@ -102,6 +103,8 @@ struct GetCapabilitiesHandler : public OnvifRequestBase
 		};
 
 		auto capabilities_config = service_configs_->get_child("GetCapabilities");
+		if (auto analyticsCapabilities = capabilities_config.get_child_optional("Analytics"))
+			analyticsCapabilities->put("AnalyticsModuleSupport", analytics::ModuleSupport);
 		capabilities_config.put("Extension.DeviceIO.AudioOutputs", manager_.AudioOutputs().size());
 		if (const auto* topology = manager_.Topology())
 		{
@@ -260,7 +263,8 @@ struct GetServicesHandler : public OnvifRequestBase
 		std::istringstream is(request_str);
 		pt::xml_parser::read_xml(is, xml_tree);
 
-		auto isNeedIncludeCaps = exns::find_hierarchy("Envelope.Body.GetServices.IncludeCapability", xml_tree) == "true";
+		const auto includeCapability = exns::find_hierarchy("Envelope.Body.GetServices.IncludeCapability", xml_tree);
+		const bool isNeedIncludeCaps = includeCapability == "true" || includeCapability == "1";
 
 		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
 
@@ -283,12 +287,14 @@ struct GetServicesHandler : public OnvifRequestBase
 			xml_service_node.put("tds:XAddr", address + node.get<std::string>("XAddr"));
 
 			static const std::unordered_map<std::string, std::string> maps = {
-					{"http://www.onvif.org/ver20/analytics/wsdl", "tan"},
 					{"http://www.onvif.org/ver20/ptz/wsdl", "tptz"}
 			};
 
 			pt::ptree def;
-			if (const auto& caps = node.get_child("Capabilities", def); isNeedIncludeCaps && !caps.empty())
+			const auto& caps = node.get_child("Capabilities", def);
+			if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver20/analytics/wsdl")
+				xml_service_node.add_child("tds:Capabilities.tan:Capabilities", analytics::serviceCapabilities(caps));
+			else if (isNeedIncludeCaps && !caps.empty())
 			{
 				const auto& ns_tag = maps.at(ns);
 				for (const auto& [caps_key, caps_value] : caps)

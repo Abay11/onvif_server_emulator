@@ -107,7 +107,8 @@ def run(args):
     try:
 
         caps = soap("GetServiceCapabilities").find(".//tan:Capabilities", NS)
-        assert caps.attrib["RuleSupport"] == "true" and caps.attrib["AnalyticsModuleSupport"] == "false"
+        assert caps.attrib["RuleSupport"] == "true" and caps.attrib["AnalyticsModuleSupport"] == "true"
+        assert caps.attrib["AnalyticsModuleOptionsSupported"] == "true"
         properties = soap("GetEventProperties", service="event", prefix="tet")
         descriptions = properties.findall(".//tt:MessageDescription", NS)
         assert any({n.attrib["Name"] for n in d.findall("tt:Source/tt:SimpleItemDescription", NS)} ==
@@ -195,11 +196,12 @@ def run(args):
         created = soap("CreatePullPointSubscription", service="event", prefix="tet")
         subscription = next(n.text for n in created.iter() if n.tag.endswith("}Address"))
         soap("SetSynchronizationPoint", prefix="tet", url=subscription)
-        seen_on = seen_off = seen_initialized = seen_crossed = False
+        seen_on = seen_off = seen_initialized = False
+        crossed_object = None
         count_initialized = count_changed = False
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not (
-                seen_on and seen_off and seen_initialized and seen_crossed and count_initialized and count_changed):
+                seen_on and seen_off and seen_initialized and crossed_object and count_initialized and count_changed):
             events = soap("PullMessages", "<tet:Timeout>PT2S</tet:Timeout><tet:MessageLimit>100</tet:MessageLimit>",
                           prefix="tet", url=subscription)
             for notification in events.findall(".//wsnt:NotificationMessage", NS):
@@ -225,8 +227,10 @@ def run(args):
                     if source["Rule"] == line_name:
                         assert source["AnalyticsConfiguration"] == args.token and source["VideoSource"]
                         value = message.find("tt:Data/tt:SimpleItem", NS)
-                        assert value.attrib == {"Name": "ObjectId", "Value": "1"}
-                        seen_crossed = True
+                        assert value.attrib["Name"] == "ObjectId" and int(value.attrib["Value"]) > 0
+                        if crossed_object is None:
+                            crossed_object = value.attrib["Value"]
+                        assert value.attrib["Value"] == crossed_object
                     continue
                 if not topic.endswith("RuleEngine/MotionRegionDetector/Motion"):
                     continue
@@ -243,8 +247,8 @@ def run(args):
                     elif message.attrib["PropertyOperation"] == "Changed":
                         seen_on |= value.attrib["Value"] == "true"
                         seen_off |= value.attrib["Value"] == "false"
-        assert seen_on and seen_off and seen_initialized and seen_crossed, (
-            seen_on, seen_off, seen_initialized, seen_crossed)
+        assert seen_on and seen_off and seen_initialized and crossed_object, (
+            seen_on, seen_off, seen_initialized, crossed_object)
         assert count_initialized and count_changed, (count_initialized, count_changed)
         soap("ModifyRules", token + rule(name, False))
         result = soap("GetRules", token)

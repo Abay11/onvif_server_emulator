@@ -20,9 +20,34 @@ inline constexpr const char* ModuleNamespace = "urn:onvif-server-emulator:analyt
 
 inline constexpr const char* LprModule = "LicensePlateRecognition";
 inline constexpr const char* FaceModule = "FaceRecognition";
+inline constexpr const char* TrackerSettingsKey = "objectTrackerSettings";
+inline constexpr const char* ClassificationLikelihood = "ClassificationLikelihood";
+inline constexpr const char* IncludeBodyDescriptor = "IncludeBodyDescriptor";
+struct TrackerSettings
+{
+	float likelihood = 1;
+	bool include_body = true;
+};
+struct Configuration
+{
+	std::string token;
+	TrackerSettings tracker;
+};
+struct ParameterRange
+{
+	float min, max;
+};
+struct ModuleParameter
+{
+	const char* name;
+	const char* type;
+	const char* default_value;
+	std::optional<ParameterRange> range;
+};
 struct Module
 {
 	std::string name, type;
+	std::vector<ModuleParameter> parameters;
 };
 const std::vector<Module>& Modules();
 
@@ -69,6 +94,7 @@ struct Object
 	std::string parent;
 	std::optional<HumanFace> face;
 	std::optional<HumanBody> body;
+	float classification_likelihood = 1;
 };
 struct Frame
 {
@@ -96,13 +122,13 @@ public:
 class Buffer : public ISource
 {
 public:
-	std::string Sample(const std::string& source, const std::vector<std::string>& configurations,
+	std::string Sample(const std::string& source, const std::vector<Configuration>& configurations,
 										 const std::string& input_id, double x, double y, const std::string& utc_time,
 										 const std::string& classification = {}, std::optional<LicensePlate> plate = {},
 										 ImagePtr image = {}, const std::string& module = ModuleName, std::optional<Vehicle> vehicle = {},
 										 const std::string& parent = {}, std::optional<HumanFace> face = {},
 										 std::optional<HumanBody> body = {});
-	void Forget(const std::string& source, const std::vector<std::string>& configurations, const std::string& input_id,
+	void Forget(const std::string& source, const std::vector<Configuration>& configurations, const std::string& input_id,
 							const std::string& utc_time);
 	Batch Read(const std::string& source, const std::string& configuration, std::uint64_t after,
 						 std::size_t limit = 8) const override;
@@ -113,7 +139,7 @@ private:
 
 		std::map<std::string, Object> objects;
 	};
-	void Publish(const std::string& source, const std::vector<std::string>& configurations, const std::string& utc_time,
+	void Publish(const std::string& source, const std::vector<Configuration>& configurations, const std::string& utc_time,
 							 const std::vector<std::string>& deleted, const std::string& image_object_id = {},
 							 const std::string& module = ModuleName);
 	mutable std::mutex mutex_;

@@ -297,7 +297,13 @@ validates and stores rule snapshots, alarm state and object history under a mute
 `utility::line` handles Line Detector parameters and geometry. SOAP mutations persist rules
 through the media manager; synthetic event generators read the shared snapshot
 without accessing the manager from the event thread. Media and Media2 serialize
-rules from the manager's current tree. The fixed `ObjectTracker`, `LicensePlateRecognition` and `FaceRecognition` modules
+rules from the manager's current tree. The Analytics service also uses that tree
+for supported-module options and shares installed-module serialization with Media
+and Media2. Tracker parameter updates acquire the catalog lock before the
+analytics snapshot lock. A successful save updates the snapshot used to publish
+tracker frames for each analytics configuration.
+
+The fixed `ObjectTracker`, `LicensePlateRecognition` and `FaceRecognition` modules
 publish immutable scene snapshots from the same samples used by Line Detector,
 Line Counting, Field Detector, License Plate Recognition and Face Recognition. Each module has its own Frame.Source and state. LPR observations
 include LicensePlateInfo and share plate geometry, confidence and sample UTC with

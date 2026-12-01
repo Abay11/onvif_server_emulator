@@ -1,4 +1,5 @@
 #include "MediaProfilesManager.h"
+#include "../onvif/SceneDescription.h"
 #include "ChannelTopology.h"
 
 #include <boost/property_tree/json_parser.hpp>
@@ -8,8 +9,9 @@
 #include <filesystem>
 #include <format>
 #include <glib.h>
-#include <system_error>
+#include <regex>
 #include <set>
+#include <system_error>
 #include <unistd.h>
 
 namespace pt = boost::property_tree;
@@ -35,7 +37,8 @@ std::string MediaJson(const pt::ptree& tree, const std::string& key, bool mediaD
 	if (tree.empty())
 	{
 		if (catalogEntry || arrays.contains(key) || key == "unassignedProfiles") return "[]";
-		if (key == "Namespaces") return "{}";
+		if (key == "Namespaces" || key == osrv::scene::TrackerSettingsKey)
+			return "{}";
 		return Quote(tree.data());
 	}
 	const bool array = key != "Namespaces" && tree.front().first.empty();
@@ -46,7 +49,18 @@ std::string MediaJson(const pt::ptree& tree, const std::string& key, bool mediaD
 		if (!first) result += ',';
 		first = false;
 		if (!array) result += Quote(name) + ':';
-		result += MediaJson(child, name, false, mediaDocument || key == "media");
+		if (key == osrv::scene::TrackerSettingsKey && name == osrv::scene::ClassificationLikelihood)
+		{
+			// Retain the numeric spelling so the topology's persisted snapshot compares equal on the next save.
+			static const std::regex number(R"(-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)");
+			if (!std::regex_match(child.data(), number))
+				throw std::invalid_argument("Invalid ObjectTracker classification likelihood");
+			result += child.data();
+		}
+		else if (key == osrv::scene::TrackerSettingsKey && name == osrv::scene::IncludeBodyDescriptor)
+			result += child.get_value<bool>() ? "true" : "false";
+		else
+			result += MediaJson(child, name, false, mediaDocument || key == "media");
 	}
 	return result + (array ? "]" : "}");
 }
@@ -83,7 +97,7 @@ void ConfigsReaderWriter::UseSnapshot(const pt::ptree& tree, std::function<void(
 	persist_ = std::move(persist);
 }
 
-void ConfigsReaderWriter::Save() const
+void ConfigsReaderWriter::Save(bool notify) const
 {
 	if (!configsTree_)
 	{
@@ -96,7 +110,7 @@ void ConfigsReaderWriter::Save() const
 		if (before_publish_)
 			before_publish_();
 		persist_(*configsTree_);
-		if (on_save_)
+		if (notify && on_save_)
 			on_save_();
 		return;
 	}
@@ -104,10 +118,10 @@ void ConfigsReaderWriter::Save() const
 	if (std::filesystem::path(filePath_).filename() == "media_profiles.config") candidate << MediaConfigJson(*configsTree_);
 	else pt::write_json(candidate, *configsTree_);
 	const auto json = candidate.str();
-	SaveJson(json);
+	SaveJson(json, notify);
 }
 
-void ConfigsReaderWriter::SaveJson(const std::string& json) const
+void ConfigsReaderWriter::SaveJson(const std::string& json, bool notify) const
 {
 	if (before_save_) before_save_(json);
 
@@ -126,7 +140,7 @@ void ConfigsReaderWriter::SaveJson(const std::string& json) const
 		if (std::filesystem::exists(current))
 			std::filesystem::permissions(temporary, current.permissions());
 		std::filesystem::rename(temporary, filePath_);
-		if (on_save_)
+		if (notify && on_save_)
 			on_save_();
 	}
 	catch (...)
