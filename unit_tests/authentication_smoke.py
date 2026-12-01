@@ -87,28 +87,30 @@ def check_role_permissions(configs, mechanism):
         return call(payload, path, authorize(challenge, "SHA-256", login, password, path))
 
     device_path = "/onvif/device_service"
-    media_path = "/onvif/media2_service"
-    media_ns = "http://www.onvif.org/ver20/media/wsdl"
-    profile_file = configs / "media_profiles.config"
+    profile_file = configs / "channels.config"
     for login, password in (("u", "u1"), ("o", "o1"), ("a", "a1")):
         assert invoke("<d:GetDeviceInformation/>", DEVICE, device_path, login, password)[0] == 200
-        assert invoke("<d:GetProfiles/>", media_ns, media_path, login, password)[0] == 200
-        before = profile_file.read_bytes()
-        operation = f"<d:CreateProfile><d:Name>role-test-{login}</d:Name></d:CreateProfile>"
-        result = invoke(operation, media_ns, media_path, login, password)
-        if login == "u":
-            check_not_authorized(result)
-            assert profile_file.read_bytes() == before, "Denied profile creation modified persisted settings"
-            # Even malformed requests must be denied before invoking the operation handler.
-            check_not_authorized(invoke("<d:CreateProfile/>", media_ns, media_path, login, password))
-        else:
+        for service, version in (("media", "10"), ("media2", "20")):
+            media_path = f"/onvif/{service}_service"
+            media_ns = f"http://www.onvif.org/ver{version}/media/wsdl"
+            delete_field = "ProfileToken" if service == "media" else "Token"
+            assert invoke("<d:GetProfiles/>", media_ns, media_path, login, password)[0] == 200
+            before = profile_file.read_bytes()
+            operation = f"<d:CreateProfile><d:Name>role-test-{login}</d:Name></d:CreateProfile>"
+            result = invoke(operation, media_ns, media_path, login, password)
+            if login == "u":
+                check_not_authorized(result)
+                check_not_authorized(invoke("<d:CreateProfile/>", media_ns, media_path, login, password))
+                check_not_authorized(invoke("<d:DeleteProfile/>", media_ns, media_path, login, password))
+                assert profile_file.read_bytes() == before, "Denied profile mutation modified saved topology"
+                continue
             assert result[0] == 200, result
-            profile = ET.fromstring(result[2]).find(f".//{{{media_ns}}}Token")
-            assert profile is not None, result
+            response = ET.fromstring(result[2])
+            profile_token = (response.find(f".//{{{media_ns}}}Profile").get("token") if service == "media"
+                             else response.find(f".//{{{media_ns}}}Token").text)
             assert profile_file.read_bytes() != before
-            result = invoke(f"<d:DeleteProfile><d:Token>{profile.text}</d:Token></d:DeleteProfile>",
-                            media_ns, media_path, login, password)
-            assert result[0] == 200, result
+            delete = f"<d:DeleteProfile><d:{delete_field}>{profile_token}</d:{delete_field}></d:DeleteProfile>"
+            assert invoke(delete, media_ns, media_path, login, password)[0] == 200
         if login != "a":
             check_not_authorized(invoke("<d:SystemReboot/>", DEVICE, device_path, login, password))
             assert invoke("<d:GetDeviceInformation/>", DEVICE, device_path, login, password)[0] == 200

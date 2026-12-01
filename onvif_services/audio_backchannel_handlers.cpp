@@ -384,7 +384,11 @@ private:
 		const auto tokenElement = operation.Child("ConfigurationToken", uri);
 		const auto* profile =
 				(profileElement.xml || compatible) ? &manager_.GetProfileByToken(profileElement.Text()) : nullptr;
-		const auto* exact = (tokenElement.xml || single) ? &manager_.GetConfigByToken(tokenElement.Text(), type_) : nullptr;
+		auto configurationToken = tokenElement.Text();
+		if (!tokenElement.xml && options && encoder && profile)
+			configurationToken = profile->get<std::string>(type_, "");
+		const auto* exact = (tokenElement.xml || single || !configurationToken.empty())
+				? &manager_.GetConfigByToken(configurationToken, type_) : nullptr;
 		pt::ptree result, outputOptions;
 		std::set<std::string_view> variants, owners;
 		bool any = false;

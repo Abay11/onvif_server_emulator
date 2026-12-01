@@ -29,6 +29,26 @@ namespace pt = boost::property_tree;
 
 namespace osrv
 {
+namespace
+{
+void WriteProfileFault(HttpServer::Response& response, const std::map<std::string, std::string>& ns,
+		const char* reason, const char* subcode, const char* detail, bool receiver = false)
+{
+	auto envelope = utility::soap::getEnvelopeTree(ns);
+	auto& fault = envelope.add_child("s:Body.s:Fault", {});
+	fault.put("s:Code.s:Value", receiver ? "s:Receiver" : "s:Sender");
+	fault.put("s:Code.s:Subcode.s:Value", subcode);
+	fault.put("s:Code.s:Subcode.s:Subcode.s:Value", detail);
+	fault.put("s:Reason.s:Text", reason);
+	fault.put("s:Reason.s:Text.<xmlattr>.xml:lang", "en");
+	pt::ptree document;
+	document.add_child("s:Envelope", envelope);
+	std::ostringstream xml;
+	pt::write_xml(xml, document);
+	utility::http::fillResponseWithHeaders(response, xml.str(),
+			receiver ? utility::http::ServerErrorDefaultWriter : utility::http::ClientErrorDefaultWriter);
+}
+}
 
 struct RequestHandler
 {
@@ -138,6 +158,18 @@ public:
 				pt::write_xml(os, root_tree);
 
 				utility::http::fillResponseWithHeaders(*response, os.str(), utility::http::ClientErrorDefaultWriter);
+			}
+			catch (const osrv::profile_exists& e)
+			{
+				WriteProfileFault(*response, xml_ns_, e.what(), "ter:InvalidArgVal", "ter:ProfileExists");
+			}
+			catch (const osrv::profile_capacity_reached& e)
+			{
+				WriteProfileFault(*response, xml_ns_, e.what(), "ter:Action", "ter:MaxNVTProfiles", true);
+			}
+			catch (const osrv::deletion_of_fixed_profile& e)
+			{
+				WriteProfileFault(*response, xml_ns_, e.what(), "ter:Action", "ter:DeletionOfFixedProfile");
 			}
 			catch (const osrv::invalid_token& e)
 			{

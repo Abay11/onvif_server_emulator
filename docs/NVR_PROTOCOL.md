@@ -28,6 +28,18 @@ SOAP, XML MIME, XOP and WS-Notification imports when loading the schemas.
 
 ## Operation checks
 
+- Media 24.12 §5.2 and Media2 26.06 §5.1 define the profile lifecycle.
+  Both services use `ACTUATE` for creation and deletion. Media takes
+  `Name` and an optional `Token` and returns a `trt:Profile` of type
+  `tt:Profile` without configuration attachments. Media2 takes `Name` and optional configuration references
+  and returns `tr2:Token`. Media deletes by `ProfileToken`, and Media2
+  deletes by `Token`. Both deletion responses have empty content.
+  Media reports `Sender/InvalidArgVal/ProfileExists` for a duplicate token.
+  Both services report `Receiver/Action/MaxNVTProfiles` when full and
+  `Sender/InvalidArgVal/NoProfile` or `Sender/Action/DeletionOfFixedProfile`
+  for unknown or fixed profiles. Both `GetServiceCapabilities` responses
+  advertise the same startup capacity in their own `ProfileCapabilities`
+  element's `MaximumNumberOfProfiles` attribute.
 - Media `GetProfile` and `GetCompatible*Configurations` require a
   `ProfileToken`. Media2 `GetProfiles` uses optional `Token` and `Type`
   selectors, while Media2 `Get*Configurations` uses optional
@@ -43,6 +55,11 @@ SOAP, XML MIME, XOP and WS-Notification imports when loading the schemas.
   as persistent. It includes a disabled multicast configuration and a
   `PT60S` session timeout in encoder readback. Media2's multicast element is
   optional. Both services reject active audio multicast settings.
+- Audio encoder options queried by `ProfileToken` alone describe the attached
+  encoder when present. A profile awaiting an encoder attachment reports its
+  compatible encoder options. `ConfigurationToken` selects that encoder and
+  any supplied `ProfileToken` checks compatibility with it. Requests without
+  selectors report device-wide options.
 - Both G.726 packings use SOAP `Encoding=G726`. Discover the configuration
   tokens through Media `GetCompatibleAudioEncoderConfigurations` or Media2
   `GetAudioEncoderConfigurations` with `ProfileToken`, then attach the selected

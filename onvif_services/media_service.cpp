@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <format>
+#include <glib.h>
 
 namespace pt = boost::property_tree;
 
@@ -48,6 +49,205 @@ namespace osrv
 {
 namespace media
 {
+namespace
+{
+struct ProfileElement
+{
+	const pt::ptree& xml;
+	std::string name;
+	std::string uri;
+	std::map<std::string, std::string> namespaces;
+
+	std::vector<ProfileElement> Children() const
+	{
+		std::vector<ProfileElement> fields;
+		for (const auto& [key, node] : xml)
+		{
+			if (key == "<xmlattr>" || key == "<xmlcomment>")
+				continue;
+			auto bindings = namespaces;
+			if (const auto attrs = node.get_child_optional("<xmlattr>"))
+				for (const auto& [attribute, value] : *attrs)
+					if (attribute == "xmlns" || attribute.starts_with("xmlns:"))
+						bindings[attribute == "xmlns" ? "" : attribute.substr(6)] = value.data();
+			const auto colon = key.find(':');
+			const auto prefix = colon == key.npos ? "" : key.substr(0, colon);
+			fields.push_back({node, exns::get_element_without_ns(key), bindings[prefix], std::move(bindings)});
+		}
+		return fields;
+	}
+
+	void Require(std::string_view localName, std::string_view expectedUri) const
+	{
+		if (name != localName || uri != expectedUri)
+			throw well_formed();
+	}
+
+	std::string Text() const
+	{
+		const auto& text = xml.data();
+		if (!Children().empty() || !g_utf8_validate(text.data(), text.size(), nullptr) ||
+				g_utf8_strlen(text.data(), text.size()) > 64)
+			throw well_formed();
+		return text;
+	}
+};
+
+struct ProfileLifecycleHandler : OnvifRequestBase
+{
+	ProfileLifecycleHandler(const std::string& operation, const std::map<std::string, std::string>& ns,
+			const std::shared_ptr<pt::ptree>& configs, const utility::media::MediaProfilesManager& manager, bool media2)
+		: OnvifRequestBase(operation, auth::SECURITY_LEVELS::ACTUATE, ns, configs),
+			manager_(manager), media2_(media2), prefix_(media2 ? "tr2:" : "trt:"),
+			uri_(media2 ? SERVICE_URI::MEDIA2 : SERVICE_URI::MEDIA)
+	{
+	}
+
+	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
+	{
+		const auto document = exns::to_ptree(request->content.string());
+		auto fields = Operation(document).Children();
+		if (fields.empty())
+			throw well_formed();
+
+		pt::ptree result;
+		if (name() == "CreateProfile")
+			result = Create(fields);
+		else
+		{
+			if (fields.size() != 1)
+				throw well_formed();
+			fields.front().Require(media2_ ? "Token" : "ProfileToken", uri_);
+			manager_.Delete(fields.front().Text());
+		}
+		auto envelope = utility::soap::getEnvelopeTree(ns_);
+		envelope.add_child("s:Body." + prefix_ + name() + "Response", result);
+		pt::ptree output;
+		output.add_child("s:Envelope", envelope);
+		std::ostringstream xml;
+		pt::write_xml(xml, output);
+		utility::http::fillResponseWithHeaders(*response, xml.str());
+	}
+
+private:
+	ProfileElement Operation(const pt::ptree& document) const
+	{
+		constexpr std::string_view soap = "http://www.w3.org/2003/05/soap-envelope";
+		const auto roots = ProfileElement{document, {}, {}, {}}.Children();
+		if (roots.size() != 1)
+			throw well_formed();
+		roots.front().Require("Envelope", soap);
+		for (const auto& body : roots.front().Children())
+			if (body.name == "Body")
+			{
+				body.Require("Body", soap);
+				const auto operations = body.Children();
+				if (operations.size() != 1)
+					throw well_formed();
+				operations.front().Require(name(), uri_);
+				return operations.front();
+			}
+		throw well_formed();
+	}
+
+	pt::ptree Create(const std::vector<ProfileElement>& fields) const
+	{
+		fields.front().Require("Name", uri_);
+		const auto profileName = fields.front().Text();
+		pt::ptree result;
+		if (!media2_)
+		{
+			if (fields.size() > 2)
+				throw well_formed();
+			std::optional<std::string> requested;
+			if (fields.size() == 2)
+			{
+				fields[1].Require("Token", uri_);
+				requested = fields[1].Text();
+				if (requested->empty())
+					throw well_formed();
+			}
+			const auto token = manager_.Create(profileName, {}, false, std::move(requested));
+			auto& profile = result.add_child("trt:Profile", {});
+			profile.put("<xmlattr>.token", token);
+			profile.put("<xmlattr>.fixed", false);
+			profile.put("tt:Name", profileName);
+			return result;
+		}
+
+		std::vector<std::pair<std::string, std::string>> configurations;
+		for (auto field = std::next(fields.begin()); field != fields.end(); ++field)
+		{
+			field->Require("Configuration", uri_);
+			const auto reference = field->Children();
+			if (reference.empty() || reference.size() > 2)
+				throw well_formed();
+			reference.front().Require("Type", uri_);
+			const auto type = reference.front().Text();
+			std::string token;
+			if (reference.size() == 2)
+			{
+				reference[1].Require("Token", uri_);
+				token = reference[1].Text();
+			}
+			if (type == "All")
+				continue;
+			if (token.empty())
+				throw no_config();
+			configurations.emplace_back(type, token);
+		}
+		try
+		{
+			result.put("tr2:Token", manager_.Create(profileName, configurations, true));
+		}
+		catch (const invalid_config_type&)
+		{
+			throw no_config();
+		}
+		return result;
+	}
+
+	const utility::media::MediaProfilesManager& manager_;
+	bool media2_;
+	std::string prefix_, uri_;
+};
+}
+
+void AddProfileLifecycleHandlers(std::vector<HandlerSP>& handlers, const std::map<std::string, std::string>& ns,
+		const std::shared_ptr<pt::ptree>& configs, const utility::media::MediaProfilesManager& manager, bool media2)
+{
+	for (const auto* operation : {"CreateProfile", "DeleteProfile"})
+		handlers.push_back(std::make_shared<ProfileLifecycleHandler>(operation, ns, configs, manager, media2));
+}
+
+struct GetServiceCapabilitiesHandler : OnvifRequestBase
+{
+	GetServiceCapabilitiesHandler(const std::map<std::string, std::string>& ns,
+			const std::shared_ptr<pt::ptree>& configs, const utility::media::MediaProfilesManager& manager)
+		: OnvifRequestBase("GetServiceCapabilities", auth::SECURITY_LEVELS::PRE_AUTH, ns, configs), manager_(manager)
+	{
+	}
+
+	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request>) override
+	{
+		pt::ptree capabilities;
+		capabilities.put("<xmlattr>.SnapshotUri", true);
+		capabilities.put("trt:ProfileCapabilities.<xmlattr>.MaximumNumberOfProfiles", manager_.ProfileCapacity());
+		capabilities.put("trt:StreamingCapabilities.<xmlattr>.RTPMulticast", false);
+		capabilities.put("trt:StreamingCapabilities.<xmlattr>.RTP_RTSP_TCP", true);
+		auto envelope = utility::soap::getEnvelopeTree(ns_);
+		envelope.add_child("s:Body.trt:GetServiceCapabilitiesResponse.trt:Capabilities", capabilities);
+		pt::ptree document;
+		document.add_child("s:Envelope", envelope);
+		std::ostringstream xml;
+		pt::write_xml(xml, document);
+		utility::http::fillResponseWithHeaders(*response, xml.str());
+	}
+
+private:
+	const utility::media::MediaProfilesManager& manager_;
+};
+
 struct GetAudioOutputsHandler : public OnvifRequestBase
 {
 	const utility::media::MediaProfilesManager& manager;
@@ -546,6 +746,9 @@ MediaService::MediaService(const std::string& service_uri, const std::string& se
 		: IOnvifService(service_uri, service_name, srv)
 {
 	auto& manager = *srv->MediaProfilesManager();
+	media::AddProfileLifecycleHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, manager, false);
+	requestHandlers_.push_back(
+			std::make_shared<media::GetServiceCapabilitiesHandler>(xml_namespaces_, configs_ptree_, manager));
 	auto add = [&](const std::string& operation, auth::SECURITY_LEVELS level, const std::string& type,
 								 const std::string& element) {
 		requestHandlers_.push_back(std::make_shared<media::ChannelConfigurationHandler>(

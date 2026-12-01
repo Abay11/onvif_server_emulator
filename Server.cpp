@@ -120,6 +120,9 @@ void Server::init(std::function<void()> reboot)
 
 	// Both SOAP services share the manager's authoritative tree. Streaming receives copies.
 	MediaProfilesManager()->ActivateTopology(configs_dir + "channels.config");
+	const PTreeSP media2_config = ServiceConfigs("media2", configs_path_);
+	MediaProfilesManager()->InitializeProfileCapacity(
+			media2_config->get<int>("GetServiceCapabilities2.ProfileCapabilities.MaximumNumberOfProfiles"));
 	profiles_config_ = MediaProfilesManager()->SharedConfigs();
 	auto archive = std::make_shared<RecordingArchive>(configs_dir + "recording_archive.json");
 	server_configs_->archive = archive;

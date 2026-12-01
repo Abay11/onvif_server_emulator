@@ -31,8 +31,6 @@ namespace pt = boost::property_tree;
 
 // the list of implemented methods
 static const std::string AddConfiguration = "AddConfiguration";
-static const std::string CreateProfile = "CreateProfile";
-static const std::string DeleteProfile = "DeleteProfile";
 static const std::string GetAnalyticsConfigurations = "GetAnalyticsConfigurations";
 static const std::string GetProfiles = "GetProfiles";
 static const std::string GetServiceCapabilities = "GetServiceCapabilities";
@@ -92,94 +90,6 @@ struct AddConfigurationHandler : public OnvifRequestBase
 		}
 
 		envelope_tree.add("s:Body.tr2:AddConfigurationResponse", "");
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-
-private:
-	const utility::media::MediaProfilesManager* profiles_mgr_;
-};
-
-struct CreateProfileHandler : public OnvifRequestBase
-{
-	CreateProfileHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& configs,
-											 const utility::media::MediaProfilesManager* profiles_mgr)
-			: OnvifRequestBase(CreateProfile, auth::SECURITY_LEVELS::ACTUATE, xs, configs), profiles_mgr_(profiles_mgr)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-
-		std::string profile_name;
-
-		auto request_str = request->content.string();
-		std::istringstream is(request_str);
-		pt::ptree xml_tree;
-		pt::xml_parser::read_xml(is, xml_tree);
-		profile_name = exns::find_hierarchy("Envelope.Body.CreateProfile.Name", xml_tree);
-		std::vector<std::pair<std::string, std::string>> configurations;
-		for (auto item : exns::find_hierarchy_elements("Envelope.Body.CreateProfile.Configuration", xml_tree))
-		{
-			auto type = exns::find_hierarchy("Type", item->second);
-			auto token = exns::find_hierarchy("Token", item->second);
-			if (type.empty() || token.empty())
-				throw no_config();
-			configurations.emplace_back(type, token);
-		}
-		try
-		{
-			profiles_mgr_->Create(profile_name, configurations, true);
-		}
-		catch (const invalid_config_type&)
-		{
-			throw no_config();
-		}
-		auto created_profile_token = profiles_mgr_->Back().get<std::string>(CONFIG_PROP_TOKEN);
-
-		envelope_tree.add("s:Body.tr2:CreateProfileResponse.tr2:Token", created_profile_token);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-
-private:
-	const utility::media::MediaProfilesManager* profiles_mgr_;
-};
-
-struct DeleteProfileHandler : public OnvifRequestBase
-{
-	DeleteProfileHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& configs,
-											 const utility::media::MediaProfilesManager* profiles_mgr)
-			: OnvifRequestBase(DeleteProfile, auth::SECURITY_LEVELS::ACTUATE, xs, configs), profiles_mgr_(profiles_mgr)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-
-		auto request_str = request->content.string();
-		std::istringstream is(request_str);
-		pt::ptree xml_tree;
-		pt::xml_parser::read_xml(is, xml_tree);
-		const auto profile_token = exns::find_hierarchy("Envelope.Body.DeleteProfile.Token", xml_tree);
-
-		profiles_mgr_->Delete(profile_token);
-
-		envelope_tree.add("s:Body.tr2:DeleteProfileResponse", "");
-
 		pt::ptree root_tree;
 		root_tree.put_child("s:Envelope", envelope_tree);
 
@@ -681,6 +591,7 @@ struct GetServiceCapabilitiesHandler : public OnvifRequestBase
 		capabilities_node.add("<xmlattr>.SourceMask", capabilities_config.get<bool>("SourceMask"));
 
 		std::string supported;
+		capabilities_node.add("tr2:ProfileCapabilities.<xmlattr>.MaximumNumberOfProfiles", manager.ProfileCapacity());
 		if (manager.Topology())
 		{
 			const auto& catalogs = manager.ReaderWriter()->ConfigsTree();
@@ -696,8 +607,6 @@ struct GetServiceCapabilitiesHandler : public OnvifRequestBase
 		}
 		else
 		{
-			capabilities_node.add("tr2:ProfileCapabilities.<xmlattr>.MaximumNumberOfProfiles",
-														capabilities_config.get<int>("ProfileCapabilities.MaximumNumberOfProfiles"));
 			supported = capabilities_config.get<std::string>("ProfileCapabilities.ConfigurationsSupported");
 		}
 		capabilities_node.put("tr2:ProfileCapabilities.<xmlattr>.ConfigurationsSupported", supported);
@@ -713,8 +622,6 @@ struct GetServiceCapabilitiesHandler : public OnvifRequestBase
 		capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.AutoStartMulticast",
 													capabilities_config.get<bool>("StreamingCapabilities.AutoStartMulticast"));
 
-		// Required by the pinned Media2 24.12 schema; media signing is not implemented.
-		capabilities_node.add("tr2:MediaSigningCapabilities.<xmlattr>.MediaSigningSupported", false);
 		auto env_tree = utility::soap::getEnvelopeTree(ns_);
 		env_tree.put_child("s:Body.tr2:GetServiceCapabilitiesResponse.tr2:Capabilities", capabilities_node);
 		pt::ptree root_tree;
@@ -1095,10 +1002,7 @@ Media2Service::Media2Service(const std::string& service_uri, const std::string& 
 	requestHandlers_.push_back(std::make_shared<media2::AddConfigurationHandler>(
 			xml_namespaces_, configs_ptree_,
 			srv->MediaProfilesManager())); // TODO: make passing via reference instead of shared_pointer
-	requestHandlers_.push_back(
-			std::make_shared<media2::CreateProfileHandler>(xml_namespaces_, configs_ptree_, srv->MediaProfilesManager()));
-	requestHandlers_.push_back(
-			std::make_shared<media2::DeleteProfileHandler>(xml_namespaces_, configs_ptree_, srv->MediaProfilesManager()));
+	media::AddProfileLifecycleHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), true);
 	requestHandlers_.push_back(std::make_shared<media2::GetAnalyticsConfigurationsHandler>(
 			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
 	requestHandlers_.push_back(std::make_shared<media2::GetProfilesHandler>(

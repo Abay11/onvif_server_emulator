@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 
 using boost::property_tree::ptree;
@@ -238,8 +239,7 @@ BOOST_AUTO_TEST_CASE(ProfileOwnershipPersistsAfterDetach)
 	const char* media = "../../server_configs/media_profiles.config";
 	utility::media::MediaProfilesManager manager(media);
 	manager.ActivateTopology(path);
-	manager.Create("Pending");
-	const auto token = manager.Back().get<std::string>("token");
+	const auto token = manager.Create("Pending", {}, false, "profile.pending-1");
 	manager.AddConfiguration(token, "VideoEncoder", "VideoEncoderToken1");
 	manager.RemoveConfiguration(token, "VideoEncoder");
 
@@ -250,6 +250,79 @@ BOOST_AUTO_TEST_CASE(ProfileOwnershipPersistsAfterDetach)
 	BOOST_CHECK(!profile.get_child_optional("VideoEncoder"));
 	BOOST_CHECK(reloaded.Compatible(profile, "VideoEncoder", "VideoEncoderToken0"));
 	BOOST_CHECK(!reloaded.Compatible(profile, "VideoEncoder", "unknown"));
+}
+
+BOOST_AUTO_TEST_CASE(ProfileCreationCommitsUniqueIdentityInBothLayouts)
+{
+	using utility::media::MediaProfilesManager;
+	for (const bool topology : {false, true})
+	{
+		TemporaryTopology legacy, channels;
+		std::filesystem::copy_file("../../server_configs/media_profiles.config", legacy.path);
+		std::filesystem::copy_file(Bundled, channels.path);
+		auto open = [&] {
+			auto manager = std::make_unique<MediaProfilesManager>(legacy.path.string());
+			if (topology)
+				manager->ActivateTopology(channels.path.string());
+			return manager;
+		};
+		auto manager = open();
+		auto create = [&] {
+			try { return manager->Create("Requested", {}, false, "client.profile-42"); }
+			catch (const osrv::profile_exists&) { return std::string{}; }
+		};
+		auto first = std::async(std::launch::async, create);
+		auto second = std::async(std::launch::async, create);
+		BOOST_CHECK_EQUAL(first.get() + second.get(), "client.profile-42");
+		const auto generated = manager->Create("Generated");
+		BOOST_CHECK_NE(generated, "client.profile-42");
+
+		const auto& savedFile = topology ? channels : legacy;
+		const auto saved = savedFile.Read();
+		auto reject = [] { throw std::runtime_error("Simulated persistence failure"); };
+		if (topology)
+			manager->ReaderWriter()->BeforePublish(reject);
+		else
+			manager->ReaderWriter()->BeforeSave([&](const std::string&) { reject(); });
+		BOOST_CHECK_THROW(manager->Create("Rejected", {}, false, "rejected"), std::runtime_error);
+		BOOST_CHECK_THROW(manager->GetProfileByToken("rejected"), osrv::no_such_profile);
+		BOOST_CHECK_EQUAL(savedFile.Read(), saved);
+
+		manager = open();
+		BOOST_CHECK_EQUAL(manager->GetProfileByToken("client.profile-42").get<std::string>("Name"), "Requested");
+		BOOST_CHECK_EQUAL(manager->GetProfileByToken(generated).get<std::string>("Name"), "Generated");
+		manager->AddConfiguration("client.profile-42", "VideoSource", "VideoSrcConfigToken0");
+		manager = open();
+		const auto& profile = manager->GetProfileByToken("client.profile-42");
+		BOOST_CHECK_EQUAL(profile.get<std::string>("VideoSource"), "VideoSrcConfigToken0");
+		BOOST_CHECK_EQUAL(profile.get<std::string>("channel", ""), topology ? "Channel0" : "");
+	}
+}
+
+BOOST_AUTO_TEST_CASE(ProfileCapacityClampsAtStartupAndSerializesLastSlot)
+{
+	using utility::media::MediaProfilesManager;
+	TemporaryTopology channels;
+	std::filesystem::copy_file(Bundled, channels.path);
+	MediaProfilesManager manager("../../server_configs/media_profiles.config");
+	manager.ActivateTopology(channels.path.string());
+	manager.InitializeProfileCapacity(1);
+	BOOST_CHECK_EQUAL(manager.ProfileCapacity(), 2);
+	BOOST_CHECK_THROW(manager.Create("At capacity"), osrv::profile_capacity_reached);
+
+	manager.InitializeProfileCapacity(3);
+	auto create = [&] {
+		try { return manager.Create("Last slot"); }
+		catch (const osrv::profile_capacity_reached&) { return std::string{}; }
+	};
+	auto first = std::async(std::launch::async, create);
+	auto second = std::async(std::launch::async, create);
+	const auto firstToken = first.get();
+	const auto secondToken = second.get();
+	BOOST_REQUIRE_NE(firstToken.empty(), secondToken.empty());
+	manager.Delete(firstToken + secondToken);
+	BOOST_CHECK_EQUAL(manager.ProfileCapacity(), 3);
+	BOOST_CHECK(!manager.Create("Freed slot").empty());
 }
 
 

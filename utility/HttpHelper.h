@@ -67,6 +67,15 @@ inline void ClientErrorDefaultWriter(std::ostream& os, const std::string& conten
 		 << content;
 }
 
+inline void ServerErrorDefaultWriter(std::ostream& os, const std::string& content)
+{
+	os << "HTTP/1.1 500 Internal Server Error\r\n"
+		 << "Content-Type: application/soap+xml; charset=utf-8\r\n"
+		 << "Content-Length: " << content.length() << "\r\n"
+		 << "Connection: close\r\n\r\n"
+		 << content;
+}
+
 inline void fillResponseWithHeaders(std::ostream& os, const std::string& content,
 																		HeadersWriter* writer = NoErrorDefaultWriter)
 {

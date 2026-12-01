@@ -60,6 +60,16 @@ ownership in place. When a saved draft and a live mutation change the same
 resource, the live mutation returns a configuration conflict. A successful
 mutation invalidates editor revisions based on older file contents.
 
+Clients can create and delete non-fixed profiles through either Media endpoint.
+Both services share the device-wide capacity configured in
+`media2.config` at `GetServiceCapabilities2.ProfileCapabilities.MaximumNumberOfProfiles`.
+The bundled limit is three, including two preconfigured profiles. At startup,
+the emulator raises the effective limit to the number of loaded profiles if
+necessary. The advertised limit stays constant until restart. Fixed profiles
+and unassigned profiles count toward the limit. Deleting a non-fixed profile
+frees a slot for either service. Video source configuration options continue
+to report their own per-source limits.
+
 See the [pinned ONVIF contract](NVR_PROTOCOL.md) for the affected operations and
 schemas.
 
@@ -167,6 +177,12 @@ The recording path uses the advertised RTSP or tunnel endpoint. See the
 [GStreamer RTSP range API](https://gstreamer.freedesktop.org/documentation/rtsplib/gstrtsptransport.html#gst_rtsp_range_get_times).
 
 ## Validation in WSL
+
+Run `python3 unit_tests/media_profile_lifecycle_smoke.py --binary build/main`
+in the development container. The test starts the server with a disposable
+topology and checks both SOAP services, restart persistence, and RTSP routing.
+Pass `--contract` with the prepared June 2026 schema cache to validate the SOAP
+requests and responses against the pinned WSDL and XSD.
 
 The source build ran in the local Docker development image. An isolated
 container network allowed both unicast and multicast WS-Discovery on

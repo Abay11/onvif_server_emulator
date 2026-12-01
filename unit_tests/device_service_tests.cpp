@@ -8,6 +8,7 @@
 #include <atomic>
 #include <future>
 #include <boost/date_time/posix_time/posix_time.hpp>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -155,6 +156,43 @@ BOOST_AUTO_TEST_CASE(audio_output_inventory_and_capabilities_agree)
 		});
 		BOOST_REQUIRE(deviceIo != entries.end());
 		BOOST_CHECK_EQUAL(deviceIo->second.get<size_t>("tds:Capabilities.tmd:Capabilities.<xmlattr>.AudioOutputs"), count);
+	}
+}
+
+BOOST_AUTO_TEST_CASE(audio_encoder_profile_options_follow_the_attached_encoder)
+{
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, true);
+	auto& manager = *endpoint.server->MediaProfilesManager();
+	{
+		const auto lock = manager.Lock();
+		manager.ActivateTopology(endpoint.path + "/channels.config");
+	}
+	for (const bool media2 : {false, true})
+	{
+		const auto& ns = media2 ? osrv::SERVICE_URI::MEDIA2 : osrv::SERVICE_URI::MEDIA;
+		const auto prefix = std::string(media2 ? "tr2:" : "trt:");
+		auto encodings = [&](const std::string& selectors) {
+			auto response = endpoint.client->request("POST", media2 ? "/onvif/media2_service" : "/onvif/media_service",
+					"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:m='" + ns +
+					"'><s:Body><m:GetAudioEncoderConfigurationOptions>" + selectors +
+					"</m:GetAudioEncoderConfigurationOptions></s:Body></s:Envelope>", {{"Connection", "close"}});
+			BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+			pt::ptree xml;
+			pt::read_xml(response->content, xml);
+			const auto& body = xml.get_child("s:Envelope.s:Body." + prefix + "GetAudioEncoderConfigurationOptionsResponse");
+			const auto& options = media2 ? body : body.get_child("trt:Options");
+			std::set<std::string> result;
+			for (const auto& [_, option] : options)
+				result.insert(option.get<std::string>("tt:Encoding"));
+			return result;
+		};
+		const auto all = media2 ? std::set<std::string>{"PCMU", "PCMA", "G726"} : std::set<std::string>{"G711", "G726"};
+		const std::string attached = "<m:ProfileToken>ProfileToken0</m:ProfileToken>";
+		const std::string explicitEncoder = "<m:ConfigurationToken>AudioEnc_G726_Channel0</m:ConfigurationToken>";
+		BOOST_CHECK(encodings(attached) == std::set<std::string>{media2 ? "PCMU" : "G711"});
+		BOOST_CHECK(encodings("<m:ProfileToken>ProfileToken1</m:ProfileToken>") == all);
+		BOOST_CHECK(encodings(explicitEncoder + attached) == std::set<std::string>{"G726"});
+		BOOST_CHECK(encodings("") == all);
 	}
 }
 

@@ -167,6 +167,14 @@ void MediaProfilesManager::ActivateTopology(const std::string& path)
 	});
 }
 
+void MediaProfilesManager::InitializeProfileCapacity(int configured)
+{
+	if (configured <= 0)
+		throw std::invalid_argument("MaximumNumberOfProfiles must be positive");
+	profile_capacity_ = std::max(static_cast<std::size_t>(configured),
+			readerWriter_->ConfigsTree().get_child("MediaProfiles").size());
+}
+
 bool MediaProfilesManager::Compatible(const pt::ptree& profile, std::string_view type, std::string_view token) const
 {
 	if (!topology_)
@@ -282,15 +290,22 @@ void MediaProfilesManager::SetForwardAudio(std::string_view type, std::string_vi
 	}
 }
 
-void MediaProfilesManager::Create(const std::string& profileName,
-																	const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
+std::string MediaProfilesManager::Create(const std::string& profileName,
+		const std::vector<std::pair<std::string, std::string>>& configurations, bool media2,
+		std::optional<std::string> requestedToken) const
 {
 	const auto lock = Lock();
 	auto& mediaProfilesTree = readerWriter_->ConfigsTree().get_child("MediaProfiles");
-	auto generatedToken = newProfileToken(mediaProfilesTree.size());
+	if (requestedToken && std::ranges::any_of(mediaProfilesTree, [&](const auto& item) {
+			return item.second.template get<std::string>("token") == *requestedToken;
+		}))
+		throw osrv::profile_exists();
+	if (mediaProfilesTree.size() >= profile_capacity_)
+		throw osrv::profile_capacity_reached();
+	auto token = requestedToken ? std::move(*requestedToken) : newProfileToken(mediaProfilesTree.size());
 
 	pt::ptree newProfileNode;
-	newProfileNode.add("token", generatedToken);
+	newProfileNode.add("token", token);
 	newProfileNode.add("fixed", false);
 	newProfileNode.add("Name", profileName);
 	ApplyConfigurations(newProfileNode, configurations, media2);
@@ -306,6 +321,7 @@ void MediaProfilesManager::Create(const std::string& profileName,
 		mediaProfilesTree = std::move(backup);
 		throw;
 	}
+	return token;
 }
 
 void MediaProfilesManager::Delete(const std::string& profileToken) const

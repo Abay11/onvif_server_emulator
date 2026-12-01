@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,6 +82,18 @@ public:
 	{
 		return "A fixed Profile cannot be deleted";
 	}
+};
+
+class profile_exists : public std::exception
+{
+public:
+	const char* what() const noexcept override { return "A profile with the requested token already exists"; }
+};
+
+class profile_capacity_reached : public std::exception
+{
+public:
+	const char* what() const noexcept override { return "The maximum number of profiles has been reached"; }
 };
 
 class no_entity : public std::exception
@@ -217,6 +230,8 @@ class MediaProfilesManager
 public:
 	explicit MediaProfilesManager(const std::string& filePath);
 	void ActivateTopology(const std::string& path);
+	void InitializeProfileCapacity(int configured);
+	std::size_t ProfileCapacity() const { return profile_capacity_; }
 	const ChannelTopology* Topology() const { return topology_.get(); }
 	bool Compatible(const boost::property_tree::ptree& profile, std::string_view type, std::string_view token) const;
 	const boost::property_tree::ptree& AudioOutputs() const;
@@ -229,8 +244,9 @@ public:
 	std::unique_lock<std::recursive_mutex> Lock() const { return std::unique_lock(mutex_); }
 
 
-	void Create(const std::string& profileName,
-							const std::vector<std::pair<std::string, std::string>>& configurations = {}, bool media2 = false) const;
+	std::string Create(const std::string& profileName,
+										 const std::vector<std::pair<std::string, std::string>>& configurations = {}, bool media2 = false,
+										 std::optional<std::string> requestedToken = {}) const;
 	void MetadataAvailable(bool available)
 	{
 		metadata_available_ = available;
@@ -291,6 +307,7 @@ private:
 	mutable std::recursive_mutex mutex_;
 	std::uint64_t revision_ = 0;
 	std::shared_ptr<const ChannelTopology> topology_;
+	std::size_t profile_capacity_ = std::numeric_limits<int>::max();
 	bool metadata_available_ = true;
 	std::unique_ptr<ConfigsReaderWriter> readerWriter_;
 };
