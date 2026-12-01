@@ -248,7 +248,7 @@ void Server::init(std::function<void()> reboot)
 	Metadata()->Bind({},
 			[this](const auto& path) { rtspServer_->SynchronizeProfile(path); },
 			[this](const auto& paths) { rtspServer_->RetainProfiles(paths); },
-			[this, outputSettings](const auto& path, const auto* video, const auto* audio, auto settings, const auto& profile) {
+			[this, outputSettings](const auto& path, const auto* video, auto audio, auto settings, const auto& profile, bool validateOnly) {
 				std::optional<rtsp::AudioBackchannelSettings> receive;
 				const auto output = profile.template get<std::string>("AudioOutput", "");
 				const auto decoder = profile.template get<std::string>("AudioDecoder", "");
@@ -262,9 +262,11 @@ void Server::init(std::function<void()> reboot)
 						if (channel.template get<std::string>("token") == owner)
 							receive = outputSettings(channel, manager->GetConfigByToken(output, "AudioOutput").template get<int>("OutputLevel"));
 				}
-				rtspServer_->ConfigureChannelProfile(path, video, audio, std::move(settings), std::move(receive));
+				rtspServer_->ConfigureChannelProfile(path, video, std::move(audio), std::move(settings), std::move(receive), validateOnly);
 			});
+	Metadata()->Refresh(true);
 	Metadata()->Refresh();
+	MediaProfilesManager()->ReaderWriter()->BeforePublish([this] { Metadata()->Refresh(true); });
 
 	if (auto delay = server_configs_->network_delay_simulation_; delay > 0)
 	{

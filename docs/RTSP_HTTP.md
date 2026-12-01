@@ -55,6 +55,12 @@ Existing RTSP authentication behavior applies: the RTSP server currently has no
 credential enforcement, including inside tunnels. SOAP Digest/WS-Security and
 WebUI sign-in do not protect media connections. HTTPS encrypts the media transport.
 
+Live forward audio uses the same SDP and RTP packet format on plain RTSP,
+RTSP over HTTP and RTSP over HTTPS. If a live audio edit changes an input or
+wire format, the affected stream ends. Open a new tunnel and send DESCRIBE,
+SETUP and PLAY at the existing profile URI. Other streams can continue on
+their current sessions. See [forward audio and G.726 packing](NVR_CHANNELS.md#forward-audio).
+
 ## Implementation and validation
 
 The shared HTTP stream adapter inspects the first header before ordinary HTTP

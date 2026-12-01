@@ -248,18 +248,12 @@ Metadata configuration validation precedes mutation. RTSP
 receives immutable settings and compiled filters; streaming callbacks never read
 the mutable JSON/profile tree.
 
-Persisted changes refresh profile factories at the same URI. New RTSP connections
-receive the updated track/filter selection. Existing prepared sessions keep their
-previous snapshot until reconnect, including when an association is removed.
-Use a fresh RTSP connection for the updated configuration.
-Request the URI again and restart affected streams after configuration changes,
-as required for reliable application by Media/Media2. Unchanged factories share
-media within a profile; different profiles use separate factories even when they
-share a video encoder. Deleting a profile removes its URI for new connections.
-Encoder tokens are resolved through the Media/Media2 GetStreamUri configuration
-catalogs to the existing high/low pipeline variants; token spelling is not fixed.
-The two catalogs must agree when they map the same encoder. Source/encoder
-emulation retains the existing hardcoded pipeline limitations.
+Persisted metadata changes refresh profile factories at the same URI.
+Existing prepared sessions keep their metadata snapshot until reconnect.
+Unchanged factories share media within a profile. Different profiles use
+separate factories and may share a video encoder. Deleting a profile removes
+its URI. Forward audio mutations follow the session behavior described in
+[NVR live audio](NVR_CHANNELS.md#forward-audio).
 
 ## Transport and synchronization
 
@@ -373,8 +367,8 @@ playback, active-client shutdown and immediate start/stop. Its enabled case repo
 a skip in an environment without the metadata plugin; run it in `dev`
 for positive coverage.
 
-Against a source-built server with this switch enabled, default event settings
-and disabled authentication, run:
+Against a source-built server with this switch enabled and authentication
+disabled, run:
 
 ```bash
 python3 unit_tests/network_smoke.py --profile-uris
@@ -384,9 +378,10 @@ python3 unit_tests/metadata_configuration_smoke.py --contract /contract
 python3 unit_tests/scene_metadata_smoke.py --contract /contract
 ```
 
-For the scene check, set `EventGenerationTimeout=1` on the enabled generators
-in a disposable `event.config` before starting the test server. Its bounded
-receive windows can expire before the default 30-second simulator tick.
+For the RTSP metadata and scene checks, set `EventGenerationTimeout=1` on the
+enabled generators in a disposable `event.config` before starting the test
+server. The bounded receive windows can expire before the default 30-second
+simulator tick.
 
 `/contract` is the pinned schema cache mounted into the test container.
 Omit that argument for a standard-library-only receiver without XSD validation.

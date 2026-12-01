@@ -36,6 +36,26 @@ SOAP, XML MIME, XOP and WS-Notification imports when loading the schemas.
   `READ_MEDIA` and report `NoProfile` for an unknown selector. Attachments
   use `ACTUATE` and distinguish unknown configurations (`NoConfig`) from
   incompatible associations (`Receiver/Action/ConfigurationConflict`).
+- Media 24.12 §§5.7–5.8 and Media2 26.06 §§5.2–5.4 define the forward
+  audio configuration operations. Both services use `ACTUATE` for Set and
+  profile attachment, and `READ_MEDIA` for configuration reads and options.
+  Legacy Media requires `ForcePersistence` and treats either valid boolean
+  as persistent. It includes a disabled multicast configuration and a
+  `PT60S` session timeout in encoder readback. Media2's multicast element is
+  optional. Both services reject active audio multicast settings.
+- Both G.726 packings use SOAP `Encoding=G726`. Discover the configuration
+  tokens through Media `GetCompatibleAudioEncoderConfigurations` or Media2
+  `GetAudioEncoderConfigurations` with `ProfileToken`, then attach the selected
+  token with Media `AddAudioEncoderConfiguration` or Media2 `AddConfiguration`.
+  This emulator exposes AAL2 by token because the standard option fields have
+  no packing selector. Standard option rows combine identical tuples. The
+  selected RTP mapping appears in RTSP SDP. Legacy Media represents both
+  G.711 laws as `G711`. Media2 exposes `PCMU` and `PCMA`.
+- Streaming 26.06 §5 permits stopping streams that use superseded negotiated
+  settings. The emulator renews those profile sessions at their stable URIs.
+  [RFC 3551](https://www.rfc-editor.org/rfc/rfc3551.html),
+  [RFC 4856](https://www.rfc-editor.org/rfc/rfc4856.html),
+  [RFC 2326](https://www.rfc-editor.org/rfc/rfc2326.html)
 - Media `GetStreamUri` takes `StreamSetup` and `ProfileToken` and wraps
   the URI in `MediaUri`. Media2 takes `Protocol` and `ProfileToken` and
   returns `Uri` directly. Snapshot requests use `ProfileToken` and the

@@ -1,5 +1,6 @@
 #include "ChannelTopology.h"
 #include "ConfigValidation.h"
+#include "ForwardAudio.h"
 #include "MediaProfilesManager.h"
 
 #include <boost/property_tree/json_parser.hpp>
@@ -67,6 +68,59 @@ std::string AudioToken(std::string_view prefix, const std::string& channel)
 	return result;
 }
 
+void CompleteAudioCatalog(Tree& channels, std::set<std::string>& generated)
+{
+	std::set<std::string> tokens;
+	const Tree empty;
+	for (const auto& [_, channel] : channels)
+		for (const auto& [unused, encoder] : channel.get_child("media.AudioEncoder", empty))
+			tokens.insert(encoder.get<std::string>("token"));
+
+	for (auto& [_, channel] : channels)
+	{
+		auto& catalog = channel.get_child("media");
+		if (catalog.get_child("AudioSources", empty).empty())
+		{
+			if (!catalog.get_child("AudioEncoder", empty).empty())
+				Invalid("AudioEncoder", channel.get<std::string>("token"));
+			continue;
+		}
+		if (!catalog.get_child_optional("AudioEncoder"))
+			catalog.put_child("AudioEncoder", {});
+		auto& encoders = catalog.get_child("AudioEncoder");
+		std::set<std::string_view> variants;
+		for (auto& [unused, encoder] : encoders)
+		{
+			const auto& format = ResolveAudioFormat(encoder);
+			encoder.put("Encoding", std::string(format.media2Encoding));
+			encoder.put("WireVariant", std::string(format.variant));
+			variants.insert(format.variant);
+		}
+		for (const auto& format : StandardForwardAudioFormats)
+		{
+			if ((format.media2Encoding == "G726" && format.bitrate != 32) ||
+					!variants.insert(format.variant).second)
+				continue;
+			const auto prefix = "AudioEnc_" + std::string(format.variant) + "_";
+			const auto channelToken = channel.get<std::string>("token");
+			auto token = AudioToken(prefix, channelToken);
+			for (unsigned suffix = 1; !tokens.insert(token).second; ++suffix)
+				token = AudioToken(prefix, channelToken + "." + std::to_string(suffix));
+			generated.insert(token);
+			Tree encoder;
+			encoder.put("token", token);
+			encoder.put("Name", std::string(format.name));
+			encoder.put("UseCount", 0);
+			encoder.put("Encoding", std::string(format.media2Encoding));
+			encoder.put("WireVariant", std::string(format.variant));
+			encoder.put("Bitrate", format.bitrate);
+			encoder.put("SampleRate", format.sampleRate);
+			encoders.push_back({"", std::move(encoder)});
+		}
+	}
+}
+
+
 void ValidateAudioOutput(const Tree& channel, const std::string& channelToken)
 {
 	const auto& catalog = channel.get_child("media");
@@ -122,6 +176,7 @@ ChannelTopology::ChannelTopology(const Tree& document) : channels_(document.get_
 	if (channels_.empty() || channels_.size() > 32)
 		throw std::invalid_argument("Channel count must be between 1 and 32");
 
+	CompleteAudioCatalog(channels_, generated_audio_encoders_);
 	for (auto& [_, channel] : channels_)
 	{
 		const auto channelToken = channel.get<std::string>("token");
@@ -289,6 +344,35 @@ void ChannelTopology::SaveMedia(const std::string& path, const Tree& previous, c
 	writer.Read();
 	auto& document = writer.ConfigsTree();
 	const ChannelTopology storedTopology(document);
+	std::set<std::string> materialized;
+
+	const auto ensureAudioAttachment = [&](const Tree& profile, const Tree* old, const std::string& owner) {
+		for (const auto* type : {"AudioSource", "AudioEncoder"})
+		{
+			const auto token = profile.get<std::string>(type, "");
+			if (token.empty() || (old && token == old->get<std::string>(type, "")))
+				continue;
+			if (storedTopology.Owner(type, token) != owner)
+				throw osrv::configuration_conflict();
+			if (std::string_view(type) != "AudioEncoder")
+				continue;
+			const auto& saved = storedTopology.Media().get_child(type);
+			const auto savedEncoder = FindToken(saved, token, "token");
+			const auto& active = next.get_child(type);
+			const auto activeEncoder = FindToken(active, token, "token");
+			if (activeEncoder == active.end() || ResolveAudioFormat(savedEncoder->second).variant !=
+																						 ResolveAudioFormat(activeEncoder->second).variant)
+				throw osrv::configuration_conflict();
+			auto& encoders = Catalog(document, owner, type);
+			if (FindToken(encoders, token, "token") == encoders.end())
+			{
+				if (!generated_audio_encoders_.contains(token))
+					throw osrv::configuration_conflict();
+				encoders.push_back({"", savedEncoder->second});
+				materialized.insert(token);
+			}
+		}
+	};
 
 	std::set<std::string> types;
 	for (const auto* media : {&previous, &next})
@@ -328,6 +412,82 @@ void ChannelTopology::SaveMedia(const std::string& path, const Tree& previous, c
 					type == "MediaProfiles" && exists ? update->second.get<std::string>("channel", "") : oldOwner;
 			if (!oldOwner.empty() && newOwner != oldOwner)
 				throw osrv::configuration_conflict();
+
+			if (type == "MediaProfiles" && exists)
+				ensureAudioAttachment(update->second, existed ? &old->second : nullptr, newOwner);
+			if (existed && exists && (type == "AudioEncoder" || type == "AudioSource" || type == "MediaProfiles"))
+			{
+				auto& catalog = Catalog(document, oldOwner, type);
+				auto stored = FindToken(catalog, token, field);
+				const auto& expected = old->second;
+				const auto& replacement = update->second;
+				if (type != "MediaProfiles" && storedTopology.Owner(type, token) != oldOwner)
+					throw osrv::configuration_conflict();
+
+				if (type == "AudioEncoder")
+				{
+					const auto& projected = storedTopology.Media().get_child(type);
+					const auto normalized = FindToken(projected, token, field);
+					if (normalized == projected.end() ||
+							ResolveAudioFormat(normalized->second).variant != ResolveAudioFormat(expected).variant)
+						throw osrv::configuration_conflict();
+					if (stored == catalog.end())
+					{
+						if (!generated_audio_encoders_.contains(token))
+							throw osrv::configuration_conflict();
+						stored = catalog.push_back({"", normalized->second});
+						materialized.insert(token);
+					}
+				}
+
+				bool audioOnly = oldOwner == newOwner;
+				if (type == "MediaProfiles")
+				{
+					auto beforeProfile = expected;
+					auto afterProfile = replacement;
+					for (const auto* key : {"AudioSource", "AudioEncoder"})
+					{
+						beforeProfile.erase(key);
+						afterProfile.erase(key);
+					}
+					audioOnly = audioOnly && beforeProfile == afterProfile;
+				}
+				if (audioOnly)
+				{
+					if (stored == catalog.end())
+						throw osrv::configuration_conflict();
+					const auto merge = [&](const char* key) {
+						const auto oldValue = expected.get_optional<std::string>(key);
+						const auto newValue = replacement.get_optional<std::string>(key);
+						if (oldValue == newValue)
+							return;
+						const auto savedValue = stored->second.get_optional<std::string>(key);
+						if (savedValue != oldValue && savedValue != newValue)
+							throw osrv::configuration_conflict();
+						if (newValue)
+							stored->second.put(key, *newValue);
+						else
+							stored->second.erase(key);
+					};
+					if (type == "MediaProfiles")
+					{
+						merge("AudioSource");
+						merge("AudioEncoder");
+					}
+					else
+					{
+						merge("Name");
+						merge(type == "AudioEncoder" ? "Bitrate" : "SourceToken");
+						if (type == "AudioEncoder")
+						{
+							merge("SampleRate");
+							stored->second.put("WireVariant", replacement.get<std::string>("WireVariant"));
+							stored->second.put("Encoding", replacement.get<std::string>("Encoding"));
+						}
+					}
+					continue;
+				}
+			}
 			if (existed)
 			{
 				auto& catalog = Catalog(document, oldOwner, type);
@@ -364,6 +524,8 @@ void ChannelTopology::SaveMedia(const std::string& path, const Tree& previous, c
 		throw osrv::configuration_conflict();
 	writer.BeforeSave([](const std::string& bytes) { utility::ValidateConfig("channels.config", bytes); });
 	writer.SaveJson(ChannelConfigJson(document));
+	for (const auto& token : materialized)
+		generated_audio_encoders_.erase(token);
 }
 
 std::string_view ChannelTopology::Owner(std::string_view catalog, std::string_view token) const

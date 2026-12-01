@@ -260,12 +260,13 @@ share a video producer before RTP payloading. The fixed `/Live&HighStream`
 and `/Live&LowStream` mounts remain available for manual clients. Replay
 uses an archive-specific path resolved by ONVIF Replay Control.
 
-Live video is encoded as H.264. `AudioSetupFactory` selects the audio setup from
-the first AudioEncoder configuration. Factories share a bounded UDP port pool;
-clients can use RTP/RTCP over UDP, interleaved RTSP/TCP, or paired GET/POST
-RTSP tunnels on the main HTTP/HTTPS listeners. See [RTSP over HTTP/HTTPS](RTSP_HTTP.md). Many pipeline parameters
-are hardcoded, so changing codec or resolution settings through SOAP does not
-guarantee a change to the actual stream.
+Live video is encoded as H.264. A profile resolves forward audio from its
+attached channel-owned source and encoder. The effective input and RTP format
+determine when the RTSP server replaces a mount and releases its old session
+media. The manual aliases use the startup audio settings. Factories share a
+bounded UDP port pool and support RTP/RTCP over UDP, interleaved RTSP/TCP, and
+paired GET/POST RTSP tunnels. See [NVR live audio](NVR_CHANNELS.md#forward-audio)
+and [RTSP over HTTP/HTTPS](RTSP_HTTP.md).
 
 Eligible live profiles accept ONVIF audio backchannel through the same URI.
 Tagged media has one client-to-server audio track and a private receive session.

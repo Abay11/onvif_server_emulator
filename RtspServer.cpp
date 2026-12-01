@@ -5,8 +5,11 @@
 #include "rtsp/VideoProducerPool.h"
 #include "rtsp/ArchiveReplay.h"
 #include <boost/property_tree/ptree.hpp>
+#include <cstring>
 #include <format>
+#include <future>
 #include "utility/MetadataConfiguration.h"
+#include <gst/rtp/gstrtcpbuffer.h>
 #include <gst/video/video-event.h>
 #include <mutex>
 #include <map>
@@ -41,6 +44,87 @@ GST_DEBUG_CATEGORY_STATIC(onvif_server_debug);
 
 namespace osrv::rtsp
 {
+
+// Give the G.726 payloader a restricted peer caps set before RTSP collects
+// the stream. The named bin exposes the payloader through real ghost pads.
+struct ForwardG726Pay
+{
+	GstBin parent;
+};
+struct ForwardG726PayClass
+{
+	GstBinClass parent;
+};
+G_DEFINE_TYPE(ForwardG726Pay, forward_g726_pay, GST_TYPE_BIN)
+
+static void forward_g726_pay_class_init(ForwardG726PayClass* klass)
+{
+	gst_element_class_set_static_metadata(GST_ELEMENT_CLASS(klass), "Forward G.726 RTP",
+			"Generic/Bin", "Restricts the G.726 RTP encoding name", "ONVIF Server Emulator");
+}
+
+static void forward_g726_pay_init(ForwardG726Pay* bin)
+{
+	auto* pay = gst_element_factory_make("rtpg726pay", "pay");
+	auto* filter = gst_element_factory_make("capsfilter", "format");
+	if (!pay || !filter)
+	{
+		if (pay)
+			gst_object_unref(pay);
+		if (filter)
+			gst_object_unref(filter);
+		return;
+	}
+	g_object_set(pay, "force-aal2", TRUE, nullptr);
+	gst_bin_add_many(GST_BIN(bin), pay, filter, nullptr);
+	gst_element_link(pay, filter);
+	for (const auto* name : {"sink", "src"})
+	{
+		auto* pad = gst_element_get_static_pad(std::string_view(name) == "sink" ? pay : filter, name);
+		gst_element_add_pad(GST_ELEMENT(bin), gst_ghost_pad_new(name, pad));
+		gst_object_unref(pad);
+	}
+}
+
+static std::string ForwardAudioBranch(const utility::media::ForwardAudio& audio, unsigned index)
+{
+	const auto& format = *audio.format;
+	// Use a repeatable, audible input signal based on the physical source token.
+	unsigned hash = 2166136261u;
+	for (unsigned char byte : audio.source)
+		hash = (hash ^ byte) * 16777619u;
+	auto branch = std::format(" audiotestsrc is-live=true freq={} ! audioconvert ! audioresample ! "
+			"audio/x-raw,rate={},channels=1 ! ", 300 + hash % 1100, format.sampleRate * 1000);
+	if (format.variant == "PCMU" || format.variant == "PCMA")
+		return branch + std::format("{} ! {} name=pay{} pt={} ", format.variant == "PCMU" ? "mulawenc" : "alawenc",
+				format.variant == "PCMU" ? "rtppcmupay" : "rtppcmapay", index, format.payload);
+	const auto bitrate = format.bitrate * 1000;
+	if (format.variant == "AAC")
+		return branch + std::format("avenc_aac bitrate={} ! rtpmp4apay name=pay{} pt={} ", bitrate, index, format.payload);
+	return branch + std::format("avenc_g726 name=forward_g726_encoder bitrate={} ! audio/x-adpcm,bitrate={} ! "
+			"forwardg726pay name=pay{} pay::pt={} format::caps=\"application/x-rtp,encoding-name={}\" ",
+			bitrate, bitrate, index, format.payload, format.rtpEncoding);
+}
+
+static void AttachRfc3551Packing(GstRTSPMedia* media, unsigned bits)
+{
+	auto* pipeline = gst_rtsp_media_get_element(media);
+	auto* encoder = gst_bin_get_by_name(GST_BIN(pipeline), "forward_g726_encoder");
+	auto* pad = gst_element_get_static_pad(encoder, "src");
+	gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, +[](GstPad*, GstPadProbeInfo* info, gpointer data) {
+		auto* buffer = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(info));
+		GST_PAD_PROBE_INFO_DATA(info) = buffer;
+		GstMapInfo map;
+		if (!gst_buffer_map(buffer, &map, GST_MAP_READWRITE))
+			return GST_PAD_PROBE_DROP;
+		const auto packed = utility::media::PackG726Rfc3551(map.data, map.size, GPOINTER_TO_UINT(data));
+		gst_buffer_unmap(buffer, &map);
+		return packed ? GST_PAD_PROBE_OK : GST_PAD_PROBE_DROP;
+	}, GUINT_TO_POINTER(bits), nullptr);
+	gst_object_unref(pad);
+	gst_object_unref(encoder);
+	gst_object_unref(pipeline);
+}
 
 struct _ReplayBin
 {
@@ -274,13 +358,103 @@ namespace rtsp
 {
 struct Server::Profiles
 {
+	struct Generation
+	{
+		std::string path;
+		unsigned audio;
+		unsigned g726Bits;
+	};
+	struct Client
+	{
+		std::map<std::string, unsigned, std::less<>> descriptions;
+		std::optional<Generation> cached;
+		GstRTSPMessage* internalRequest = nullptr;
+		GstBuffer* goodbye = nullptr;
+		guint8 rtcpChannel = 0;
+	};
 	struct Entry
 	{
 		std::string identity;
+		std::optional<utility::media::ForwardAudio> audio;
+		unsigned generation = 0;
 		std::vector<std::shared_ptr<GWeakRef>> media;
 	};
 	std::mutex mutex;
 	std::map<std::string, Entry> entries;
+	unsigned generation = 0;
+
+	static const Generation* MediaGeneration(GstRTSPMedia* media)
+	{
+		return media ? static_cast<const Generation*>(g_object_get_data(G_OBJECT(media), "osrv-profile-generation"))
+								 : nullptr;
+	}
+
+	bool Current(const Generation& generation)
+	{
+		std::lock_guard lock(mutex);
+		const auto entry = entries.find(generation.path);
+		return entry != entries.end() && entry->second.generation == generation.audio;
+	}
+
+	static void Connect(GstRTSPServer*, GstRTSPClient* client, gpointer data)
+	{
+		auto& profiles = *static_cast<std::shared_ptr<Profiles>*>(data);
+		auto* state = new Client;
+		g_object_set_data_full(G_OBJECT(client), "osrv-profile-client", state,
+				+[](gpointer data) { delete static_cast<Client*>(data); });
+		g_signal_connect_data(client, "pre-describe-request", G_CALLBACK((+[](GstRTSPClient* client,
+				GstRTSPContext* ctx, gpointer data) {
+			auto& profiles = **static_cast<std::shared_ptr<Profiles>*>(data);
+			auto& state = *static_cast<Client*>(g_object_get_data(G_OBJECT(client), "osrv-profile-client"));
+			if (state.cached && state.cached->path == ctx->uri->abspath && !profiles.Current(*state.cached))
+				return GST_RTSP_STS_METHOD_NOT_VALID_IN_THIS_STATE;
+			return GST_RTSP_STS_OK;
+		})), new std::shared_ptr<Profiles>(profiles), +[](gpointer value, GClosure*) {
+			delete static_cast<std::shared_ptr<Profiles>*>(value);
+		}, G_CONNECT_DEFAULT);
+		g_signal_connect(client, "describe-request", G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* ctx, gpointer data) {
+			auto& state = *static_cast<Client*>(data);
+			state.cached.reset();
+			if (const auto* generation = MediaGeneration(ctx->media))
+			{
+				state.cached = *generation;
+				state.descriptions[generation->path] = generation->audio;
+			}
+		})), state);
+		g_signal_connect_data(client, "pre-setup-request", G_CALLBACK((+[](GstRTSPClient* client,
+				GstRTSPContext* ctx, gpointer data) {
+			auto& profiles = **static_cast<std::shared_ptr<Profiles>*>(data);
+			auto& state = *static_cast<Client*>(g_object_get_data(G_OBJECT(client), "osrv-profile-client"));
+			if (const auto* generation = MediaGeneration(ctx->media))
+			{
+				const auto described = state.descriptions.find(generation->path);
+				if (!profiles.Current(*generation) ||
+						(described != state.descriptions.end() && described->second != generation->audio))
+				{
+					state.cached = *generation;
+					return GST_RTSP_STS_METHOD_NOT_VALID_IN_THIS_STATE;
+				}
+			}
+			return GST_RTSP_STS_OK;
+		})), new std::shared_ptr<Profiles>(profiles), +[](gpointer value, GClosure*) {
+			delete static_cast<std::shared_ptr<Profiles>*>(value);
+		}, G_CONNECT_DEFAULT);
+		g_signal_connect(client, "setup-request", G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext*, gpointer data) {
+			static_cast<Client*>(data)->cached.reset();
+		})), state);
+		g_signal_connect_after(client, "send-message", G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* ctx,
+				GstRTSPMessage* message, gpointer data) {
+			const auto& state = *static_cast<Client*>(data);
+			if (state.internalRequest && ctx->request == state.internalRequest)
+			{
+				// This is an application-initiated stop. Send the negotiated
+				// stream's RTCP BYE in place of a response to a client request.
+				gst_rtsp_message_unset(message);
+				gst_rtsp_message_init_data(message, state.rtcpChannel);
+				gst_rtsp_message_take_body_buffer(message, gst_buffer_ref(state.goodbye));
+			}
+		})), state);
+	}
 };
 
 static std::string metadata_branch(int index)
@@ -294,6 +468,10 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 		: logger_(logger), event_source_(std::move(event_source)), server_configs_(&server_configs)
 {
 	gst_init(NULL, NULL);
+	static const bool g726Registered =
+			gst_element_register(nullptr, "forwardg726pay", GST_RANK_NONE, forward_g726_pay_get_type());
+	if (!g726Registered)
+		throw std::runtime_error("Cannot register the forward G.726 payloader");
 
 	if (server_configs_->rtsp_metadata_enabled_)
 	{
@@ -309,6 +487,11 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 
 	/* create a server instance */
 	server_ = GST_RTSP_SERVER(gst_rtsp_onvif_server_new());
+	profiles_ = std::make_shared<Profiles>();
+	g_signal_connect_data(server_, "client-connected", G_CALLBACK(Profiles::Connect),
+			new std::shared_ptr<Profiles>(profiles_), +[](gpointer value, GClosure*) {
+				delete static_cast<std::shared_ptr<Profiles>*>(value);
+			}, G_CONNECT_DEFAULT);
 	backchannels_ = std::make_unique<AudioBackchannels>(*logger_, context_);
 	backchannels_->AttachServer(server_);
 	g_object_set(server_, "service", "8554", NULL);
@@ -352,7 +535,6 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 	std::string low_pipeline = "(videotestsrc is-live=1 ! timeoverlay ! video/x-raw,width=640,height=320 ! "
 			"x264enc ! rtph264pay name=pay0 pt=96 ";
 	low_pipeline_ = low_pipeline;
-	profiles_ = std::make_shared<Profiles>();
 	producers_ = std::make_unique<VideoProducerPool>(*logger_);
 	gst_rtsp_media_factory_set_launch(factoryLowStream_, (low_pipeline + " )").c_str());
 	gst_rtsp_media_factory_set_shared(factoryLowStream_, TRUE);
@@ -402,9 +584,8 @@ void Server::ConfigureProfile(const std::string& path, const std::string& encode
 }
 
 void Server::ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
-																		 const boost::property_tree::ptree* audio,
-																		 std::shared_ptr<const metadata::Settings> settings,
-		std::optional<AudioBackchannelSettings> backchannel)
+		std::optional<utility::media::ForwardAudio> audio, std::shared_ptr<const metadata::Settings> settings,
+		std::optional<AudioBackchannelSettings> backchannel, bool validateOnly)
 {
 	std::string pipeline = "( ";
 	std::string producer;
@@ -444,72 +625,247 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 		++index;
 	}
 	if (audio)
-	{
-		const auto rate = audio->get<unsigned>("SampleRate") * 1000;
-		const auto bitrate = audio->get<unsigned>("Bitrate") * 1000;
-		auto setup = utility::AudioSetupFactory().AudioSetup(audio->get<std::string>("Encoding"), bitrate, rate);
-		pipeline += std::format(" audiotestsrc is-live=true ! audioconvert ! audioresample ! audio/x-raw,rate={} ! "
-				"{} ! {} name=pay{} pt={} ", rate, setup->Encoding(), setup->PayloadPluginName(), index++,
-				(setup->PayloadNum() < 96 ? setup->PayloadNum() : 97));
-	}
+		pipeline += ForwardAudioBranch(*audio, index++);
 	if (settings)
 		pipeline += metadata_branch(index);
 	pipeline += " )";
-	InstallProfile(path, std::move(pipeline), std::move(producer), std::move(settings), std::move(backchannel));
+	InstallProfile(path, std::move(pipeline), std::move(producer), std::move(settings), std::move(backchannel),
+			std::move(audio), validateOnly);
 }
 
 void Server::InstallProfile(const std::string& path, std::string pipeline, std::string producer,
-														std::shared_ptr<const metadata::Settings> settings,
-		std::optional<AudioBackchannelSettings> backchannel)
+							std::shared_ptr<const metadata::Settings> settings,
+							std::optional<AudioBackchannelSettings> backchannel,
+							std::optional<utility::media::ForwardAudio> audio, bool validateOnly)
 {
 	if (settings && !metadata_)
 		throw std::logic_error("Metadata transport is disabled");
-	std::lock_guard lock(profiles_->mutex);
 	auto identity = pipeline + "\n" + producer + "\n" + (settings ? settings->identity : "");
+	if (audio)
+		identity += "\n" + audio->source;
 	if (backchannel)
 		identity += std::format("\n{}\n{}\n{}\n{}\n{}", backchannel->channel, backchannel->mode, backchannel->directory,
 				backchannel->format, backchannel->level);
-	auto& entry = profiles_->entries[path];
-	if (entry.identity == identity)
+	{
+		std::lock_guard lock(profiles_->mutex);
+		const auto entry = profiles_->entries.find(path);
+		if (entry != profiles_->entries.end() && entry->second.identity == identity)
+			return;
+	}
+	if (validateOnly)
+	{
+		for (const auto& launch : {pipeline, producer.empty() ? std::string{} : producer + " ! appsink"})
+		{
+			if (launch.empty())
+				continue;
+			GError* error = nullptr;
+			auto* parsed = gst_parse_launch_full(launch.c_str(), nullptr, GST_PARSE_FLAG_FATAL_ERRORS, &error);
+			if (parsed)
+				gst_object_unref(parsed);
+			if (error)
+			{
+				auto message = std::string(error->message);
+				g_error_free(error);
+				throw std::runtime_error(message);
+			}
+			if (!parsed)
+				throw std::runtime_error("Cannot build live RTSP pipeline");
+		}
 		return;
-	auto* factory = backchannel ? GST_RTSP_MEDIA_FACTORY(gst_rtsp_onvif_media_factory_new()) : gst_rtsp_media_factory_new();
-	if (backchannel)
-		backchannels_->AttachFactory(factory, std::move(*backchannel));
-	gst_rtsp_media_factory_set_launch(factory, pipeline.c_str());
-	gst_rtsp_media_factory_set_shared(factory, TRUE);
-	if (!producer.empty())
-		producers_->Attach(factory, std::move(producer));
-	if (settings)
-		metadata_->Attach(factory, settings);
-	auto pool = gst_rtsp_media_factory_get_address_pool(factoryHighStream_);
-	gst_rtsp_media_factory_set_address_pool(factory, pool);
+	}
+	OnContext([&, this] {
+		unsigned generation;
+		bool retire;
+		auto* factory = backchannel ? GST_RTSP_MEDIA_FACTORY(gst_rtsp_onvif_media_factory_new())
+																: gst_rtsp_media_factory_new();
+		if (backchannel)
+			backchannels_->AttachFactory(factory, std::move(*backchannel));
+		gst_rtsp_media_factory_set_launch(factory, pipeline.c_str());
+		gst_rtsp_media_factory_set_shared(factory, TRUE);
+		if (!producer.empty())
+			producers_->Attach(factory, std::move(producer));
+		if (settings)
+			metadata_->Attach(factory, settings);
+		auto* pool = gst_rtsp_media_factory_get_address_pool(factoryHighStream_);
+		gst_rtsp_media_factory_set_address_pool(factory, pool);
+		g_object_unref(pool);
+		{
+			std::lock_guard lock(profiles_->mutex);
+			auto& entry = profiles_->entries[path];
+			retire = entry.generation && entry.audio != audio;
+			if (!entry.generation || retire)
+				entry.generation = ++profiles_->generation;
+			generation = entry.generation;
+			entry.audio = audio;
+			entry.identity = identity;
+		}
+		using Attachment = std::pair<std::shared_ptr<Profiles>, Profiles::Generation>;
+		const unsigned bits = audio && audio->format->variant == "G726" ? audio->format->bitrate / 8 : 0;
+		g_signal_connect_data(factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
+			auto& [profiles, generation] = *static_cast<Attachment*>(data);
+			if (generation.g726Bits)
+				AttachRfc3551Packing(media, generation.g726Bits);
+			g_object_set_data_full(G_OBJECT(media), "osrv-profile-generation", new Profiles::Generation(generation),
+					+[](gpointer data) { delete static_cast<Profiles::Generation*>(data); });
+			auto weak = std::shared_ptr<GWeakRef>(new GWeakRef, [](auto ref) {
+				g_weak_ref_clear(ref);
+				delete ref;
+			});
+			g_weak_ref_init(weak.get(), media);
+			std::lock_guard lock(profiles->mutex);
+			auto& streams = profiles->entries.at(generation.path).media;
+			std::erase_if(streams, [](const auto& weak) {
+				auto object = g_weak_ref_get(weak.get());
+				if (object)
+					g_object_unref(object);
+				return !object;
+			});
+			streams.push_back(std::move(weak));
+		})), new Attachment(profiles_, {path, generation, bits}),
+			+[](gpointer data, GClosure*) { delete static_cast<Attachment*>(data); }, G_CONNECT_DEFAULT);
+		gst_rtsp_mount_points_add_factory(mounts_, path.c_str(), factory);
+		if (retire)
+			RetireProfile(path, generation);
+	});
+}
+
+void Server::OnContext(std::function<void()> work)
+{
+	auto* context = client_thread_ ? client_thread_->context : nullptr;
+	if (!context || g_main_context_is_owner(context))
+	{
+		work();
+		return;
+	}
+	auto task = std::make_unique<std::packaged_task<void()>>(std::move(work));
+	auto result = task->get_future();
+	auto* source = g_idle_source_new();
+	g_source_set_priority(source, G_PRIORITY_DEFAULT);
+	g_source_set_callback(source, +[](gpointer data) {
+		(*static_cast<std::packaged_task<void()>*>(data))();
+		return G_SOURCE_REMOVE;
+	}, task.release(), +[](gpointer data) { delete static_cast<std::packaged_task<void()>*>(data); });
+	g_source_attach(source, context);
+	g_source_unref(source);
+	result.get();
+}
+
+static GstBuffer* RtcpGoodbye(GstRTSPStreamTransport* transport)
+{
+	guint ssrc = g_random_int();
+	GstStructure* sdes = nullptr;
+	if (auto* session = gst_rtsp_stream_get_rtpsession(gst_rtsp_stream_transport_get_stream(transport)))
+	{
+		g_object_get(session, "internal-ssrc", &ssrc, "sdes", &sdes, nullptr);
+		g_object_unref(session);
+	}
+	const auto* cname = sdes ? gst_structure_get_string(sdes, "cname") : nullptr;
+	if (!cname)
+		cname = "onvif-emulator";
+	auto* buffer = gst_rtcp_buffer_new(512);
+	GstRTCPBuffer compound = GST_RTCP_BUFFER_INIT;
+	GstRTCPPacket packet;
+	gst_rtcp_buffer_map(buffer, GST_MAP_READWRITE, &compound);
+	gst_rtcp_buffer_add_packet(&compound, GST_RTCP_TYPE_RR, &packet);
+	gst_rtcp_packet_rr_set_ssrc(&packet, ssrc);
+	gst_rtcp_buffer_add_packet(&compound, GST_RTCP_TYPE_SDES, &packet);
+	gst_rtcp_packet_sdes_add_item(&packet, ssrc);
+	gst_rtcp_packet_sdes_add_entry(&packet, GST_RTCP_SDES_CNAME, std::min<std::size_t>(strlen(cname), 255),
+			reinterpret_cast<const guint8*>(cname));
+	gst_rtcp_buffer_add_packet(&compound, GST_RTCP_TYPE_BYE, &packet);
+	gst_rtcp_packet_bye_add_ssrc(&packet, ssrc);
+	gst_rtcp_buffer_unmap(&compound);
+	if (sdes)
+		gst_structure_free(sdes);
+	return buffer;
+}
+
+void Server::RetireProfile(const std::string& path, unsigned generation)
+{
+	const auto stale = [&](GstRTSPSession* session) {
+		int matched = 0;
+		auto* media = gst_rtsp_session_dup_media(session, path.c_str(), &matched);
+		if (!media)
+			return false;
+		const auto* mounted = Profiles::MediaGeneration(gst_rtsp_session_media_get_media(media));
+		const bool remove = mounted && mounted->path == path && mounted->audio != generation;
+		g_object_unref(media);
+		return remove;
+	};
+	auto* clients = gst_rtsp_server_client_filter(server_,
+			+[](GstRTSPServer*, GstRTSPClient*, gpointer) { return GST_RTSP_FILTER_REF; }, nullptr);
+	const auto url = "rtsp://127.0.0.1" + path;
+	for (auto* entry = clients; entry; entry = entry->next)
+	{
+		auto* client = GST_RTSP_CLIENT(entry->data);
+		auto* state = static_cast<Profiles::Client*>(g_object_get_data(G_OBJECT(client), "osrv-profile-client"));
+		auto* sessions = gst_rtsp_client_session_filter(client, nullptr, nullptr);
+		for (auto* item = sessions; item; item = item->next)
+		{
+			auto* session = GST_RTSP_SESSION(item->data);
+			if (!stale(session))
+				continue;
+			int matched = 0;
+			auto* media = gst_rtsp_session_dup_media(session, path.c_str(), &matched);
+			auto* transports = gst_rtsp_session_media_get_transports(media);
+			g_object_unref(media);
+			for (guint index = 0; index < transports->len; ++index)
+			{
+				auto* stream = static_cast<GstRTSPStreamTransport*>(g_ptr_array_index(transports, index));
+				if (!stream)
+					continue;
+				const auto* transport = gst_rtsp_stream_transport_get_transport(stream);
+				if (!transport || transport->lower_transport != GST_RTSP_LOWER_TRANS_TCP)
+					continue;
+				auto* goodbye = RtcpGoodbye(stream);
+				if (state->goodbye)
+				{
+					gst_rtsp_stream_transport_send_rtcp(stream, goodbye);
+					gst_buffer_unref(goodbye);
+				}
+				else
+				{
+					state->goodbye = goodbye;
+					state->rtcpChannel = transport->interleaved.max;
+				}
+			}
+			g_ptr_array_unref(transports);
+			if (!state->goodbye)
+				continue;
+			// GStreamer clears the client's interleaved channel registrations
+			// through TEARDOWN. The send-message handler emits the BYE above.
+			GstRTSPMessage request = {};
+			gst_rtsp_message_init_request(&request, GST_RTSP_TEARDOWN, url.c_str());
+			gst_rtsp_message_add_header(&request, GST_RTSP_HDR_SESSION, gst_rtsp_session_get_sessionid(session));
+			state->internalRequest = &request;
+			gst_rtsp_client_handle_message(client, &request);
+			state->internalRequest = nullptr;
+			gst_rtsp_message_unset(&request);
+			gst_buffer_unref(state->goodbye);
+			state->goodbye = nullptr;
+		}
+		g_list_free_full(sessions, g_object_unref);
+	}
+	g_list_free_full(clients, g_object_unref);
+
+	// UDP sessions can outlive their control connection. Release just the
+	// matching media and keep any other media in the same session.
+	auto* pool = gst_rtsp_server_get_session_pool(server_);
+	auto* sessions = gst_rtsp_session_pool_filter(pool, nullptr, nullptr);
+	for (auto* item = sessions; item; item = item->next)
+	{
+		auto* session = GST_RTSP_SESSION(item->data);
+		if (!stale(session))
+			continue;
+		int matched = 0;
+		auto* media = gst_rtsp_session_dup_media(session, path.c_str(), &matched);
+		if (media && !gst_rtsp_session_release_media(session, media))
+			gst_rtsp_session_pool_remove(pool, session);
+		if (media)
+			g_object_unref(media);
+	}
+	g_list_free_full(sessions, g_object_unref);
 	g_object_unref(pool);
-	using Attachment = std::pair<std::shared_ptr<Profiles>, std::string>;
-	g_signal_connect_data(
-			factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
-				auto& [profiles, path] = *static_cast<Attachment*>(data);
-				auto weak = std::shared_ptr<GWeakRef>(new GWeakRef, [](auto ref) {
-					g_weak_ref_clear(ref);
-					delete ref;
-				});
-				g_weak_ref_init(weak.get(), media);
-				std::lock_guard lock(profiles->mutex);
-				auto& streams = profiles->entries[path].media;
-				std::erase_if(streams, [](const auto& weak) {
-					auto object = g_weak_ref_get(weak.get());
-					if (object)
-						g_object_unref(object);
-					return !object;
-				});
-				streams.push_back(std::move(weak));
-			})),
-			new Attachment(profiles_, path), +[](gpointer data, GClosure*) { delete static_cast<Attachment*>(data); },
-			G_CONNECT_DEFAULT);
-	auto mounts = gst_rtsp_server_get_mount_points(server_);
-	// Mount replacement keeps already prepared media alive for their existing sessions.
-	gst_rtsp_mount_points_add_factory(mounts, path.c_str(), factory);
-	g_object_unref(mounts);
-	entry.identity = identity;
 }
 
 void Server::ConfigureRecording(const std::string& token)
@@ -534,15 +890,21 @@ void Server::ConfigureRecording(const std::string& token)
 
 void Server::RetainProfiles(const std::vector<std::string>& paths)
 {
-	std::lock_guard lock(profiles_->mutex);
-	auto mounts = gst_rtsp_server_get_mount_points(server_);
-	std::erase_if(profiles_->entries, [&](const auto& entry) {
-		if (std::ranges::find(paths, entry.first) != paths.end())
-			return false;
-		gst_rtsp_mount_points_remove_factory(mounts, entry.first.c_str());
-		return true;
+	OnContext([&, this] {
+		std::vector<std::string> retired;
+		{
+			std::lock_guard lock(profiles_->mutex);
+			std::erase_if(profiles_->entries, [&](const auto& entry) {
+				if (std::ranges::find(paths, entry.first) != paths.end())
+					return false;
+				gst_rtsp_mount_points_remove_factory(mounts_, entry.first.c_str());
+				retired.push_back(entry.first);
+				return true;
+			});
+		}
+		for (const auto& path : retired)
+			RetireProfile(path, 0);
 	});
-	g_object_unref(mounts);
 }
 
 void Server::SynchronizeProfile(const std::string& path)
@@ -589,6 +951,8 @@ Server::~Server()
 	}
 	else
 		Shutdown();
+	if (client_thread_)
+		gst_rtsp_thread_stop(client_thread_);
 	g_object_unref(server_);
 	g_main_loop_unref(loop_);
 	g_main_context_unref(context_);
@@ -637,6 +1001,15 @@ unsigned short Server::Port() const
 void Server::run()
 {
 	if (worker_thread_.joinable()) throw std::logic_error("RTSP server is already running");
+	// Keep the pool's client-control context alive across disconnects. All
+	// clients use this single context, including both halves of a tunnel.
+	// Mount activation runs here so SETUP cannot race retirement.
+	auto* threads = gst_rtsp_server_get_thread_pool(server_);
+	gst_rtsp_thread_pool_set_max_threads(threads, 1);
+	client_thread_ = gst_rtsp_thread_pool_get_thread(threads, GST_RTSP_THREAD_TYPE_CLIENT, nullptr);
+	g_object_unref(threads);
+	if (!client_thread_)
+		throw std::runtime_error("Cannot start RTSP client control thread");
 	listener_ = gst_rtsp_server_attach(server_, context_);
 	if (!listener_) throw std::runtime_error("Cannot bind RTSP server listener");
 	session_cleanup_ = g_timeout_source_new_seconds(5);
@@ -644,7 +1017,7 @@ void Server::run()
 		gst_rtsp_session_pool_cleanup(GST_RTSP_SESSION_POOL(data));
 		return G_SOURCE_CONTINUE;
 	}, gst_rtsp_server_get_session_pool(server_), +[](gpointer data) { g_object_unref(data); });
-	g_source_attach(session_cleanup_, context_);
+	g_source_attach(session_cleanup_, client_thread_->context);
 	logger_->Info("RTSP Server is running. Available URIs:\n" + server_configs_->RtspAddress() +
 			"Live&HighStream\n" + server_configs_->RtspAddress() + "Live&LowStream");
 	worker_thread_ = std::thread([this]() {

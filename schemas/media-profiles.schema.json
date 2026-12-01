@@ -512,6 +512,9 @@
           "Encoding": {
             "$ref": "types.schema.json#/$defs/token"
           },
+          "WireVariant": {
+            "enum": ["PCMU", "PCMA", "G726", "G726-AAL2", "AAC"]
+          },
           "Bitrate": {
             "$ref": "types.schema.json#/$defs/positiveInteger"
           },
@@ -905,7 +908,6 @@
     "AudioSources",
     "AudioSource",
     "AudioEncoder",
-    "AudioEncoderConfigurationOptions",
     "PTZ",
     "PTZConfigurationOptions"
   ],

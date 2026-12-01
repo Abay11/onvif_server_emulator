@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 using boost::property_tree::ptree;
 using utility::media::ChannelTopology;
@@ -249,6 +250,151 @@ BOOST_AUTO_TEST_CASE(ProfileOwnershipPersistsAfterDetach)
 	BOOST_CHECK(!profile.get_child_optional("VideoEncoder"));
 	BOOST_CHECK(reloaded.Compatible(profile, "VideoEncoder", "VideoEncoderToken0"));
 	BOOST_CHECK(!reloaded.Compatible(profile, "VideoEncoder", "unknown"));
+}
+
+
+BOOST_AUTO_TEST_CASE(ForwardAudioModesAndLegacyCatalog)
+{
+	using namespace utility::media;
+	for (const auto& format : StandardForwardAudioFormats)
+	{
+		ptree encoder;
+		encoder.put("Encoding", std::string(format.media2Encoding));
+		encoder.put("WireVariant", std::string(format.variant));
+		encoder.put("Bitrate", format.bitrate);
+		encoder.put("SampleRate", format.sampleRate);
+		BOOST_CHECK_EQUAL(ResolveAudioFormat(encoder).rtpEncoding, format.rtpEncoding);
+		encoder.put("Name", "Duplicate display name");
+		BOOST_CHECK_EQUAL(ResolveAudioFormat(encoder).rtpEncoding, format.rtpEncoding);
+		encoder.put("SampleRate", 16);
+		BOOST_CHECK_THROW(ResolveAudioFormat(encoder), std::invalid_argument);
+	}
+	auto document = TopologyWithVideoOnlyChannels(2);
+	auto& catalog = document.get_child("channels").front().second.get_child("media.AudioEncoder");
+	catalog.erase(std::next(catalog.begin()), catalog.end());
+	auto& old = catalog.front().second;
+	old.erase("WireVariant");
+	old.put("Encoding", "G711");
+	const ChannelTopology before(document);
+	BOOST_CHECK_EQUAL(ResolveAudioFormat(before.Media().get_child("AudioEncoder").front().second).variant, "PCMU");
+
+	old.put("Encoding", "G726");
+	old.put("Bitrate", 24);
+	const ChannelTopology after(document);
+	const auto& encoders = after.Media().get_child("AudioEncoder");
+	BOOST_REQUIRE_EQUAL(encoders.size(), 4);
+	BOOST_CHECK_EQUAL(ResolveAudioFormat(encoders.front().second).variant, "G726");
+	BOOST_CHECK_EQUAL(after.Owner("AudioEncoder", "AudioEnc_G726-AAL2_Channel0"), "Channel0");
+	BOOST_CHECK_EQUAL(after.Media().get_child("AudioEncoder").front().second.get<std::string>("token"), "AudioEncCfg0");
+	BOOST_CHECK(after.Media() == ChannelTopology(document).Media());
+	old.put("Bitrate", 48);
+	BOOST_CHECK_THROW(ChannelTopology{document}, std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(Rfc3551CodewordsCrossOctets)
+{
+	const std::vector<std::vector<unsigned char>> msb{
+		{0xc6, 0xc6}, {0x62, 0xaf, 0x0e}, {0x38, 0xd2, 0x7c, 0x16}, {0x1a, 0x1b, 0x2b, 0xf0, 0x26}};
+	const std::vector<std::vector<unsigned char>> lsb{
+		{0x93, 0x93}, {0x43, 0x75, 0xc6}, {0x83, 0x2d, 0xc7, 0x61}, {0x03, 0x35, 0x79, 0x79, 0x30}};
+	for (unsigned bits = 2; bits <= 5; ++bits)
+	{
+		auto encoded = msb[bits - 2];
+		BOOST_REQUIRE(utility::media::PackG726Rfc3551(encoded.data(), encoded.size(), bits));
+		BOOST_CHECK_EQUAL_COLLECTIONS(encoded.begin(), encoded.end(), lsb[bits - 2].begin(), lsb[bits - 2].end());
+	}
+	auto truncated = msb[1];
+	BOOST_CHECK(!utility::media::PackG726Rfc3551(truncated.data(), 2, 3));
+}
+
+BOOST_AUTO_TEST_CASE(ForwardAudioOwnershipAndAtomicPersistence)
+{
+	using namespace utility::media;
+	auto document = TopologyWithVideoOnlyChannels(2);
+	auto& channel = document.get_child("channels").front().second;
+	auto& catalog = channel.get_child("media");
+	auto input = catalog.get_child("AudioSources").front().second;
+	input.put("Token", "SecondInput");
+	catalog.get_child("AudioSources").push_back({"", input});
+	auto source = catalog.get_child("AudioSource").front().second;
+	source.put("token", "SecondSourceConfig");
+	source.put("SourceToken", "SecondInput");
+	catalog.get_child("AudioSource").push_back({"", source});
+	const std::string first = "ProfileToken0", second = "AudioOnly";
+	const std::string shared = "AudioEncCfg0", aal2 = "AudioEnc_G726-AAL2_Channel0";
+	auto profile = catalog.get_child("MediaProfiles").front().second;
+	profile.put("token", second);
+	profile.put("AudioSource", "SecondSourceConfig");
+	for (const auto* type : {"VideoSource", "VideoEncoder", "Analytics", "PTZ", "Metadata"})
+		profile.erase(type);
+	catalog.get_child("MediaProfiles").push_back({"", profile});
+	TemporaryTopology file;
+	file.Write(document);
+	const char* media = "../../server_configs/media_profiles.config";
+	MediaProfilesManager manager(media);
+	manager.ActivateTopology(file.path.string());
+	BOOST_CHECK_NE(manager.EffectiveAudio(manager.GetProfileByToken(first))->source,
+			manager.EffectiveAudio(manager.GetProfileByToken(second))->source);
+	BOOST_CHECK_EQUAL(manager.ReferencingProfiles("AudioEncoder", shared).size(), 2);
+	auto incomplete = profile;
+	incomplete.erase("AudioEncoder");
+	BOOST_CHECK_THROW(manager.EffectiveAudio(incomplete), osrv::incomplete_configuration);
+	BOOST_CHECK(!manager.EffectiveAudio(manager.GetProfileByToken("Profile1")));
+	BOOST_CHECK_THROW(manager.AddConfiguration("Profile1", "AudioEncoder", shared), osrv::configuration_conflict);
+	BOOST_CHECK_THROW(manager.SetForwardAudio("AudioSource", "SecondSourceConfig", {}, "UnknownInput", {}), std::invalid_argument);
+
+	// An unrelated saved profile edit must survive the live attachment save.
+	auto& pending = catalog.get_child("MediaProfiles").back().second;
+	pending.put("Name", "Pending topology edit");
+	file.Write(document);
+	manager.SetForwardAudio("AudioEncoder", aal2, "Same display name", {}, 24, second);
+	BOOST_CHECK_EQUAL(manager.EffectiveAudio(manager.GetProfileByToken(second))->format->rtpEncoding, "AAL2-G726-24");
+	BOOST_CHECK_EQUAL(manager.GetUseCount(shared, "AudioEncoder"), 1);
+	BOOST_CHECK_EQUAL(manager.GetUseCount(aal2, "AudioEncoder"), 1);
+
+	// Concurrent field edits serialize through a single catalog revision.
+	std::exception_ptr nameFailure, bitrateFailure;
+	std::thread rename([&] {
+		try { manager.SetForwardAudio("AudioEncoder", aal2, "Renamed", {}, {}); }
+		catch (...) { nameFailure = std::current_exception(); }
+	});
+	std::thread rate([&] {
+		try { manager.SetForwardAudio("AudioEncoder", aal2, {}, {}, 40); }
+		catch (...) { bitrateFailure = std::current_exception(); }
+	});
+	rename.join();
+	rate.join();
+	BOOST_REQUIRE(!nameFailure);
+	BOOST_REQUIRE(!bitrateFailure);
+	const auto saved = file.Read();
+	manager.ReaderWriter()->BeforePublish([] { throw std::runtime_error("Simulated RTSP preflight failure"); });
+	BOOST_CHECK_THROW(manager.SetForwardAudio("AudioEncoder", aal2, {}, {}, 16), std::runtime_error);
+	BOOST_CHECK_EQUAL(file.Read(), saved);
+	BOOST_CHECK_EQUAL(manager.GetConfigByToken(aal2, "AudioEncoder").get<int>("Bitrate"), 40);
+	manager.ReaderWriter()->BeforePublish({});
+
+	MediaProfilesManager reloaded(media);
+	reloaded.ActivateTopology(file.path.string());
+	BOOST_CHECK_EQUAL(reloaded.GetProfileByToken(second).get<std::string>("Name"), "Pending topology edit");
+	BOOST_CHECK_EQUAL(reloaded.GetProfileByToken(second).get<std::string>("AudioEncoder"), aal2);
+	BOOST_CHECK_EQUAL(reloaded.GetConfigByToken(aal2, "AudioEncoder").get<std::string>("Name"), "Renamed");
+	BOOST_CHECK_EQUAL(reloaded.EffectiveAudio(reloaded.GetProfileByToken(second))->format->bitrate, 40);
+
+	// Removing an explicit token from a pending topology is a conflict even
+	// when startup would derive a default variant with the same spelling.
+	boost::property_tree::read_json(file.path.string(), document);
+	auto& changed = document.get_child("channels").front().second.get_child("media");
+	auto& encoders = changed.get_child("AudioEncoder");
+	for (auto it = encoders.begin(); it != encoders.end(); ++it)
+		if (it->second.get<std::string>("token") == aal2)
+		{
+			encoders.erase(it);
+			break;
+		}
+	changed.get_child("MediaProfiles").back().second.put("AudioEncoder", shared);
+	file.Write(document);
+	BOOST_CHECK_THROW(manager.SetForwardAudio("AudioEncoder", aal2, {}, {}, 16), osrv::configuration_conflict);
+	BOOST_CHECK_EQUAL(manager.GetConfigByToken(aal2, "AudioEncoder").get<int>("Bitrate"), 40);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -358,3 +358,22 @@ dev container. See [RTSP tunnel validation](docs/RTSP_HTTP.md).
 Run `python3 unit_tests/rtsp_backchannel_smoke.py --binary build/main` in the
 dev container for tagged receive and capture checks. Add `--speaker` after
 connecting the default audio device. See [audio backchannel](docs/RTSP_BACKCHANNEL.md).
+
+For live audio, create a disposable multichannel configuration and run the
+source-built emulator against it. Run the receiver checks in the same Linux
+network namespace or publish the required loopback ports. The receiver needs
+the FFmpeg command-line decoder.
+
+```bash
+python3 unit_tests/rtsp_forward_audio_smoke.py --config /tmp/osrv-live-audio --configure
+ONVIF_DISCOVERY_INTERFACE_IPV4=127.0.0.1 ./build/main /tmp/osrv-live-audio
+# In another terminal, with the emulator running:
+python3 unit_tests/rtsp_forward_audio_smoke.py --config /tmp/osrv-live-audio
+```
+
+Use a new fixture path and add `--metadata-disabled` to the configure command
+for a metadata-disabled run. To schema-check the SOAP messages, prepare the
+[pinned ONVIF cache](docs/NVR_PROTOCOL.md) and pass its directory as
+`--contract` to the receiver. Run the receiver with `--browser` in the
+Chromium/Selenium validation environment to exercise the editor against a
+fresh fixture.

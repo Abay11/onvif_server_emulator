@@ -2,6 +2,8 @@
 
 #include <boost/property_tree/ptree_fwd.hpp>
 #include "rtsp/AudioBackchannel.h"
+#include "utility/ForwardAudio.h"
+#include <functional>
 
 #include <gst/gst.h>
 #include <gst/rtsp-server/rtsp-server.h>
@@ -54,9 +56,9 @@ public:
 	unsigned short Port() const;
 	void ConfigureProfile(const std::string& path, const std::string& encoder, std::shared_ptr<const metadata::Settings> settings, bool audio = false);
 	void ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
-															 const boost::property_tree::ptree* audio,
+															 std::optional<utility::media::ForwardAudio> audio,
 															 std::shared_ptr<const metadata::Settings> settings,
-										std::optional<AudioBackchannelSettings> backchannel = {});
+										std::optional<AudioBackchannelSettings> backchannel = {}, bool validateOnly = false);
 	void ConfigureRecording(const std::string& token);
 	void SynchronizeProfile(const std::string& path);
 	void RetainProfiles(const std::vector<std::string>& paths);
@@ -77,6 +79,7 @@ private:
 	ServerConfigs* server_configs_ = nullptr;
 
 	std::thread worker_thread_;
+	GstRTSPThread* client_thread_ = nullptr;
 	guint listener_ = 0;
 	GSource* session_cleanup_ = nullptr;
 	std::unique_ptr<MetadataStreams> metadata_;
@@ -87,7 +90,10 @@ private:
 	std::string high_pipeline_, low_pipeline_, audio_pipeline_, test_audio_pipeline_;
 	void InstallProfile(const std::string& path, std::string pipeline, std::string producer,
 											std::shared_ptr<const metadata::Settings> settings,
-										std::optional<AudioBackchannelSettings> backchannel = {});
+										std::optional<AudioBackchannelSettings> backchannel = {},
+									std::optional<utility::media::ForwardAudio> audio = {}, bool validateOnly = false);
+	void OnContext(std::function<void()> work);
+	void RetireProfile(const std::string& path, unsigned generation);
 	void Shutdown();
 };
 } // namespace rtsp

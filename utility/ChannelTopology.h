@@ -3,6 +3,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -33,6 +34,7 @@ public:
 private:
 	boost::property_tree::ptree channels_;
 	boost::property_tree::ptree media_;
+	mutable std::set<std::string> generated_audio_encoders_;
 	std::map<std::string, std::map<std::string, std::string, std::less<>>, std::less<>> owners_;
 };
 } // namespace utility::media

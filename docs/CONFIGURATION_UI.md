@@ -59,6 +59,24 @@ service initialization and stream factories can still hold earlier snapshots.
 Some audio/video pipeline parameters remain hardcoded by the emulator; editing
 an advertised encoder setting does not guarantee the actual media changes.
 
+## Live audio on NVR Channels
+
+Under **Live audio**, choose an encoder for the active profile and review its
+bitrate. The dropdown lists compatible configurations from the profile's channel.
+If you edit a shared bitrate, the page lists other profiles that reference that
+encoder. **Save live audio** persists the selection and optional bitrate together
+and applies both immediately. Reconnect affected RTSP streams using their existing
+URI. Use **Reload live audio** after a conflict to review current values before
+retrying. The editor keeps its selections after a failed save.
+
+The **Saved topology** controls have their own save action for channel count,
+components and stream definitions. Those changes take effect after restart. A
+live audio save updates only the relevant active fields in the saved file,
+preserving pending topology changes. The authenticated `GET /admin/api/live-audio`
+returns the current revision, profiles and compatible encoder rates. Send
+`revision`, `profile`, `encoder` and an optional `bitrate` in a same-origin JSON
+POST with `X-ONVIF-Admin: live-audio`.
+
 ## Configuration files and restart
 
 The advanced editor exposes registered files except `users.config`, managed in

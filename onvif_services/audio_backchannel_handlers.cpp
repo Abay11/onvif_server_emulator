@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <boost/property_tree/xml_parser.hpp>
 #include <charconv>
+#include <set>
 #include <sstream>
 
 namespace osrv
@@ -31,6 +32,35 @@ pt::ptree AudioBackchannelConfigurationXml(const utility::media::MediaProfilesMa
 	{
 		xml.put("tt:OutputToken", config.get<std::string>("OutputToken"));
 		xml.put("tt:OutputLevel", config.get<int>("OutputLevel"));
+	}
+	return xml;
+}
+
+pt::ptree ForwardAudioConfigurationXml(const utility::media::MediaProfilesManager& manager, std::string_view type,
+		const pt::ptree& config, bool media2)
+{
+	const auto token = config.get<std::string>("token");
+	pt::ptree xml;
+	xml.put("<xmlattr>.token", token);
+	xml.put("tt:Name", config.get<std::string>("Name"));
+	xml.put("tt:UseCount", manager.GetUseCount(token, type));
+	if (type == "AudioSource")
+		xml.put("tt:SourceToken", config.get<std::string>("SourceToken"));
+	else
+	{
+		const auto& format = utility::media::ResolveAudioFormat(config);
+		xml.put("tt:Encoding", std::string(media2 ? format.media2Encoding : format.legacyEncoding));
+		xml.put("tt:Bitrate", format.bitrate);
+		xml.put("tt:SampleRate", format.sampleRate);
+		if (!media2)
+		{
+			xml.put("tt:Multicast.tt:Address.tt:Type", "IPv4");
+			xml.put("tt:Multicast.tt:Address.tt:IPv4Address", "0.0.0.0");
+			xml.put("tt:Multicast.tt:Port", 0);
+			xml.put("tt:Multicast.tt:TTL", 1);
+			xml.put("tt:Multicast.tt:AutoStart", false);
+			xml.put("tt:SessionTimeout", "PT60S");
+		}
 	}
 	return xml;
 }
@@ -133,6 +163,60 @@ int Integer(std::string_view input)
 	return value;
 }
 
+bool Boolean(const std::string& value)
+{
+	if (value == "true" || value == "1")
+		return true;
+	if (value == "false" || value == "0")
+		return false;
+	throw InvalidConfiguration;
+}
+
+void CheckDisabledMulticast(const Element& multicast)
+{
+	multicast.CheckFields({"Address", "Port", "TTL", "AutoStart"});
+	const auto address = multicast.Require("Address", TypesNamespace);
+	address.CheckFields({"Type", "IPv4Address", "IPv6Address"});
+	const auto type = address.Require("Type", TypesNamespace).Text();
+	const auto ipv4 = address.Child("IPv4Address", TypesNamespace);
+	const auto ipv6 = address.Child("IPv6Address", TypesNamespace);
+	const auto disabled = (type == "IPv4" && ipv4.Text() == "0.0.0.0" && !ipv6.xml) ||
+												(type == "IPv6" && ipv6.Text() == "::" && !ipv4.xml);
+	const auto ttl = Integer(multicast.Require("TTL", TypesNamespace).Text());
+	if (!disabled || Integer(multicast.Require("Port", TypesNamespace).Text()) != 0 ||
+			ttl < 0 || ttl > 255 || Boolean(multicast.Require("AutoStart", TypesNamespace).Text()))
+		throw InvalidConfiguration;
+}
+
+pt::ptree EncoderOptions(const std::set<std::string_view>& variants, bool media2, const std::string& prefix)
+{
+	struct Values
+	{
+		std::set<int> rates, bitrates;
+	};
+	std::map<std::string_view, Values> encodings;
+	for (const auto& format : utility::media::ForwardAudioFormats)
+		if (variants.contains(format.variant))
+		{
+			auto& values = encodings[media2 ? format.media2Encoding : format.legacyEncoding];
+			values.rates.insert(format.sampleRate);
+			values.bitrates.insert(format.bitrate);
+		}
+	pt::ptree result;
+	auto& options = media2 ? result : result.add_child(prefix + "Options", {});
+	for (const auto& [encoding, values] : encodings)
+	{
+		pt::ptree item;
+		item.put("tt:Encoding", std::string(encoding));
+		for (const auto bitrate : values.bitrates)
+			item.add("tt:BitrateList.tt:Items", bitrate);
+		for (const auto rate : values.rates)
+			item.add("tt:SampleRateList.tt:Items", rate);
+		options.add_child(media2 ? prefix + "Options" : "tt:Options", std::move(item));
+	}
+	return result;
+}
+
 pt::ptree DecoderOptions(bool media2, const std::string& prefix)
 {
 	pt::ptree result;
@@ -213,6 +297,9 @@ private:
 		body.CheckFields({name()});
 		const auto operation = body.Require(name(), uri);
 		const bool output = type_ == "AudioOutput";
+		const bool source = type_ == "AudioSource";
+		const bool encoder = type_ == "AudioEncoder";
+		const bool forward = source || encoder;
 		const bool options = name().ends_with("Options");
 		const bool set = name().starts_with("Set");
 		const bool add = name().starts_with("Add");
@@ -222,7 +309,10 @@ private:
 		const pt::ptree empty;
 		const auto& catalog = manager_.ReaderWriter()->ConfigsTree().get_child(type_, empty);
 
-		if ((set || add || remove || options || single) && !media2_ && catalog.empty())
+		if ((set || add || remove || options || single) && !media2_ && forward &&
+				manager_.ReaderWriter()->ConfigsTree().get_child("AudioSources", empty).empty())
+			throw Fault{"ActionNotSupported", "AudioNotSupported"};
+		if ((set || add || remove || options || single) && !media2_ && !forward && catalog.empty())
 			throw Fault{"ActionNotSupported", output ? "AudioOutputNotSupported" : "AudioDecodingNotSupported"};
 		if (set)
 		{
@@ -231,6 +321,11 @@ private:
 			const auto proposed = operation.Require("Configuration", uri);
 			const auto id = proposed.xml->get<std::string>("<xmlattr>.token", "");
 			const auto& current = manager_.GetConfigByToken(id, type_);
+			if (forward)
+			{
+				SetForward(proposed, operation, uri, current, id, encoder);
+				return {};
+			}
 			proposed.CheckFields(output ? std::initializer_list<std::string_view>{"Name", "UseCount", "OutputToken",
 																																						"SendPrimacy", "OutputLevel"}
 																	: std::initializer_list<std::string_view>{"Name", "UseCount"},
@@ -291,6 +386,7 @@ private:
 				(profileElement.xml || compatible) ? &manager_.GetProfileByToken(profileElement.Text()) : nullptr;
 		const auto* exact = (tokenElement.xml || single) ? &manager_.GetConfigByToken(tokenElement.Text(), type_) : nullptr;
 		pt::ptree result, outputOptions;
+		std::set<std::string_view> variants, owners;
 		bool any = false;
 		for (const auto& [_, config] : catalog)
 		{
@@ -301,12 +397,42 @@ private:
 			any = true;
 			if (options && output)
 				outputOptions.add("tt:OutputTokensAvailable", config.get<std::string>("OutputToken"));
+			else if (options && encoder)
+				variants.insert(utility::media::ResolveAudioFormat(config).variant);
+			else if (options && source && manager_.Topology())
+				owners.insert(manager_.Topology()->Owner(type_, config.get<std::string>("token")));
 			else if (!options)
 				result.add_child(prefix_ + (single ? "Configuration" : "Configurations"),
-												 AudioBackchannelConfigurationXml(manager_, type_, config));
+						forward ? ForwardAudioConfigurationXml(manager_, type_, config, media2_)
+										: AudioBackchannelConfigurationXml(manager_, type_, config));
 		}
 		if (!any && options && profile)
-			throw Incompatible;
+		{
+			if (media2_ || !forward)
+				throw Incompatible;
+			if (source)
+				throw no_config();
+		}
+		if (options && encoder)
+		{
+			if (media2_ && !any)
+				throw no_config();
+			return EncoderOptions(variants, media2_, prefix_);
+		}
+		if (options && source)
+		{
+			const auto* topology = manager_.Topology();
+			for (const auto& [_, input] : manager_.ReaderWriter()->ConfigsTree().get_child("AudioSources", empty))
+			{
+				const auto token = input.get<std::string>("Token");
+				if (!topology || owners.contains(topology->Owner("AudioSources", token)))
+					outputOptions.add("tt:InputTokensAvailable", token);
+			}
+			if (outputOptions.empty())
+				throw no_config();
+			result.put_child(prefix_ + "Options", outputOptions);
+			return result;
+		}
 		if (!any && (options || exact))
 			throw no_config();
 		if (!options)
@@ -319,18 +445,64 @@ private:
 		return result;
 	}
 
+	void SetForward(const Element& proposed, const Element& operation, const std::string& uri,
+			const pt::ptree& current, const std::string& token, bool encoder) const
+	{
+		using Fields = std::initializer_list<std::string_view>;
+		proposed.CheckFields(!encoder ? Fields{"Name", "UseCount", "SourceToken"}
+				: media2_ ? Fields{"Name", "UseCount", "Encoding", "Multicast", "Bitrate", "SampleRate"}
+									: Fields{"Name", "UseCount", "Encoding", "Bitrate", "SampleRate", "Multicast", "SessionTimeout"});
+		const auto displayName = proposed.Require("Name", TypesNamespace).Text(true);
+		Integer(proposed.Require("UseCount", TypesNamespace).Text());
+		if (!media2_)
+			Boolean(operation.Require("ForcePersistence", uri).Text());
+		std::optional<int> bitrate, sampleRate;
+		std::optional<std::string> input;
+		if (encoder)
+		{
+			const auto& format = utility::media::ResolveAudioFormat(current);
+			const auto encoding = proposed.Require("Encoding", TypesNamespace).Text();
+			bitrate = Integer(proposed.Require("Bitrate", TypesNamespace).Text());
+			sampleRate = Integer(proposed.Require("SampleRate", TypesNamespace).Text());
+			if (encoding != (media2_ ? format.media2Encoding : format.legacyEncoding) ||
+					proposed.xml->get_child_optional("<xmlattr>.SecureStreamingProtocolAlgorithm"))
+				throw InvalidConfiguration;
+			const auto multicast = proposed.Child("Multicast", TypesNamespace);
+			if (multicast.xml)
+				CheckDisabledMulticast(multicast);
+			else if (!media2_)
+				throw InvalidConfiguration;
+			if (!media2_)
+			{
+				const auto timeout = proposed.Require("SessionTimeout", TypesNamespace).Text();
+				if (timeout != "PT60S" && timeout != "PT1M" && timeout != "PT1M0S")
+					throw InvalidConfiguration;
+			}
+		}
+		else
+			input = proposed.Require("SourceToken", TypesNamespace).Text();
+		try
+		{
+			manager_.SetForwardAudio(type_, token, displayName, input, bitrate, {}, sampleRate);
+		}
+		catch (const std::invalid_argument&)
+		{
+			throw InvalidConfiguration;
+		}
+	}
+
 	const MediaProfilesManager& manager_;
 	const bool media2_;
 	const std::string type_, prefix_;
 };
 } // namespace
 
-void AddAudioBackchannelHandlers(std::vector<std::shared_ptr<OnvifRequestBase>>& handlers,
+void AddAudioConfigurationHandlers(std::vector<std::shared_ptr<OnvifRequestBase>>& handlers,
 																 const std::map<std::string, std::string>& namespaces,
 																 const std::shared_ptr<pt::ptree>& serviceConfig, const MediaProfilesManager& manager,
 																 bool media2)
 {
-	for (const std::string type : {"AudioOutput", "AudioDecoder"})
+	for (const std::string type : {"AudioSource", "AudioEncoder", "AudioOutput", "AudioDecoder"})
 	{
 		auto add = [&](const std::string& operation) {
 			handlers.push_back(std::make_shared<Handler>(operation, namespaces, serviceConfig, manager, media2, type));

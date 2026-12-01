@@ -519,10 +519,10 @@ void RegisterAdminUi(IOnvifServer& server)
 	};
 
 	auto configuration_ui = std::make_shared<ConfigurationUi>(server);
-	http->resource["^/admin/api/configuration$"]["GET"] = [configuration_ui](Response response, Request) {
+	auto readConfiguration = [configuration_ui](bool live, Response response) {
 		try
 		{
-			Json(response, Status::success_ok, configuration_ui->Read());
+			Json(response, Status::success_ok, live ? configuration_ui->ReadLiveAudio() : configuration_ui->Read());
 		}
 		catch (const std::exception&)
 		{
@@ -530,8 +530,8 @@ void RegisterAdminUi(IOnvifServer& server)
 					 R"({"error":"ConfigurationUnavailable","message":"Configuration files could not be read"})");
 		}
 	};
-	http->resource["^/admin/api/configuration$"]["POST"] = [configuration_ui](Response response, Request request) {
-		if (!SameOrigin(request, "configuration"))
+	auto changeConfiguration = [configuration_ui](bool live, Response response, Request request) {
+		if (!SameOrigin(request, live ? "live-audio" : "configuration"))
 		{
 			Json(response, Status::client_error_forbidden, R"({"error":"Same-origin admin request required"})");
 			return;
@@ -549,7 +549,7 @@ void RegisterAdminUi(IOnvifServer& server)
 			Tree command;
 			std::istringstream input(body);
 			boost::property_tree::read_json(input, command);
-			Json(response, Status::success_ok, configuration_ui->Change(command));
+			Json(response, Status::success_ok, live ? configuration_ui->ChangeLiveAudio(command) : configuration_ui->Change(command));
 		}
 		catch (const utility::ConfigValidationError& error)
 		{
@@ -580,10 +580,22 @@ void RegisterAdminUi(IOnvifServer& server)
 			Tree result;
 			result.put("error", "InvalidConfiguration");
 			// Do not echo arbitrary input values, paths or account credentials.
-			result.put("message", "Configuration was not saved. Check profile references, compatible source bindings, fixed profiles and metadata filters.");
+			result.put("message", live ? "Live audio was not saved. Check the profile, encoder and bitrate."
+					: "Configuration was not saved. Check profile references, compatible source bindings, fixed profiles and metadata filters.");
 			Json(response, Status::client_error_bad_request, Encode(result));
 		}
 	};
+	for (const auto* path : {"^/admin/api/configuration$", "^/admin/api/live-audio$"})
+	{
+		const bool live = std::string_view(path).ends_with("live-audio$");
+		http->resource[path]["GET"] = [readConfiguration, live](Response response, Request) {
+			readConfiguration(live, response);
+		};
+		http->resource[path]["POST"] = [changeConfiguration, live](Response response, Request request) {
+			changeConfiguration(live, response, request);
+		};
+	}
+
 	auto detector_ui = std::make_shared<DetectorUi>(server);
 	http->resource["^/admin/api/detectors$"]["GET"] = [detector_ui](Response response, Request) {
 		try

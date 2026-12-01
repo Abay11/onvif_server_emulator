@@ -32,7 +32,6 @@ void fill_soap_videosource_configuration(const pt::ptree& config_node, pt::ptree
 
 void fill_analytics_configuration(/*const pt::ptree& config_node,*/ pt::ptree& /*result*/);
 
-void fillAEConfig(const pt::ptree& /*in*/, pt::ptree& /*out*/);
 
 } // namespace util
 } // namespace media

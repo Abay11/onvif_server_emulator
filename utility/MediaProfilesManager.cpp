@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <glib.h>
 #include <system_error>
 #include <set>
 #include <unistd.h>
@@ -92,6 +93,8 @@ void ConfigsReaderWriter::Save() const
 
 	if (persist_)
 	{
+		if (before_publish_)
+			before_publish_();
 		persist_(*configsTree_);
 		if (on_save_)
 			on_save_();
@@ -155,10 +158,12 @@ MediaProfilesManager::MediaProfilesManager(const std::string& filePath)
 void MediaProfilesManager::ActivateTopology(const std::string& path)
 {
 	topology_ = std::make_shared<ChannelTopology>(ChannelTopology::Load(path));
-	readerWriter_->UseSnapshot(topology_->Media(), [topology = topology_, path, previous = topology_->Media()](
+	readerWriter_->UseSnapshot(topology_->Media(), [this, topology = topology_, path, previous = topology_->Media()](
 																									const pt::ptree& candidate) mutable {
-		topology->SaveMedia(path, previous, candidate);
-		previous = candidate;
+		auto snapshot = candidate;
+		topology->SaveMedia(path, previous, snapshot);
+		previous.swap(snapshot);
+		++revision_;
 	});
 }
 
@@ -193,9 +198,94 @@ const pt::ptree& MediaProfilesManager::AudioOutputs() const
 	return readerWriter_->ConfigsTree().get_child("AudioOutputs", empty);
 }
 
+std::optional<ForwardAudio> MediaProfilesManager::EffectiveAudio(const pt::ptree& profile) const
+{
+	const auto source = profile.get<std::string>("AudioSource", "");
+	const auto encoder = profile.get<std::string>("AudioEncoder", "");
+	if (source.empty() && encoder.empty())
+		return {};
+	if (source.empty() || encoder.empty() || !Compatible(profile, "AudioSource", source) ||
+			!Compatible(profile, "AudioEncoder", encoder))
+		throw osrv::incomplete_configuration();
+	const auto physical = GetConfigByToken(source, "AudioSource").get<std::string>("SourceToken");
+	if (topology_ && topology_->Owner("AudioSources", physical) != profile.get<std::string>("channel", ""))
+		throw osrv::incomplete_configuration();
+	return ForwardAudio{physical, &ResolveAudioFormat(GetConfigByToken(encoder, "AudioEncoder"))};
+}
+
+std::vector<std::string> MediaProfilesManager::ReferencingProfiles(std::string_view type, std::string_view token) const
+{
+	std::vector<std::string> result;
+	for (const auto& [_, profile] : readerWriter_->ConfigsTree().get_child("MediaProfiles"))
+		if (profile.get<std::string>(std::string(type), "") == token)
+			result.push_back(profile.get<std::string>("token"));
+	return result;
+}
+
+void MediaProfilesManager::SetForwardAudio(std::string_view type, std::string_view token,
+		std::optional<std::string> name, std::optional<std::string> source, std::optional<int> bitrate,
+		std::optional<std::string> profile, std::optional<int> sampleRate) const
+{
+	const auto lock = Lock();
+	const bool encoder = type == "AudioEncoder";
+	if (!encoder && type != "AudioSource")
+		throw osrv::invalid_config_type();
+	if (name && (!g_utf8_validate(name->data(), name->size(), nullptr) ||
+							 g_utf8_strlen(name->data(), name->size()) > 64))
+		throw std::invalid_argument("Audio configuration name must contain at most 64 UTF-8 characters");
+	auto updated = GetConfigByToken(token, type);
+	if (source)
+	{
+		const auto owner = topology_ ? topology_->Owner(type, token) : std::string_view{};
+		const pt::ptree empty;
+		const auto& inputs = readerWriter_->ConfigsTree().get_child("AudioSources", empty);
+		if (encoder || (topology_ ? owner.empty() || topology_->Owner("AudioSources", *source) != owner
+				: std::ranges::none_of(inputs, [&](const auto& entry) {
+						return entry.second.template get<std::string>("Token") == *source;
+					})))
+			throw std::invalid_argument("Audio input is unavailable for this configuration");
+		updated.put("SourceToken", *source);
+	}
+	if (!encoder && (bitrate || sampleRate))
+		throw std::invalid_argument("Bitrate and sample rate apply to audio encoders");
+	if (bitrate)
+		updated.put("Bitrate", *bitrate);
+	if (sampleRate)
+		updated.put("SampleRate", *sampleRate);
+	if (encoder)
+		ResolveAudioFormat(updated);
+	if (name)
+		updated.put("Name", *name);
+
+	auto& tree = readerWriter_->ConfigsTree();
+	auto backup = tree;
+	try
+	{
+		const_cast<pt::ptree&>(GetConfigByToken(token, type)) = std::move(updated);
+		if (profile)
+		{
+			auto selected = getProfileNode(*profile);
+			auto& profiles = tree.get_child("MediaProfiles");
+			if (selected == profiles.end())
+				throw osrv::no_such_profile();
+			ApplyConfigurations(selected->second, {{std::string(type), std::string(token)}});
+			if (!EffectiveAudio(selected->second))
+				throw osrv::incomplete_configuration();
+		}
+		if (tree != backup)
+			readerWriter_->Save();
+	}
+	catch (...)
+	{
+		tree = std::move(backup);
+		throw;
+	}
+}
+
 void MediaProfilesManager::Create(const std::string& profileName,
 																	const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
+	const auto lock = Lock();
 	auto& mediaProfilesTree = readerWriter_->ConfigsTree().get_child("MediaProfiles");
 	auto generatedToken = newProfileToken(mediaProfilesTree.size());
 
@@ -220,6 +310,7 @@ void MediaProfilesManager::Create(const std::string& profileName,
 
 void MediaProfilesManager::Delete(const std::string& profileToken) const
 {
+	const auto lock = Lock();
 	auto& mediaProfilesTree = readerWriter_->ConfigsTree().get_child("MediaProfiles");
 	auto begin = mediaProfilesTree.begin();
 	auto end = mediaProfilesTree.end();
@@ -283,6 +374,7 @@ void MediaProfilesManager::AddConfiguration(const std::string& profileToken, con
 void MediaProfilesManager::AddConfigurations(
 		const std::string& profileToken, const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
+	const auto lock = Lock();
 	auto profile = getProfileNode(profileToken);
 	auto updated = profile->second;
 	ApplyConfigurations(updated, configurations, media2);
@@ -308,6 +400,7 @@ void MediaProfilesManager::RemoveConfiguration(std::string_view profileToken, st
 void MediaProfilesManager::RemoveConfigurations(
 		const std::string& profileToken, const std::vector<std::pair<std::string, std::string>>& configurations, bool media2) const
 {
+	const auto lock = Lock();
 	auto profile = getProfileNode(profileToken);
 	auto updated = profile->second;
 	for (const auto& [type, token] : configurations)
@@ -438,6 +531,7 @@ const boost::property_tree::ptree& MediaProfilesManager::GetConfigByToken(std::s
 void MediaProfilesManager::SetAudioBackchannelConfiguration(std::string_view type, std::string_view token,
 		const std::string& name, std::optional<int> outputLevel) const
 {
+	const auto lock = Lock();
 	if (type != "AudioOutput" && type != "AudioDecoder")
 		throw osrv::invalid_config_type();
 	if (outputLevel && (type != "AudioOutput" || *outputLevel < ChannelTopology::AudioOutputLevelMin ||

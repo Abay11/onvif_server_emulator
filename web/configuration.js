@@ -7,7 +7,7 @@
   const clone = (value) => structuredClone(value);
   const kinds = ["VideoSource", "VideoEncoder", "AudioSource", "AudioEncoder", "AudioOutput", "AudioDecoder", "Metadata", "Analytics", "PTZ", "Receiver"];
   const ownerByType = new Map();
-  let state, media, dirty = false, busy = false;
+  let state, media, channelDraft, dirty = false, busy = false;
   const label = (text) => text.replace(/([a-z])([A-Z])/g, "$1 $2");
   function node(tag, text, className) {
     const item = document.createElement(tag);
@@ -273,11 +273,158 @@
     wrap.append(select);
     return wrap;
   }
+  function initLiveAudio() {
+    const target = $("live-audio-profiles");
+    const drafts = new Map();
+    let active, saving = false;
+    function status(text, failure = false) {
+      const notice = $("live-audio-message");
+      notice.hidden = !text;
+      notice.textContent = text;
+      notice.className = `notice ${failure ? "error" : "success"}`;
+    }
+
+    function rebaseTopology(saved) {
+      const entry = state?.files.find((item) => item.name === "channels.config");
+      if (!entry || entry.revision !== saved.previous_revision) return;
+      const before = JSON.parse(entry.document).channels;
+      const after = JSON.parse(saved.document).channels;
+      const fields = {
+        AudioEncoder: ["Name", "Bitrate", "SampleRate", "Encoding", "WireVariant"],
+        AudioSource: ["Name", "SourceToken"],
+        MediaProfiles: ["AudioSource", "AudioEncoder"]
+      };
+      for (const draft of array(channelDraft?.channels)) {
+        const previous = before.find((channel) => channel.token === draft.token);
+        const current = after.find((channel) => channel.token === draft.token);
+        if (!previous || !current || !array(draft.media.AudioSources).length) continue;
+        for (const [type, keys] of Object.entries(fields)) {
+          const oldItems = new Map(array(previous.media[type]).map((item) => [item.token, item]));
+          const draftItems = new Map(array(draft.media[type]).map((item) => [item.token, item]));
+          const activeItems = new Map(array(current.media[type]).map((item) => [item.token, item]));
+          for (const [token, item] of activeItems) {
+            const old = oldItems.get(token);
+            const pending = draftItems.get(token);
+            if (!old && !pending && type !== "MediaProfiles") {
+              draft.media[type].push(clone(item));
+            } else if (pending && old) {
+              for (const key of keys) {
+                if (String(pending[key]) !== String(old[key])) continue;
+                if (item[key] === undefined) delete pending[key];
+                else pending[key] = item[key];
+              }
+            }
+          }
+        }
+      }
+      entry.document = saved.document;
+      entry.revision = saved.revision;
+    }
+    async function apply(profile, encoder, bitrate) {
+      if (saving || busy) return;
+      saving = true;
+      $("live-audio").inert = true;
+      $("channels-workspace").inert = true;
+      try {
+        const command = {revision: active.revision, profile: profile.token, encoder: encoder.token};
+        if (bitrate !== String(encoder.bitrate)) command.bitrate = Number(bitrate);
+        const response = await window.adminFetch("/admin/api/live-audio", {
+          method: "POST", headers: {"Content-Type": "application/json", "X-ONVIF-Admin": "live-audio"},
+          body: JSON.stringify(command), signal: AbortSignal.timeout(20000)
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          status(result.message || result.error, true);
+          return;
+        }
+        rebaseTopology(result.topology);
+        active = result.audio;
+        drafts.delete(profile.token);
+        render();
+        status("Live audio saved. Reconnect affected streams to use the current audio settings.");
+      } catch (error) {
+        status(`Save could not be confirmed: ${error.message}`, true);
+      } finally {
+        saving = false;
+        $("live-audio").inert = false;
+        $("channels-workspace").inert = false;
+      }
+    }
+    function render() {
+      target.replaceChildren();
+      for (const profile of array(active.profiles)) {
+        const choices = array(active.encoders).filter((encoder) => encoder.channel === profile.channel);
+        if (!choices.length) continue;
+        const row = node("fieldset");
+        row.append(node("legend", profile.name));
+        const encoderLabel = node("label", "Audio encoder");
+        const bitrateLabel = node("label", "Bitrate (kbps)");
+        const encoderSelect = node("select");
+        const bitrateSelect = node("select");
+        const affected = node("p", "", "table-note");
+        const addOption = (select, value, text) => {
+          const option = node("option", text);
+          option.value = value;
+          select.append(option);
+        };
+        if (!profile.encoder) addOption(encoderSelect, "", "Select an encoder");
+        for (const encoder of choices)
+          addOption(encoderSelect, encoder.token, encoder.name === encoder.variant ? encoder.name : `${encoder.name} · ${encoder.variant}`);
+        encoderSelect.value = drafts.get(profile.token)?.encoder || profile.encoder;
+        const selected = () => choices.find((encoder) => encoder.token === encoderSelect.value);
+        const save = button("Save live audio", () => apply(profile, selected(), bitrateSelect.value), "primary");
+        function describe() {
+          const encoder = selected();
+          save.disabled = !encoder || (encoder.token === profile.encoder && bitrateSelect.value === String(encoder.bitrate));
+          const others = encoder && bitrateSelect.value !== String(encoder.bitrate)
+            ? array(encoder.profiles).filter((item) => item.token !== profile.token)
+            : [];
+          affected.textContent = others.length ? `This bitrate change also affects ${others.map((item) => item.name).join(", ")}.` : "";
+          affected.hidden = !others.length;
+        }
+        function rates(preferred) {
+          bitrateSelect.replaceChildren();
+          const encoder = selected();
+          for (const bitrate of array(encoder?.BitrateList)) addOption(bitrateSelect, bitrate, bitrate);
+          bitrateSelect.value = array(encoder?.BitrateList).includes(preferred) ? preferred : String(encoder?.bitrate ?? "");
+          bitrateSelect.disabled = !encoder || bitrateSelect.options.length < 2;
+          describe();
+        }
+        function remember() {
+          drafts.set(profile.token, {encoder: encoderSelect.value, bitrate: bitrateSelect.value});
+        }
+        encoderSelect.addEventListener("change", () => { rates(); remember(); });
+        bitrateSelect.addEventListener("change", () => { describe(); remember(); });
+        rates(drafts.get(profile.token)?.bitrate);
+        encoderLabel.append(encoderSelect);
+        bitrateLabel.append(bitrateSelect);
+        row.append(encoderLabel, bitrateLabel, affected, save);
+        target.append(row);
+      }
+      if (!target.childElementCount) target.append(node("p", "No live profiles have an audio input."));
+    }
+    async function refresh() {
+      if (saving) return;
+      try {
+        const response = await window.adminFetch("/admin/api/live-audio", {cache: "no-store", signal: AbortSignal.timeout(10000)});
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        active = await response.json();
+        render();
+        status("");
+      } catch (error) {
+        status(`Live audio unavailable: ${error.message}`, true);
+      }
+    }
+    $("live-audio-refresh").addEventListener("click", refresh);
+    refresh();
+  }
+
   function editChannels() {
     dirty = false;
     const changed = markDirty;
     const entry = state.files.find((item) => item.name === "channels.config");
     const document = JSON.parse(entry.document);
+    channelDraft = document;
     const editor = form("Saved topology", "You can use an existing channel as a template when increasing the channel count.");
     const active = array(state.active_channels);
     editor.append(node("p", `Active channels (${active.length}): ${active.map((channel) => channel.name).join(", ")}`, "table-note"));
@@ -352,7 +499,7 @@
         }
         section.append(audio);
         const components = [
-          ["Audio", ["AudioSources", "AudioSource", "AudioEncoder", "AudioEncoderConfigurationOptions"], ["AudioSource", "AudioEncoder"]],
+          ["Audio", ["AudioSources", "AudioSource", "AudioEncoder"], ["AudioSource", "AudioEncoder"]],
           ["PTZ", ["PTZ", "PTZConfigurationOptions"], ["PTZ"]],
           ["Analytics", ["Analytics"], ["Analytics"]],
           ["Metadata", ["Metadata"], ["Metadata"]]
@@ -545,6 +692,7 @@
     });
     window.addEventListener("beforeunload", (event) => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
     load().then((loaded) => { if (loaded && view === "channels") editChannels(); });
+    if (view === "channels") initLiveAudio();
   }
   function initNetwork() {
     const networkForms = [...document.querySelectorAll("[data-network-file]")];

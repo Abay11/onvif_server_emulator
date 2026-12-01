@@ -1,10 +1,14 @@
 #pragma once
 
+#include "ForwardAudio.h"
+
 #include <boost/property_tree/ptree.hpp>
 
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -178,6 +182,7 @@ public:
 	void BeforeSave(std::function<void(const std::string&)> validate) { before_save_ = std::move(validate); }
 	void UseSnapshot(const boost::property_tree::ptree& tree,
 									 std::function<void(const boost::property_tree::ptree&)> persist);
+	void BeforePublish(std::function<void()> callback) { before_publish_ = std::move(callback); }
 	void OnSave(std::function<void()> callback) { on_save_ = std::move(callback); }
 	// reset all changes to the initial state how it was at the first Read() using backup instance.
 	// it also writes backup instance state into a file calling Save() automatically.
@@ -199,14 +204,14 @@ public:
 
 private:
 	std::function<void(const std::string&)> before_save_;
-	std::function<void()> on_save_;
+	std::function<void()> before_publish_, on_save_;
 	std::function<void(const boost::property_tree::ptree&)> persist_;
 	const std::string filePath_;
 	std::shared_ptr<boost::property_tree::ptree> configsTree_;
 	std::unique_ptr<boost::property_tree::ptree> configsTreeBackup_; // used for reset operation
 };
 
-// NOTE: This implementation is not thread-safe. For now it is ok, because the application is single-thread.
+// Hold Lock() across reads that retain references and across edits through ReaderWriter().
 class MediaProfilesManager
 {
 public:
@@ -215,6 +220,14 @@ public:
 	const ChannelTopology* Topology() const { return topology_.get(); }
 	bool Compatible(const boost::property_tree::ptree& profile, std::string_view type, std::string_view token) const;
 	const boost::property_tree::ptree& AudioOutputs() const;
+	std::optional<ForwardAudio> EffectiveAudio(const boost::property_tree::ptree& profile) const;
+	std::vector<std::string> ReferencingProfiles(std::string_view type, std::string_view token) const;
+	void SetForwardAudio(std::string_view type, std::string_view token, std::optional<std::string> name,
+										 std::optional<std::string> source, std::optional<int> bitrate,
+										 std::optional<std::string> profile = {}, std::optional<int> sampleRate = {}) const;
+	std::uint64_t Revision() const { return revision_; }
+	std::unique_lock<std::recursive_mutex> Lock() const { return std::unique_lock(mutex_); }
+
 
 	void Create(const std::string& profileName,
 							const std::vector<std::pair<std::string, std::string>>& configurations = {}, bool media2 = false) const;
@@ -275,6 +288,8 @@ private:
 	std::string newProfileToken(size_t n) const;
 	boost::property_tree::ptree::iterator getProfileNode(std::string_view profileToken) const;
 
+	mutable std::recursive_mutex mutex_;
+	std::uint64_t revision_ = 0;
 	std::shared_ptr<const ChannelTopology> topology_;
 	bool metadata_available_ = true;
 	std::unique_ptr<ConfigsReaderWriter> readerWriter_;

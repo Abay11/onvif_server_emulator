@@ -460,7 +460,7 @@ void Control::Bind(Configure configure, Synchronize synchronize, Retain retain, 
 	synchronize_ = std::move(synchronize);
 	retain_ = std::move(retain);
 }
-void Control::Refresh()
+void Control::Refresh(bool validateOnly)
 {
 	if (!configure_ && !channel_)
 		return;
@@ -473,18 +473,18 @@ void Control::Refresh()
 		auto token = profile.get<std::string>("token");
 		try
 		{
-			Uri(token);
+			Uri(token, validateOnly);
 			routes.push_back(path(token));
 		}
 		catch (const incomplete_configuration&)
 		{
 		}
 	}
-	if (retain_)
+	if (retain_ && !validateOnly)
 		retain_(routes);
 }
 
-std::string Control::Uri(const std::string& token)
+std::string Control::Uri(const std::string& token, bool validateOnly)
 {
 	const auto& profile = manager_.GetProfileByToken(token);
 	auto encoder = profile.get<std::string>("VideoEncoder", "");
@@ -533,18 +533,18 @@ std::string Control::Uri(const std::string& token)
 	if (channel_)
 	{
 		const bool videoAttached = !profile.get<std::string>("VideoSource", "").empty();
-		const auto audio = profile.get<std::string>("AudioEncoder", "");
-		const bool audioAttached = !profile.get<std::string>("AudioSource", "").empty();
-		if (videoAttached == encoder.empty() || audioAttached == audio.empty())
+		auto audio = manager_.EffectiveAudio(profile);
+		if (videoAttached == encoder.empty())
 			throw incomplete_configuration();
 		channel_(path(token), encoder.empty() ? nullptr : &manager_.GetConfigByToken(encoder, "VideoEncoder"),
-						 audio.empty() ? nullptr : &manager_.GetConfigByToken(audio, "AudioEncoder"), settings, profile);
+						 std::move(audio), settings, profile, validateOnly);
 	}
 	else
 	{
 		if (!configure_)
 			throw std::runtime_error("RTSP profile control is unavailable");
-		configure_(path(token), encoder.empty() ? "" : encoders_.at(encoder),
+		if (!validateOnly)
+			configure_(path(token), encoder.empty() ? "" : encoders_.at(encoder),
 							 !profile.get<std::string>("AudioSource", "").empty() &&
 									 !profile.get<std::string>("AudioEncoder", "").empty(), settings);
 	}

@@ -81,6 +81,46 @@ fill their encoded video queue wait for a keyframe to resume. File input is
 global through `fileStreaming` and uses an independent decoder and encoder
 per active profile. Recording replay uses the saved track configuration.
 
+### Forward audio
+
+A profile with an AudioSource and an AudioEncoder attachment streams the
+selected physical input as a deterministic test tone. A complete audio pair
+can stream by itself. Video-only profiles omit the forward audio track.
+Source choices and encoder tokens belong to the channel that owns the profile.
+
+| Audio mode | Bitrate (kbps) | RTSP SDP encoding | RTP payload type |
+| --- | --- | --- | --- |
+| G.711 μ-law | 64 | `PCMU` | 0 |
+| G.711 A-law | 64 | `PCMA` | 8 |
+| G.726 RFC 3551 | 16, 24, 32, 40 | `G726-<kbps>` | 97 |
+| G.726 AAL2 | 16, 24, 32, 40 | `AAL2-G726-<kbps>` | 97 |
+
+These modes use an 8 kHz mono RTP clock. RFC 3551 G.726 packs each codeword
+least significant bit first, including across octets. AAL2 packs codewords
+most significant bit first. G.726 type 97 is dynamic and belongs to the SDP
+presentation. [RFC 3551 §4.5.4](https://www.rfc-editor.org/rfc/rfc3551.html#section-4.5.4)
+
+In `channels.config`, each encoder has a token, editable `Name`, `Encoding`,
+`WireVariant`, `Bitrate` in kbps and `SampleRate` in kHz. `WireVariant` takes
+`PCMU`, `PCMA`, `G726`, or `G726-AAL2`, with `Encoding=G726` for both
+packings. An explicit AAC LATM encoder can use `WireVariant=AAC` and
+`Encoding=MP4A-LATM`, with bitrates of 16, 24, 32, 48 or 64 kbps and sample
+rates of 8, 16, 24, 32 or 48 kHz. Supported legacy entries inherit a variant
+from their encoding. `G711` defaults to μ-law and `G726` to RFC 3551 packing.
+The emulator supplies missing G.711 and G.726 variants in channels with
+audio inputs and retains existing tokens. Declare additional encoder tokens
+when profiles need independent bitrate settings for the same variant.
+Audio options and use counts are derived from supported modes and active
+profile associations. Legacy audio option templates can be removed.
+
+Apply live settings through Media, Media2 or **NVR Channels → Live audio**.
+An effective input or format change ends affected sessions. Reconnect and
+use DESCRIBE, SETUP and PLAY again at the existing profile URI. A display-name
+edit or an attachment with identical wire settings keeps the current sessions.
+The manual `/Live&HighStream` alias uses the startup audio settings and its
+file or test input. The manual `/Live&LowStream` alias carries only video.
+See [RTSP transports](RTSP_HTTP.md) and [the ONVIF contract](NVR_PROTOCOL.md).
+
 ## Detectors
 
 Choose a video source in **Detectors** to edit its rules and timer settings.

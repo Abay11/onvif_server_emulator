@@ -11,7 +11,6 @@
 
 #include "../Logger.h"
 #include "../Server.h"
-#include "../utility/AudioSourceReader.h"
 #include "../utility/HttpHelper.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../utility/SoapHelper.h"
@@ -30,8 +29,6 @@
 namespace pt = boost::property_tree;
 
 // the list of implemented methods
-static const std::string GetAudioEncoderConfiguration = "GetAudioEncoderConfiguration";
-static const std::string GetAudioEncoderConfigurationOptions = "GetAudioEncoderConfigurationOptions";
 static const std::string GetAudioOutputs = "GetAudioOutputs";
 static const std::string GetAudioSources = "GetAudioSources";
 static const std::string GetProfile = "GetProfile";
@@ -51,108 +48,6 @@ namespace osrv
 {
 namespace media
 {
-struct GetAudioEncoderConfigurationOptionsHandler : public OnvifRequestBase
-{
-	GetAudioEncoderConfigurationOptionsHandler(const std::map<std::string, std::string>& xs,
-																						 const std::shared_ptr<pt::ptree>& configs,
-																						 const std::shared_ptr<pt::ptree>& profiles_configs)
-			: OnvifRequestBase(GetAudioEncoderConfigurationOptions, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				profiles_configs_(profiles_configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree options_tree;
-
-		auto fillAEOptions = [](const pt::ptree& in, pt::ptree& out) {
-			// NOTE: IN MEDIA1 there is only G711 and AAC encoding
-			// so we need correct name here for PCMU and MP4A-LATM.
-			// PCMA I just skip
-			auto encoding = in.get<std::string>("Encoding");
-			if (encoding == "PCMA")
-				return;
-			if (encoding == "PCMU")
-				encoding = "G711";
-			if (encoding == "MP4A-LATM")
-				encoding = "AAC";
-
-			out.add("tt:Encoding", encoding);
-
-			for (auto i : in.get_child("BitrateList"))
-				out.add("tt:BitrateList.tt:Items", i.second.get_value<int>());
-
-			for (auto i : in.get_child("SampleRateList"))
-				out.add("tt:SampleRateList.tt:Items", i.second.get_value<int>());
-		};
-
-		// TODO: hardcoded value
-		auto options = profiles_configs_->get_child("AudioEncoderConfigurationOptions");
-		for (const auto& o : options)
-		{
-			pt::ptree options_node;
-			fillAEOptions(o.second, options_node);
-			options_tree.add_child("tt:Options", options_node);
-		}
-
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-		envelope_tree.add_child("s:Body.trt:GetAudioEncoderConfigurationOptionsResponse.trt:Options", options_tree);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-
-private:
-	const std::shared_ptr<pt::ptree>& profiles_configs_;
-};
-
-struct GetAudioEncoderConfigurationHandler : public OnvifRequestBase
-{
-	GetAudioEncoderConfigurationHandler(const std::map<std::string, std::string>& xs,
-																			const std::shared_ptr<pt::ptree>& configs,
-																			const std::shared_ptr<pt::ptree>& profiles_configs)
-			: OnvifRequestBase(GetAudioEncoderConfiguration, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				profiles_configs_(profiles_configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree request_xml_tree;
-		pt::xml_parser::read_xml(request->content, request_xml_tree);
-		auto requested_config_token =
-				exns::find_hierarchy("GetAudioEncoderConfiguration.ConfigurationToken", request_xml_tree);
-
-		// TODO: REMOVE IT
-		if (requested_config_token.empty())
-			requested_config_token = "AudioEncCfg0";
-
-		auto aeCfg = utility::AudioEncoderReaderByToken(requested_config_token, *profiles_configs_).AudioEncoder();
-
-		pt::ptree ae_node;
-		media::util::fillAEConfig(aeCfg, ae_node);
-
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-		envelope_tree.add_child("s:Body.trt:GetAudioEncoderConfigurationResponse.trt:Configuration", ae_node);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-
-private:
-	const std::shared_ptr<pt::ptree>& profiles_configs_;
-};
-
 struct GetAudioOutputsHandler : public OnvifRequestBase
 {
 	const utility::media::MediaProfilesManager& manager;
@@ -658,7 +553,6 @@ MediaService::MediaService(const std::string& service_uri, const std::string& se
 	};
 	using Level = auth::SECURITY_LEVELS;
 	for (const auto& [type, element] : {std::pair{"VideoSource", "VideoSource"}, {"VideoEncoder", "VideoEncoder"},
-																			{"AudioSource", "AudioSource"}, {"AudioEncoder", "AudioEncoder"},
 																			{"Analytics", "VideoAnalytics"}, {"PTZ", "PTZ"}})
 	{
 		add(std::string("Add") + element + "Configuration", Level::ACTUATE, type, element);
@@ -666,15 +560,9 @@ MediaService::MediaService(const std::string& service_uri, const std::string& se
 		if (std::string_view(type) != "PTZ")
 			add(std::string("GetCompatible") + element + "Configurations", Level::READ_MEDIA, type, element);
 	}
-	add("GetAudioSourceConfigurations", Level::READ_MEDIA, "AudioSource", "AudioSource");
-	add("GetAudioEncoderConfigurations", Level::READ_MEDIA, "AudioEncoder", "AudioEncoder");
 	add("GetVideoEncoderConfigurations", Level::READ_MEDIA, "VideoEncoder", "VideoEncoder");
 	AddMetadataHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, srv, false);
-	AddAudioBackchannelHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, manager, false);
-	requestHandlers_.push_back(std::make_shared<media::GetAudioEncoderConfigurationOptionsHandler>(
-			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
-	requestHandlers_.push_back(std::make_shared<media::GetAudioEncoderConfigurationHandler>(
-			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
+	AddAudioConfigurationHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, manager, false);
 	requestHandlers_.push_back(
 			std::make_shared<media::GetAudioOutputsHandler>(xml_namespaces_, configs_ptree_, manager));
 	requestHandlers_.push_back(
@@ -731,15 +619,8 @@ void fill_soap_media_profile(const pt::ptree& profileConfigs, pt::ptree& profile
 
 		if (!as_token.empty())
 		{
-			pt::ptree as_node;
-
-			auto as_config = utility::AudioSourceConfigsReaderByToken(as_token, profiles_cfg).AudioSource();
-			as_node.add("<xmlattr>.token", as_token);
-			as_node.add("tt:Name", as_config.get<std::string>("Name"));
-			as_node.add("tt:UseCount", as_config.get<int>("UseCount"));
-			as_node.add("tt:SourceToken", as_config.get<std::string>("SourceToken"));
-
-			profileOutNode.put_child("tt:AudioSourceConfiguration", as_node);
+			profileOutNode.put_child("tt:AudioSourceConfiguration",
+					osrv::ForwardAudioConfigurationXml(media, "AudioSource", media.GetConfigByToken(as_token, "AudioSource"), false));
 		}
 	}
 
@@ -817,12 +698,8 @@ void fill_soap_media_profile(const pt::ptree& profileConfigs, pt::ptree& profile
 		auto ae_token = profileConfigs.get<std::string>("AudioEncoder", "");
 		if (!ae_token.empty())
 		{
-			pt::ptree ae_node;
-			auto ae_config = utility::AudioEncoderReaderByToken(ae_token, profiles_cfg).AudioEncoder();
-
-			osrv::media::util::fillAEConfig(ae_config, ae_node);
-
-			profileOutNode.put_child("tt:AudioEncoderConfiguration", ae_node);
+			profileOutNode.put_child("tt:AudioEncoderConfiguration",
+					osrv::ForwardAudioConfigurationXml(media, "AudioEncoder", media.GetConfigByToken(ae_token, "AudioEncoder"), false));
 		}
 	}
 	if (auto token = profileConfigs.get<std::string>("Analytics", ""); !token.empty())
@@ -877,34 +754,4 @@ void osrv::media::util::fill_analytics_configuration(pt::ptree& result)
 	result.add("tt:UseCount", 2);
 	result.add("tt:AnalyticsEngineConfiguration", "");
 	result.add("tt:RuleEngineConfiguration", "");
-}
-
-void osrv::media::util::fillAEConfig(const pt::ptree& in, pt::ptree& out)
-{
-	out.add("<xmlattr>.token", in.get<std::string>("token"));
-	out.add("tt:Name", in.get<std::string>("Name"));
-	out.add("tt:UseCount", in.get<int>("UseCount"));
-
-	// NOTE: IN MEDIA1 there is only G711 and AAC encoding
-	// so we need correct name here for PCMU, PCMA and MP4A-LATM.
-	auto encoding = in.get<std::string>("Encoding");
-	if (encoding == "PCMU" || encoding == "PCMA")
-		encoding = "G711";
-	if (encoding == "MP4A-LATM")
-		encoding = "AAC";
-	out.add("tt:Encoding", encoding);
-
-	out.add("tt:Bitrate", in.get<int>("Bitrate"));
-	out.add("tt:SampleRate", in.get<int>("SampleRate"));
-
-	// TODO: hardcoded
-	pt::ptree multicast_node;
-	multicast_node.add("tt:Address.tt:Type", "IPv4");
-	multicast_node.add("tt:Address.tt:IPv4Address", "239.0.1.0");
-	multicast_node.add("tt:Port", 48000);
-	multicast_node.add("tt:TTL", 3);
-	multicast_node.add("tt:AutoStart", false);
-	out.add_child("tt:Multicast", multicast_node);
-
-	out.add("tt:SessionTimeout", "PT10S");
 }

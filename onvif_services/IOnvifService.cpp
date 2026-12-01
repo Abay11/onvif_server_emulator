@@ -73,6 +73,7 @@ public:
 					current_user == osrv::auth::USER_TYPE::ADMIN ? "administrator" :
 					current_user == osrv::auth::USER_TYPE::OPERATOR ? "operator" :
 					current_user == osrv::auth::USER_TYPE::USER ? "user" : "unauthenticated");
+				const auto catalogLock = service_->OnvifServer()->MediaProfilesManager()->Lock();
 				(*handler_ptr)(response, request);
 			}
 			catch (const utility::auth::Rejected& e)

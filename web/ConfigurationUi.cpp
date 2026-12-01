@@ -195,6 +195,22 @@ bool OnlyLiveMedia(const Tree& next, const Tree& previous)
 				config.erase("UseCount");
 	return a == b;
 }
+Tree WithoutLiveAudio(Tree topology)
+{
+	for (auto& [_, channel] : topology.get_child("channels"))
+	{
+		auto& media = channel.get_child("media");
+		media.erase("AudioEncoder");
+		media.erase("AudioSource");
+		for (auto& [unused, profile] : media.get_child("MediaProfiles"))
+		{
+			profile.erase("AudioEncoder");
+			profile.erase("AudioSource");
+		}
+	}
+	return topology;
+}
+
 } // namespace
 ConfigurationUi::ConfigurationUi(IOnvifServer& server) : server_(server)
 {
@@ -202,6 +218,7 @@ ConfigurationUi::ConfigurationUi(IOnvifServer& server) : server_(server)
 std::string ConfigurationUi::Read()
 {
 	std::lock_guard lock(mutex_);
+	const auto catalogLock = server_.MediaProfilesManager()->Lock();
 	std::string result = "{\"files\":[";
 	bool first = true;
 	for (const auto& file : Files)
@@ -269,6 +286,7 @@ std::string ConfigurationUi::Read()
 std::string ConfigurationUi::Change(const Tree& command)
 {
 	std::lock_guard lock(mutex_);
+	const auto catalogLock = server_.MediaProfilesManager()->Lock();
 	const auto file = command.get<std::string>("file");
 	if (std::find(Files.begin(), Files.end(), file) == Files.end())
 		throw std::invalid_argument("Unknown configuration file");
@@ -394,5 +412,122 @@ std::string ConfigurationUi::Change(const Tree& command)
 	restart_required_ = restart_required_ || restart;
 	server_.GetServerConfigs()->journal->Add("info", "system", "configuration", "Configuration saved: " + file);
 	return std::string("{\"status\":\"saved\",\"restart_required\":") + (restart ? "true" : "false") + "}";
+}
+
+std::string ConfigurationUi::LiveAudioJson()
+{
+	auto& manager = *server_.MediaProfilesManager();
+	if (live_audio_revision_.empty() || live_catalog_revision_ != manager.Revision())
+	{
+		live_audio_revision_ = Revision();
+		live_catalog_revision_ = manager.Revision();
+	}
+	const auto& media = manager.ReaderWriter()->ConfigsTree();
+	Tree profiles, encoders;
+	for (const auto& [_, profile] : media.get_child("MediaProfiles", Empty))
+	{
+		const auto source = profile.get<std::string>("AudioSource", "");
+		const auto channel = profile.get<std::string>("channel", "");
+		if (source.empty() || channel.empty())
+			continue;
+		Tree item;
+		item.put("token", profile.get<std::string>("token"));
+		item.put("name", profile.get<std::string>("Name"));
+		item.put("channel", channel);
+		item.put("encoder", profile.get<std::string>("AudioEncoder", ""));
+		profiles.push_back({"", std::move(item)});
+	}
+	for (const auto& [_, encoder] : media.get_child("AudioEncoder", Empty))
+	{
+		const auto token = encoder.get<std::string>("token");
+		const auto& active = utility::media::ResolveAudioFormat(encoder);
+		if (!manager.Topology())
+			break;
+		Tree item, rates, references;
+		item.put("token", token);
+		item.put("name", encoder.get<std::string>("Name"));
+		item.put("variant", std::string(active.name));
+		item.put("channel", std::string(manager.Topology()->Owner("AudioEncoder", token)));
+		item.put("bitrate", active.bitrate);
+		for (const auto& format : utility::media::ForwardAudioFormats)
+			if (active.variant == format.variant && active.sampleRate == format.sampleRate)
+				rates.push_back({"", Tree(std::to_string(format.bitrate))});
+		item.put_child("BitrateList", rates);
+		for (const auto& reference : manager.ReferencingProfiles("AudioEncoder", token))
+		{
+			Tree profile;
+			profile.put("token", reference);
+			profile.put("name", manager.GetProfileByToken(reference).get<std::string>("Name"));
+			references.push_back({"", std::move(profile)});
+		}
+		item.put_child("profiles", references);
+		encoders.push_back({"", std::move(item)});
+	}
+	const auto array = [](const Tree& items) {
+		std::string result = "[";
+		for (const auto& [_, item] : items)
+		{
+			if (result.size() > 1)
+				result += ',';
+			result += Json(item);
+		}
+		return result + ']';
+	};
+	return "{\"revision\":\"" + live_audio_revision_ + "\",\"profiles\":" + array(profiles) +
+			",\"encoders\":" + array(encoders) + "}";
+}
+
+std::string ConfigurationUi::ReadLiveAudio()
+{
+	std::lock_guard lock(mutex_);
+	const auto catalogLock = server_.MediaProfilesManager()->Lock();
+	return LiveAudioJson();
+}
+
+std::string ConfigurationUi::ChangeLiveAudio(const Tree& command)
+{
+	std::lock_guard lock(mutex_);
+	auto& manager = *server_.MediaProfilesManager();
+	const auto catalogLock = manager.Lock();
+	std::set<std::string> fields;
+	for (const auto& [key, value] : command)
+		if ((key != "revision" && key != "profile" && key != "encoder" && key != "bitrate") || !value.empty() ||
+				!fields.insert(key).second)
+			throw std::invalid_argument("Invalid live audio request");
+	if (live_audio_revision_.empty() || live_catalog_revision_ != manager.Revision() ||
+			command.get<std::string>("revision") != live_audio_revision_)
+		throw utility::RuleFault("SettingsChanged", true);
+	const auto profile = command.get<std::string>("profile");
+	const auto encoder = command.get<std::string>("encoder");
+	const auto bitrate = command.get_optional<int>("bitrate");
+	if (fields.contains("bitrate") && !bitrate)
+		throw std::invalid_argument("Invalid live audio bitrate");
+
+	auto& topology = snapshots_["channels.config"];
+	const auto before = ReadDocument(server_, "channels.config");
+	const auto canRebase = !topology.revision.empty() && (topology.bytes == before ||
+			WithoutLiveAudio(Parse(topology.bytes)) == WithoutLiveAudio(Parse(before)));
+	const auto previousRevision = canRebase ? topology.revision : std::string{};
+	try
+	{
+		manager.SetForwardAudio("AudioEncoder", encoder, {}, {}, bitrate ? std::optional<int>(*bitrate) : std::nullopt,
+				profile);
+	}
+	catch (const configuration_conflict&)
+	{
+		// A mismatched active channel is an invalid selection. A conflict with
+		// the saved topology needs a refresh before retrying.
+		if (!manager.Compatible(manager.GetProfileByToken(profile), "AudioEncoder", encoder))
+			throw std::invalid_argument("The audio encoder belongs to another channel");
+		throw utility::RuleFault("SettingsChanged", true);
+	}
+	const auto after = ReadDocument(server_, "channels.config");
+	if (topology.bytes != after || topology.revision.empty())
+		topology = {after, Revision()};
+	Tree saved;
+	saved.put("previous_revision", previousRevision);
+	saved.put("revision", topology.revision);
+	saved.put("document", after);
+	return "{\"audio\":" + LiveAudioJson() + ",\"topology\":" + Json(saved) + "}";
 }
 } // namespace osrv

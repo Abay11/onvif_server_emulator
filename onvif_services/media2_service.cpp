@@ -11,7 +11,6 @@
 
 #include "../Logger.h"
 #include "../Server.h"
-#include "../utility/AudioSourceReader.h"
 #include "../utility/HttpHelper.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../utility/SoapHelper.h"
@@ -35,9 +34,6 @@ static const std::string AddConfiguration = "AddConfiguration";
 static const std::string CreateProfile = "CreateProfile";
 static const std::string DeleteProfile = "DeleteProfile";
 static const std::string GetAnalyticsConfigurations = "GetAnalyticsConfigurations";
-static const std::string GetAudioEncoderConfigurationOptions = "GetAudioEncoderConfigurationOptions";
-static const std::string GetAudioEncoderConfigurations = "GetAudioEncoderConfigurations";
-static const std::string GetAudioSourceConfigurations = "GetAudioSourceConfigurations";
 static const std::string GetProfiles = "GetProfiles";
 static const std::string GetServiceCapabilities = "GetServiceCapabilities";
 static const std::string GetSnapshotUri = "GetSnapshotUri";
@@ -296,136 +292,6 @@ pt::ptree CompatibleConfigurations(const utility::media::MediaProfilesManager& m
 	}
 	return result;
 }
-
-struct GetAudioEncoderConfigurationsHandler : public OnvifRequestBase
-{
-	GetAudioEncoderConfigurationsHandler(const std::map<std::string, std::string>& xs,
-															 const std::shared_ptr<pt::ptree>& configs,
-															 const utility::media::MediaProfilesManager& manager)
-			: OnvifRequestBase(GetAudioEncoderConfigurations, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				manager_(manager)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree requestXml, result;
-		pt::xml_parser::read_xml(request->content, requestXml);
-		for (const auto& [_, config] : CompatibleConfigurations(manager_, requestXml, GetAudioEncoderConfigurations, "AudioEncoder"))
-		{
-			pt::ptree xml;
-			const auto token = config.get<std::string>("token");
-			xml.put("<xmlattr>.token", token);
-			xml.put("tt:Name", config.get<std::string>("Name"));
-			xml.put("tt:UseCount", manager_.GetUseCount(token, "AudioEncoder"));
-			xml.put("tt:Encoding", config.get<std::string>("Encoding"));
-			xml.put("tt:Bitrate", config.get<int>("Bitrate"));
-			xml.put("tt:SampleRate", config.get<int>("SampleRate"));
-			result.add_child("tr2:Configurations", xml);
-		}
-		auto envelope = utility::soap::getEnvelopeTree(ns_);
-		envelope.put_child("s:Body.tr2:GetAudioEncoderConfigurationsResponse", result);
-		pt::ptree root;
-		root.put_child("s:Envelope", envelope);
-		std::ostringstream xml;
-		pt::write_xml(xml, root);
-		utility::http::fillResponseWithHeaders(*response, xml.str());
-	}
-
-private:
-	const utility::media::MediaProfilesManager& manager_;
-};
-
-struct GetAudioSourceConfigurationsHandler : public OnvifRequestBase
-{
-	GetAudioSourceConfigurationsHandler(const std::map<std::string, std::string>& xs,
-															 const std::shared_ptr<pt::ptree>& configs,
-															 const utility::media::MediaProfilesManager& manager)
-			: OnvifRequestBase(GetAudioSourceConfigurations, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				manager_(manager)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree requestXml, result;
-		pt::xml_parser::read_xml(request->content, requestXml);
-		for (const auto& [_, config] : CompatibleConfigurations(manager_, requestXml, GetAudioSourceConfigurations, "AudioSource"))
-		{
-			pt::ptree xml;
-			xml.add("<xmlattr>.token", config.get<std::string>("token"));
-			xml.add("tt:Name", config.get<std::string>("Name"));
-			xml.add("tt:UseCount", manager_.GetUseCount(config.get<std::string>("token"), "AudioSource"));
-			xml.add("tt:SourceToken", config.get<std::string>("SourceToken"));
-			result.add_child("tr2:Configurations", xml);
-		}
-		auto envelope = utility::soap::getEnvelopeTree(ns_);
-		envelope.put_child("s:Body.tr2:GetAudioSourceConfigurationsResponse", result);
-		pt::ptree root;
-		root.put_child("s:Envelope", envelope);
-		std::ostringstream xml;
-		pt::write_xml(xml, root);
-		utility::http::fillResponseWithHeaders(*response, xml.str());
-	}
-
-private:
-	const utility::media::MediaProfilesManager& manager_;
-};
-
-struct GetAudioEncoderConfigurationOptionsHandler : public OnvifRequestBase
-{
-private:
-	const std::shared_ptr<pt::ptree>& profiles_configs_;
-
-public:
-	GetAudioEncoderConfigurationOptionsHandler(const std::map<std::string, std::string>& xs,
-																						 const std::shared_ptr<pt::ptree>& configs,
-																						 const std::shared_ptr<pt::ptree>& profiles_configs)
-			: OnvifRequestBase(GetAudioEncoderConfigurationOptions, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				profiles_configs_(profiles_configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		// TODO: add process options for specific profile or configuration
-
-		auto fillAEOptions = [](const pt::ptree& in, pt::ptree& out) {
-			out.add("tt:Encoding", in.get<std::string>("Encoding"));
-
-			for (auto i : in.get_child("BitrateList"))
-				out.add("tt:BitrateList.tt:Items", i.second.get_value<int>());
-
-			for (auto i : in.get_child("SampleRateList"))
-				out.add("tt:SampleRateList.tt:Items", i.second.get_value<int>());
-		};
-
-		pt::ptree ae_opts_node;
-
-		pt::ptree request_xml_tree;
-		pt::xml_parser::read_xml(request->content, request_xml_tree);
-
-		{
-			const auto ae_config_options_list = profiles_configs_->get_child("AudioEncoderConfigurationOptions");
-			for (const auto& options : ae_config_options_list)
-			{
-				pt::ptree options_node;
-				fillAEOptions(options.second, options_node);
-				ae_opts_node.add_child("tr2:Options", options_node);
-			}
-		}
-
-		auto env_tree = utility::soap::getEnvelopeTree(ns_);
-		env_tree.put_child("s:Body.tr2:GetAudioEncoderConfigurationOptionsResponse", ae_opts_node);
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", env_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-};
 
 struct GetProfilesHandler : public OnvifRequestBase
 {
@@ -1076,14 +942,9 @@ void profile_to_soap(const ptree& profile_config, const ptree& configs_file, ptr
 																											DEFAULT_EMPTY_STRING);
 			!as_token.empty())
 	{
-		pt::ptree as_node;
-		auto as_config = utility::AudioSourceConfigsReaderByToken(as_token, configs_file).AudioSource();
-		as_node.add("<xmlattr>.token", as_token);
-		as_node.add("tt:Name", as_config.get<std::string>("Name"));
-		as_node.add("tt:UseCount", as_config.get<int>("UseCount"));
-		as_node.add("tt:SourceToken", as_config.get<std::string>("SourceToken"));
-
-		result.put_child("tr2:Configurations.tr2:AudioSource", as_node);
+		result.put_child("tr2:Configurations.tr2:AudioSource",
+				ForwardAudioConfigurationXml(profilesMgr, "AudioSource",
+						profilesMgr.GetConfigByToken(as_token, "AudioSource"), true));
 	}
 
 	// videoencoder
@@ -1109,16 +970,9 @@ void profile_to_soap(const ptree& profile_config, const ptree& configs_file, ptr
 																											DEFAULT_EMPTY_STRING);
 			!ae_token.empty())
 	{
-		pt::ptree ae_node;
-		auto ae_config = utility::AudioEncoderReaderByToken(ae_token, configs_file).AudioEncoder();
-		ae_node.add("<xmlattr>.token", ae_token);
-		ae_node.add("tt:Name", ae_config.get<std::string>("Name"));
-		ae_node.add("tt:UseCount", ae_config.get<int>("UseCount"));
-		ae_node.add("tt:Encoding", ae_config.get<std::string>("Encoding"));
-		ae_node.add("tt:Bitrate", ae_config.get<int>("Bitrate"));
-		ae_node.add("tt:SampleRate", ae_config.get<int>("SampleRate"));
-
-		result.put_child("tr2:Configurations.tr2:AudioEncoder", ae_node);
+		result.put_child("tr2:Configurations.tr2:AudioEncoder",
+				ForwardAudioConfigurationXml(profilesMgr, "AudioEncoder",
+						profilesMgr.GetConfigByToken(ae_token, "AudioEncoder"), true));
 	}
 	// Videoanalytics
 	if (const std::string va_token = profile_config.get<std::string>(
@@ -1173,7 +1027,7 @@ Media2Service::Media2Service(const std::string& service_uri, const std::string& 
 		: IOnvifService(service_uri, service_name, srv)
 {
 	AddMetadataHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, srv, true);
-	AddAudioBackchannelHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), true);
+	AddAudioConfigurationHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), true);
 	if (!srv->MediaProfilesManager()->AudioOutputs().empty())
 	{
 		const std::string key = "GetServiceCapabilities2.ProfileCapabilities.ConfigurationsSupported";
@@ -1246,12 +1100,6 @@ Media2Service::Media2Service(const std::string& service_uri, const std::string& 
 	requestHandlers_.push_back(
 			std::make_shared<media2::DeleteProfileHandler>(xml_namespaces_, configs_ptree_, srv->MediaProfilesManager()));
 	requestHandlers_.push_back(std::make_shared<media2::GetAnalyticsConfigurationsHandler>(
-			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
-	requestHandlers_.push_back(std::make_shared<media2::GetAudioEncoderConfigurationOptionsHandler>(
-			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
-	requestHandlers_.push_back(std::make_shared<media2::GetAudioEncoderConfigurationsHandler>(
-			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
-	requestHandlers_.push_back(std::make_shared<media2::GetAudioSourceConfigurationsHandler>(
 			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
 	requestHandlers_.push_back(std::make_shared<media2::GetProfilesHandler>(
 			xml_namespaces_, configs_ptree_, srv->MediaProfilesManager()));
