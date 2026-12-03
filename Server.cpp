@@ -51,6 +51,7 @@ Server::Server(const std::string& configs_dir, std::shared_ptr<ILogger> log) : I
 
 Server::~Server()
 {
+	archiveScheduler_ = {};
 	if (https_server_) https_server_->stop();
 	if (http_server_) http_server_->stop();
 	discovery::stop();
@@ -124,7 +125,11 @@ void Server::init(std::function<void()> reboot)
 	MediaProfilesManager()->InitializeProfileCapacity(
 			media2_config->get<int>("GetServiceCapabilities2.ProfileCapabilities.MaximumNumberOfProfiles"));
 	profiles_config_ = MediaProfilesManager()->SharedConfigs();
-	auto archive = std::make_shared<RecordingArchive>(configs_dir + "recording_archive.json");
+	auto archive = std::make_shared<RecordingArchive>(
+			configs_dir + "recording_archive.json", std::chrono::system_clock::now, std::mt19937_64{std::random_device{}()},
+			RecordingArchive::Steady::now, [log = logger_](const std::string& error) {
+				log->Error("Cannot save recording phase transition: " + error);
+			});
 	server_configs_->archive = archive;
 	auto available = [this](const auto& channel, const auto& profile) { return RecordingProfileAvailable(channel, profile); };
 	archive->Resume(available);
@@ -314,6 +319,9 @@ void Server::run()
 			https_server_->start();
 		}
 		rtspServer_->run();
+		archiveScheduler_ = std::jthread([archive = server_configs_->archive](std::stop_token stop) {
+			archive->Run(stop);
+		});
 		logger_->Info("HTTP/HTTPS and RTSP listeners ready");
 		server_configs_->journal->Add("info", "system", "application", "Application started; web and RTSP listeners ready");
 		boost::asio::signal_set shutdown(*io, SIGINT, SIGTERM);
@@ -322,11 +330,13 @@ void Server::run()
 				io->stop();
 		});
 		io->run();
+		archiveScheduler_ = {};
 		rtspServer_->StopBackchannels();
 		server_configs_->archive->Suspend();
 	}
 	catch (...)
 	{
+		archiveScheduler_ = {};
 		http_server_->stop();
 		if (https_server_) https_server_->stop();
 		io->stop();

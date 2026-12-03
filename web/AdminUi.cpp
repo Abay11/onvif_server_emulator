@@ -20,7 +20,9 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <glib.h>
 #include <map>
+#include <regex>
 #include <sstream>
 #include <unistd.h>
 
@@ -127,6 +129,68 @@ std::string EncodeArray(const Tree& tree)
 		result += Encode(item);
 	}
 	return result + "]";
+}
+
+RecordingArchive::Time FillTime(const std::string& value)
+{
+	static const std::regex utc(R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$)");
+	if (!std::regex_match(value, utc))
+		throw std::invalid_argument("Enter UTC start and end timestamps with a Z suffix");
+	std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> date(g_date_time_new_from_iso8601(value.c_str(), nullptr),
+																g_date_time_unref);
+	if (!date)
+		throw std::invalid_argument("The fill period contains an invalid date or time");
+	using namespace std::chrono;
+	using Time = RecordingArchive::Time;
+	const auto stamp = seconds{g_date_time_to_unix(date.get())} + microseconds{g_date_time_get_microsecond(date.get())};
+	if (stamp < ceil<microseconds>(Time::min().time_since_epoch()) ||
+		stamp > floor<microseconds>(Time::max().time_since_epoch()))
+		throw std::invalid_argument("The fill period is outside the supported timestamp range");
+	return Time{stamp};
+}
+
+void FillRecordings(IOnvifServer& server, RecordingArchive& archive, const Tree& command)
+{
+	using Template = RecordingArchive::Template;
+	const auto start = FillTime(command.get<std::string>("start"));
+	const auto end = FillTime(command.get<std::string>("end"));
+	const auto& settings = command.get_child("template");
+	const auto kind = settings.get<std::string>("kind");
+	Template selected;
+	if (kind == "randomized")
+	{
+		using Seconds = std::chrono::seconds;
+		selected = {Template::Kind::Randomized, Seconds{settings.get<long long>("recordingMin")},
+					Seconds{settings.get<long long>("recordingMax")}, Seconds{settings.get<long long>("gapMin")},
+					Seconds{settings.get<long long>("gapMax")}};
+	}
+	else if (kind != "continuous")
+		throw std::invalid_argument("Choose a continuous or randomized recording template");
+	const auto snapshot = archive.Read();
+	std::vector<RecordingArchive::Source> sources;
+	const auto& selection = command.get_child("channels");
+	for (const auto& [key, item] : selection)
+	{
+		if (!key.empty())
+			throw std::invalid_argument("Provide an array of selected channels");
+		const auto channel = item.get<std::string>("channel");
+		const auto existing = std::ranges::find_if(snapshot.entries, [&](const auto& entry) {
+			return entry.source.channel == channel;
+		});
+		const auto profile = item.get_optional<std::string>("profile");
+		if (existing != snapshot.entries.end())
+		{
+			if (profile && *profile != existing->source.profile)
+				throw std::invalid_argument("The recording for " + channel + " is bound to a different profile");
+			sources.push_back(existing->source);
+			continue;
+		}
+		auto source = profile ? server.RecordingSource(channel, *profile) : std::nullopt;
+		if (!source)
+			throw std::invalid_argument("Select an available media profile for " + channel);
+		sources.push_back(std::move(*source));
+	}
+	archive.Fill(sources, start, end, selected);
 }
 
 std::string Authentication(AUTH_SCHEME scheme)
@@ -439,7 +503,8 @@ void RegisterAdminUi(IOnvifServer& server)
 		SessionResponse(response, request, "");
 	};
 	http->resource["^/admin/api/recordings$"]["GET"] = [&server, cfg](Response response, Request) {
-		Tree result, channels, jobs;
+		Tree channels;
+		std::string jobs = "[";
 		if (const auto* topology = server.MediaProfilesManager()->Topology())
 			for (const auto& [_, channel] : topology->Channels())
 			{
@@ -461,20 +526,42 @@ void RegisterAdminUi(IOnvifServer& server)
 				channels.push_back({"", item});
 			}
 		if (cfg->archive)
-			for (const auto& entry : cfg->archive->Snapshot())
+		{
+			const auto snapshot = cfg->archive->Read();
+			for (const auto& entry : snapshot.entries)
 			{
-				Tree job;
+				Tree job, coverage;
 				job.put("channel", entry.source.channel);
 				job.put("name", entry.source.name);
 				job.put("profile", entry.source.profile);
 				job.put("recording", entry.token);
 				job.put("job", entry.jobToken);
 				job.put("mode", entry.active ? "Active" : "Idle");
-				jobs.push_back({"", job});
+				const auto& settings = entry.recordingTemplate;
+				const bool randomized = settings.kind == RecordingArchive::Template::Kind::Randomized;
+				job.put("template.kind", randomized ? "randomized" : "continuous");
+				if (randomized)
+				{
+					job.put("template.recordingMin", settings.recordingMin.count());
+					job.put("template.recordingMax", settings.recordingMax.count());
+					job.put("template.gapMin", settings.gapMin.count());
+					job.put("template.gapMax", settings.gapMax.count());
+				}
+				for (const auto& span : snapshot.Coverage(entry))
+				{
+					Tree interval;
+					interval.put("start", RecordingUtc(span.start));
+					interval.put("end", RecordingUtc(span.end));
+					coverage.push_back({"", interval});
+				}
+				if (jobs.size() > 1)
+					jobs += ',';
+				auto object = Encode(job);
+				object.resize(object.rfind('}'));
+				jobs += object + ",\"coverage\":" + EncodeArray(coverage) + "}";
 			}
-		result.put_child("channels", channels);
-		result.put_child("jobs", jobs);
-		Json(response, Status::success_ok, Encode(result));
+		}
+		Json(response, Status::success_ok, "{\"channels\":" + EncodeArray(channels) + ",\"jobs\":" + jobs + "]}");
 	};
 	http->resource["^/admin/api/recordings$"]["POST"] = [&server, cfg](Response response, Request request) {
 		if (!SameOrigin(request, "recordings"))
@@ -491,17 +578,21 @@ void RegisterAdminUi(IOnvifServer& server)
 		{
 			Tree command;
 			boost::property_tree::read_json(request->content, command);
-			const auto channel = command.get<std::string>("channel");
 			const auto action = command.get<std::string>("action");
 			if (action == "start")
 			{
-				auto source = server.RecordingSource(channel, command.get<std::string>("profile"));
+				auto source = server.RecordingSource(command.get<std::string>("channel"),
+													 command.get<std::string>("profile"));
 				if (!source)
 					throw std::invalid_argument("Select an available media profile for this channel");
 				cfg->archive->Start(std::move(*source));
 			}
 			else if (action == "stop")
-				cfg->archive->Stop(channel);
+				cfg->archive->Stop(command.get<std::string>("channel"));
+			else if (action == "clear")
+				cfg->archive->Clear(command.get<std::string>("channel"));
+			else if (action == "fill")
+				FillRecordings(server, *cfg->archive, command);
 			else
 				throw std::invalid_argument("Unknown recording action");
 			Json(response, Status::success_ok, R"({"status":"saved"})");

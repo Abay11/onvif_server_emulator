@@ -173,23 +173,44 @@ routing.
 
 In **Recording Storage**, select a stream and start simulation. The first start
 creates the channel's recording and job. The job retains its selected profile
-and tokens. Stopping closes its current interval. A later start opens a new
-interval. A graceful restart closes active intervals and reopens them for
-jobs whose source profile is still available. Removing a channel preserves
-its recording history. An unclean process exit conservatively closes an open
-interval at its last durable start timestamp on recovery.
+and tokens. An Active continuous job keeps an interval open. An Active
+randomized job alternates recorded phases and gaps using the saved bounds.
+Stopping in either phase keeps all elapsed footage and cancels future phases.
+A later start begins with a recorded phase. A graceful restart checkpoints
+open footage and starts a fresh phase for previously Active jobs with available
+source profiles. Jobs with unavailable sources become Idle and retain their
+history. Restart downtime has no footage. After an unclean exit the server
+keeps closed intervals and recovers an uncheckpointed open interval at its
+saved start without assuming how long the old process kept recording.
 
 The archive is stored as `recording_archive.json` in the configuration
-directory. Its intervals and track descriptors are metadata. The emulator
+directory. Stored intervals use UTC microseconds since the Unix epoch. Coverage
+includes the start and excludes the end, merges adjacent and overlapping spans,
+and omits zero-length spans recovered after an unclean exit. Each recording
+stores its source and tokens, job mode, template, and recorded mode transitions.
+Archives without a template load as continuous and keep their saved identifiers
+and footage. An entry can retain its identity with empty coverage. Older builds
+reject an empty timeline. Restore the configuration and its archive from the
+same pre-upgrade backup when downgrading.
+
+The intervals and track descriptors are metadata. The emulator
 generates baseline JPEG replay video on demand. The Recording Control service
 exposes recording and track configuration, job listing, configuration and state,
 and `SetRecordingJobMode`. Search supports recording summaries, information,
-time-scoped media attributes, and token-scoped paginated recording sessions.
-Recording information XPath, event search, dynamic SOAP recording and track creation,
-exports, and retention editing are outside the simulation. Replay supports
-forward playback within one contiguous archived interval per PLAY request.
-A clock range spanning a gap ends at the first interval boundary. Request the
-next interval separately. Metadata replay produces synthetic empty metadata
+time-scoped media attributes, and paginated recording and event sessions.
+Event results describe track availability and job mode changes in the saved
+archive. Search can return virtual state at the requested start and at both
+boundaries of a reverse search. A token keeps the snapshot it started with.
+Detector history, general virtual property events, dynamic SOAP recording and
+track creation, exports, and retention editing are outside the simulation.
+
+Replay supports forward playback for one contiguous archived interval per
+PLAY request. A clock range starting in a gap begins at the next recorded
+fragment if it starts before the requested end. The first RTP timestamp
+identifies that fragment's start. If the range contains no footage, PLAY
+returns RTSP `457 Invalid Range`. Playback ends at the selected fragment's
+boundary or the requested end, whichever comes first. Request the next
+fragment separately. Metadata replay produces synthetic empty metadata
 frames for the selected track. Replay uses real-time pacing. Its RTP
 timestamp extension carries the synthesized archive time. Gap and termination
 flags, accelerated delivery, and frame-type selection are outside the
@@ -197,11 +218,30 @@ simulation.
 
 Search `GetMediaAttributes` reports the saved JPEG encoding, resolution and frame
 rate for the requested interval. A query in a gap yields no media attributes
-for that recording. Replay SDP signals the same format. The recording path uses the
+for that recording. Cleared recordings retain their identities and omit data
+bounds and tracks in Search recording information until footage is available.
+If the whole archive is empty, the recording summary uses the Unix epoch for
+its required time fields. Replay SDP signals the saved format. The recording path uses the
 advertised RTSP or tunnel endpoint. See the
 [GStreamer RTSP range API](https://gstreamer.freedesktop.org/documentation/rtsplib/gstrtsptransport.html#gst_rtsp_range_get_times).
 
 ## Validation in WSL
+
+The recording storage scenario uses a disposable three-channel catalog. It
+fills two explicit channels, validates Search against the pinned schemas,
+checks RTSP range and RTP timestamps, restarts an Active job, and verifies
+that a clear persists on the selected channel.
+
+```bash
+python3 unit_tests/recording_storage_smoke.py --binary build/main --contract /contract
+```
+
+In the Chromium/Selenium environment, the browser checks cover one, multiple,
+and all-channel fills, validation messages, reload, and per-channel clear.
+
+```bash
+python3 unit_tests/recording_storage_browser.py --binary build/main
+```
 
 Run `python3 unit_tests/jpeg_video_smoke.py --binary build/main --contract /contract`
 in the development container for JPEG decoding, encoder SOAP, file inputs and

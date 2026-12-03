@@ -99,11 +99,15 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 	if (!token)
 		return GST_RTSP_STS_OK;
 	const auto& archive = *static_cast<Archive*>(data);
-	const auto entry = archive->Recording(token);
-	if (!entry)
+	const auto view = archive->Read();
+	const auto entry = std::ranges::find(view.entries, token, &RecordingArchive::Entry::token);
+	if (entry == view.entries.end())
 		return GST_RTSP_STS_NOT_FOUND;
 
-	Time start = entry->intervals.front().start;
+	const auto coverage = view.Coverage(*entry);
+	if (coverage.empty())
+		return GST_RTSP_STS_INVALID_RANGE;
+	Time start = coverage.front().start;
 	Time stop = Time::max();
 	gchar* value = nullptr;
 	if (gst_rtsp_message_get_header(context->request, GST_RTSP_HDR_RANGE, &value, 0) == GST_RTSP_OK)
@@ -117,11 +121,17 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 			return GST_RTSP_STS_INVALID_RANGE;
 		if (range->unit == GST_RTSP_RANGE_CLOCK)
 		{
-			if (!GST_CLOCK_TIME_IS_VALID(from) || from < NtpEpoch || (GST_CLOCK_TIME_IS_VALID(to) && to < NtpEpoch))
+			const auto maxClock = NtpEpoch + static_cast<GstClockTime>(Nano::max().count());
+			if (!GST_CLOCK_TIME_IS_VALID(from) || from > maxClock || (GST_CLOCK_TIME_IS_VALID(to) && to > maxClock))
 				return GST_RTSP_STS_INVALID_RANGE;
-			start = Time{Nano{from - NtpEpoch}};
+			const auto utc = [](GstClockTime value) {
+				using Rep = Nano::rep;
+				return Time{Nano{value >= NtpEpoch ? static_cast<Rep>(value - NtpEpoch) :
+												   -static_cast<Rep>(NtpEpoch - value)}};
+			};
+			start = utc(from);
 			if (GST_CLOCK_TIME_IS_VALID(to))
-				stop = Time{Nano{to - NtpEpoch}};
+				stop = utc(to);
 		}
 		else if (range->unit != GST_RTSP_RANGE_NPT || from != 0 || GST_CLOCK_TIME_IS_VALID(to))
 			return GST_RTSP_STS_INVALID_RANGE;
@@ -133,14 +143,15 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 			return GST_RTSP_STS_OPTION_NOT_SUPPORTED;
 	}
 
-	const auto now = archive->Now();
-	for (const auto& interval : entry->intervals)
+	for (const auto& interval : coverage)
 	{
 		const auto begin = std::max(interval.start, start);
-		const auto end = std::min(interval.end.value_or(now), stop);
+		const auto end = std::min(interval.end, stop);
 		if (end <= begin)
 			continue;
-		const auto seconds = std::chrono::duration<double>(end - begin).count();
+		using Micros = std::chrono::microseconds;
+		const auto duration = std::chrono::time_point_cast<Micros>(end) - std::chrono::time_point_cast<Micros>(begin);
+		const auto seconds = std::chrono::duration<double>(duration).count();
 		const auto range = std::format("npt=0-{:.9f}", seconds);
 		gst_rtsp_message_remove_header(context->request, GST_RTSP_HDR_RANGE, -1);
 		gst_rtsp_message_add_header(context->request, GST_RTSP_HDR_RANGE, range.c_str());
@@ -227,18 +238,18 @@ GstRTSPMediaFactory* ArchiveFactory(const RecordingArchive::Entry& entry)
 	g_object_set_data_full(
 			G_OBJECT(factory), "onvif-archive-tracks", tracks.release(),
 			+[](gpointer data) { delete static_cast<std::vector<std::string>*>(data); });
-	gst_rtsp_media_factory_set_eos_shutdown(factory, TRUE);
-	using Identity = std::pair<std::string, GstClockTime>;
-	const auto start = std::chrono::duration_cast<Nano>(entry.intervals.front().start.time_since_epoch()).count();
+	// A rejected PLAY can leave the preroll pads blocked. Tear down the
+	// synthetic pipeline directly so EOS delivery cannot stall the RTSP worker.
+	gst_rtsp_media_factory_set_eos_shutdown(factory, FALSE);
 	g_signal_connect_data(
 			factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
-				const auto& [token, offset] = *static_cast<const Identity*>(data);
+				const auto& token = *static_cast<const std::string*>(data);
 				g_object_set_data_full(G_OBJECT(media), "onvif-archive-recording", g_strdup(token.c_str()), g_free);
-				ConfigureReplayClock(media, offset);
+				ConfigureReplayClock(media, NtpEpoch);
 				ConfigureMetadata(media);
 			})),
-			new Identity(entry.token, start + NtpEpoch),
-			+[](gpointer data, GClosure*) { delete static_cast<Identity*>(data); }, G_CONNECT_DEFAULT);
+			new std::string(entry.token),
+			+[](gpointer data, GClosure*) { delete static_cast<std::string*>(data); }, G_CONNECT_DEFAULT);
 	return factory;
 }
 

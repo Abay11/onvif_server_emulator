@@ -297,9 +297,14 @@ removes obsolete mounts. The bridge polls independent bounded source queues on
 the RTSP GLib context and requests fresh filtered property state for metadata
 PLAY and media synchronization points. See [RTSP Metadata](RTSP_METADATA.md).
 
-`onvif/RecordingArchive.*` persists job modes, source descriptors, and
-recorded intervals. The Recording Control, Recording Search, and Replay
-services share it with the WebUI. Recording Search uses each saved source
+`onvif/RecordingArchive.*` persists job modes, templates, source descriptors,
+and recorded intervals. The Recording Control, Recording Search, and Replay
+services share it with the WebUI. The server owns a scheduler that waits on
+monotonic phase deadlines. Archive reads and writes serialize phase transitions
+under the archive mutex, and each save publishes its state after the archive
+file is replaced. A failed transition logs the error and retries after one
+second. Shutdown joins the scheduler and checkpoints the open interval.
+Recording Search uses each saved source
 snapshot and contiguous interval to answer `GetMediaAttributes`. For configuration and playback scope,
 see [NVR channels](NVR_CHANNELS.md#recording).
 

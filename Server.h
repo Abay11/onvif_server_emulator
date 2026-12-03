@@ -17,6 +17,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <thread>
 
 // namespace onvif server
 namespace osrv
@@ -113,6 +114,7 @@ private:
 	std::shared_ptr<HttpServer> https_server_;
 	rtsp::Server* rtspServer_ = nullptr;
 	std::shared_ptr<event::EventSource> event_source_;
+	std::jthread archiveScheduler_;
 
 	std::shared_ptr<boost::asio::io_context> io_context_;
 	std::shared_ptr<boost::asio::io_context::work> io_context_work_;

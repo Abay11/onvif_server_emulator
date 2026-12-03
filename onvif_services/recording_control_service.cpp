@@ -51,10 +51,12 @@ Tree JobConfiguration(const Entry& entry)
 	return result;
 }
 
-Tree JobState(const Entry& entry)
+Tree JobState(const Entry& entry, RecordingArchive::Time now)
 {
 	Tree result, source, tracks;
-	const auto state = entry.active ? "Active" : "Idle";
+	const bool transferring = entry.active && !entry.intervals.empty() && !entry.intervals.back().end &&
+							  (!entry.phase || now < entry.phase->end);
+	const auto state = transferring ? "Active" : "Idle";
 	result.put("tt:RecordingToken", entry.token);
 	result.put("tt:State", state);
 	source.put_child("tt:SourceToken", SourceReference(entry.source.profile));
@@ -155,7 +157,7 @@ public:
 			if (!entry)
 				throw metadata::Fault("NoRecordingJob", "The recording job does not exist");
 			if (name() == "GetRecordingJobState")
-				result.put_child("trc:State", JobState(*entry));
+				result.put_child("trc:State", JobState(*entry, archive.Now()));
 			else if (name() == "GetRecordingJobConfiguration")
 				result.put_child("trc:JobConfiguration", JobConfiguration(*entry));
 			else

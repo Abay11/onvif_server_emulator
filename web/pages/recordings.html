@@ -1,8 +1,24 @@
       <section id="recordings" aria-labelledby="recordings-title">
-        <div class="section-heading"><div><h1 id="recordings-title">Recording Storage</h1><p>Start or stop simulated recording for a channel.</p></div><button id="recordings-refresh" class="button secondary" type="button">Refresh</button></div>
+        <div class="section-heading"><h1 id="recordings-title">Recording Storage</h1><button id="recordings-refresh" class="button secondary" type="button">Refresh</button></div>
         <p id="recordings-message" class="notice" role="status" aria-live="polite" hidden></p>
+        <form id="recordings-fill" class="panel">
+          <h2>Fill historical footage</h2>
+          <p>Fill replaces footage in the selected window on the checked channels. Times use <span id="recordings-timezone">your browser’s local time zone</span>.</p>
+          <div class="recording-fields">
+            <label>Start <input id="recordings-start" type="datetime-local" step="1" required></label>
+            <label>End <input id="recordings-end" type="datetime-local" step="1" required></label>
+            <label>Template <select id="recordings-template"><option value="continuous">Continuous</option><option value="randomized">Randomized</option></select></label>
+          </div>
+          <div id="recordings-bounds" class="recording-fields" hidden>
+            <label>Minimum recording (seconds) <input id="recording-min" type="number" min="1" step="1" value="10" required disabled></label>
+            <label>Maximum recording (seconds) <input id="recording-max" type="number" min="1" step="1" value="10" required disabled></label>
+            <label>Minimum gap (seconds) <input id="gap-min" type="number" min="1" step="1" value="5" required disabled></label>
+            <label>Maximum gap (seconds) <input id="gap-max" type="number" min="1" step="1" value="5" required disabled></label>
+          </div>
+          <button type="submit" class="button" id="recordings-apply">Fill selected channels</button>
+        </form>
         <article class="panel table-panel"><div class="table-scroll"><table>
-          <thead><tr><th>Channel</th><th>Stream</th><th>Job state</th><th>Action</th></tr></thead>
+          <thead><tr><th><label><input id="recordings-select-all" type="checkbox" disabled> Select all</label></th><th>Channel</th><th>Stream</th><th>Job state</th><th>Template</th><th>Coverage (UTC)</th><th>Actions</th></tr></thead>
           <tbody id="recordings-jobs"></tbody>
         </table></div></article>
       </section>

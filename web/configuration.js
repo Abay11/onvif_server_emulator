@@ -776,62 +776,132 @@
     networkLock(true);
     loadNetwork().then(() => networkLock(false)).catch((error) => { networkLock(false); $("network-workspace").inert = true; networkMessage(`Network settings unavailable: ${error.message}`, true); });
   }
-  function recordingsMessage(text) {
-    $("recordings-message").textContent = text;
-    $("recordings-message").hidden = !text;
+  let recordingTargets = [];
+  let recordingBusy = false;
+  function recordingSelection() {
+    const all = $("recordings-select-all");
+    const eligible = recordingTargets.filter(({check}) => !check.disabled);
+    const count = eligible.filter(({check}) => check.checked).length;
+    all.disabled = eligible.length === 0;
+    all.checked = eligible.length > 0 && count === eligible.length;
+    all.indeterminate = count > 0 && count < eligible.length;
+  }
+  async function saveRecordings(command, success) {
+    if (recordingBusy) return;
+    recordingBusy = true;
+    $("recordings-fill").inert = true;
+    $("recordings-jobs").inert = true;
+    try {
+      const response = await window.adminFetch("/admin/api/recordings", {
+        method: "POST", headers: {"Content-Type": "application/json", "X-ONVIF-Admin": "recordings"},
+        body: JSON.stringify(command), signal: AbortSignal.timeout(10000)
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      await loadRecordings();
+      message(success);
+    } catch (error) {
+      message(error.message, true);
+    } finally {
+      recordingBusy = false;
+      $("recordings-fill").inert = false;
+      $("recordings-jobs").inert = false;
+    }
   }
   async function loadRecordings() {
-    try {
-      const response = await window.adminFetch("/admin/api/recordings", {cache: "no-store", signal: AbortSignal.timeout(10000)});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const result = await response.json();
-      const channels = array(result.channels);
-      const jobs = new Map(array(result.jobs).map((job) => [job.channel, job]));
-      const target = $("recordings-jobs"); target.replaceChildren();
-      for (const channel of channels) {
-        const job = jobs.get(channel.token); jobs.delete(channel.token);
-        const row = node("tr");
-        const select = node("select"); select.setAttribute("aria-label", `Stream for ${channel.name}`);
-        for (const stream of array(channel.profiles)) {
-          const option = node("option", stream.name); option.value = stream.token; select.append(option);
-        }
-        if (job) {
-          if (![...select.options].some((item) => item.value === job.profile)) {
-            const option = node("option", `${job.profile} (unavailable)`); option.value = job.profile; select.append(option);
-          }
-          select.value = job.profile; select.disabled = true;
-        }
-        const selected = node("td"); selected.append(select);
-        const active = job?.mode === "Active";
-        const action = node("td");
-        const submit = button(active ? "Stop" : "Start", async () => {
-          submit.disabled = true;
-          try {
-            const response = await window.adminFetch("/admin/api/recordings", {
-              method: "POST", headers: {"Content-Type": "application/json", "X-ONVIF-Admin": "recordings"},
-              body: JSON.stringify({action: active ? "stop" : "start", channel: channel.token, profile: select.value}),
-              signal: AbortSignal.timeout(10000)
-            });
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error);
-            recordingsMessage(""); await loadRecordings();
-          } catch (error) { recordingsMessage(error.message); submit.disabled = false; }
-        });
-        submit.disabled = !active && !array(channel.profiles).some((stream) => !job || stream.token === job.profile);
-        action.append(submit);
-        row.append(node("th", channel.name), selected, node("td", job?.mode || "Idle"), action);
-        target.append(row);
+    const response = await window.adminFetch("/admin/api/recordings", {cache: "no-store", signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const result = await response.json();
+    const channels = array(result.channels);
+    const jobs = new Map(array(result.jobs).map((job) => [job.channel, job]));
+    const target = $("recordings-jobs"); target.replaceChildren();
+    for (const job of jobs.values()) {
+      if (!channels.some((channel) => channel.token === job.channel))
+        channels.push({token: job.channel, name: job.name, profiles: []});
+    }
+    recordingTargets = [];
+    for (const channel of channels) {
+      const job = jobs.get(channel.token);
+      const row = node("tr");
+      row.dataset.channel = channel.token;
+      const select = node("select"); select.setAttribute("aria-label", `Stream for ${channel.name}`);
+      for (const stream of array(channel.profiles)) {
+        const option = node("option", stream.name); option.value = stream.token; select.append(option);
       }
-      for (const job of jobs.values()) {
-        const row = node("tr");
-        row.append(node("th", job.name), node("td", job.profile), node("td", job.mode), node("td", "Archived"));
-        target.append(row);
+      if (job) {
+        if (![...select.options].some((item) => item.value === job.profile)) {
+          const option = node("option", `${job.profile} (unavailable)`); option.value = job.profile; select.append(option);
+        }
+        select.value = job.profile; select.disabled = true;
       }
-    } catch (error) { recordingsMessage(error.message); }
+      const selected = node("td"); selected.append(select);
+      const active = job?.mode === "Active";
+      const action = node("td", undefined, "recording-actions");
+      const submit = button(active ? "Stop" : "Start", () => saveRecordings(
+        {action: active ? "stop" : "start", channel: channel.token, profile: select.value},
+        active ? "Recording stopped." : "Recording started."));
+      submit.disabled = !active && !array(channel.profiles).some((stream) => !job || stream.token === job.profile);
+      action.append(submit);
+      if (job) action.append(button("Clear footage", () => {
+        if (window.confirm(`Clear all recorded footage for ${channel.name}?`))
+          saveRecordings({action: "clear", channel: channel.token}, `Cleared footage for ${channel.name}.`);
+      }, "danger"));
+      const check = node("input");
+      check.type = "checkbox"; check.disabled = !job && !select.value;
+      check.setAttribute("aria-label", `Select ${channel.name}`);
+      check.addEventListener("change", recordingSelection);
+      const selection = node("td"); selection.append(check);
+      recordingTargets.push({channel: channel.token, select, check});
+      const coverage = node("td", "No footage");
+      const spans = array(job?.coverage);
+      if (spans.length) {
+        const timeline = node("details");
+        timeline.append(node("summary", spans.length === 1 ? "1 recorded interval" : `${spans.length} recorded intervals`));
+        const ranges = node("ul");
+        for (const span of spans) ranges.append(node("li", `${span.start} – ${span.end}`));
+        timeline.append(ranges);
+        coverage.replaceChildren(timeline);
+      }
+      const settings = job?.template;
+      const template = settings?.kind === "randomized"
+        ? `Randomized · ${settings.recordingMin}–${settings.recordingMax}s recording, ${settings.gapMin}–${settings.gapMax}s gap`
+        : (job ? "Continuous" : "—");
+      row.append(selection, node("th", channel.name), selected, node("td", job?.mode || "Idle"),
+        node("td", template), coverage, action);
+      target.append(row);
+    }
+    recordingSelection();
+  }
+  function initRecordings() {
+    $("recordings-timezone").textContent = Intl.DateTimeFormat().resolvedOptions().timeZone || "your browser’s local time zone";
+    const refresh = () => loadRecordings().catch((error) => message(error.message, true));
+    $("recordings-refresh").addEventListener("click", () => { if (!recordingBusy) refresh(); });
+    $("recordings-select-all").addEventListener("change", (event) => {
+      for (const {check} of recordingTargets) if (!check.disabled) check.checked = event.target.checked;
+      recordingSelection();
+    });
+    $("recordings-template").addEventListener("change", () => {
+      const randomized = $("recordings-template").value === "randomized";
+      $("recordings-bounds").hidden = !randomized;
+      for (const input of $("recordings-bounds").querySelectorAll("input")) input.disabled = !randomized;
+    });
+    $("recordings-fill").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const channels = recordingTargets.filter(({check}) => check.checked && !check.disabled)
+        .map(({channel, select}) => ({channel, profile: select.value}));
+      if (!channels.length) return message("Select at least one channel.", true);
+      const start = new Date($("recordings-start").value), end = new Date($("recordings-end").value);
+      if (!(start < end) || end > new Date()) return message("Choose a positive period that ends in the past.", true);
+      const template = {kind: $("recordings-template").value};
+      if (template.kind === "randomized") Object.assign(template, {
+        recordingMin: $("recording-min").valueAsNumber, recordingMax: $("recording-max").valueAsNumber,
+        gapMin: $("gap-min").valueAsNumber, gapMax: $("gap-max").valueAsNumber
+      });
+      saveRecordings({action: "fill", start: start.toISOString(), end: end.toISOString(), template, channels}, "Historical footage saved.");
+    });
+    refresh();
   }
   if (view === "network") initNetwork();
-  else if (view === "recordings") {
-    $("recordings-refresh").addEventListener("click", loadRecordings);
-    loadRecordings();
-  } else initCatalog();
+  else if (view === "recordings") initRecordings();
+  else initCatalog();
 })();

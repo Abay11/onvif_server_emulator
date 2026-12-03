@@ -26,4 +26,4 @@ None.
 
 - Recording Storage at `/admin/recordings` and its authenticated JSON API.
 - Shared `RecordingArchive` persistence, job transitions, and active recording scheduling.
-- Recording Search SOAP operations and GStreamer archive Replay range handling. See [NVR protocol references](../../../docs/NVR_PROTOCOL.md).
+- Recording Search SOAP operations and GStreamer archive Replay range handling. See [NVR protocol references](../../../../docs/NVR_PROTOCOL.md).

@@ -63,6 +63,28 @@ associations do not guarantee that the corresponding hardcoded RTSP pipeline
 parameters changed. Reachability indicates that the administration HTTP API is
 responding, rather than a health probe of every subsystem.
 
+## Recording Storage API
+
+GET `/admin/api/recordings` returns the channel catalog and the saved jobs.
+Each job identifies its channel, bound profile, recording token, job token,
+mode, template, and an array of UTC coverage intervals. The coverage can be
+empty. Each interval includes its start and excludes its end.
+
+POST to the same route with an administrator session and
+`X-ONVIF-Admin: recordings`. Start takes `channel` and `profile`. Stop and
+clear take one `channel`. Clear keeps the binding, identifiers, template,
+and job mode. Fill takes `start` and `end` as UTC timestamps ending in `Z`,
+a `template` object, and an explicit `channels` array. Each array entry
+identifies a `channel` and requires a `profile` for a new job. Existing
+jobs use their saved profile, including when a source has been removed.
+The continuous template uses `kind: "continuous"`. The randomized template
+uses `kind: "randomized"` and positive integer-second values for
+`recordingMin`, `recordingMax`, `gapMin`, and `gapMax`.
+
+A successful request returns `{"status":"saved"}`. Invalid input returns
+400, a cross-origin mutation returns 403, and a failed archive write returns
+507. Fill commits the complete selection in one write.
+
 ## Access and restart
 
 Every page redirects unauthenticated browsers to `/admin/login` and returns

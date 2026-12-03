@@ -946,3 +946,13 @@ dialog p {
   .topbar { height: auto; min-height: 56px; flex-wrap: wrap; gap: .75rem; padding: .75rem 20px; }
   .topbar-actions { margin-left: auto; }
 }
+.recording-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.recording-fields[hidden] { display: none; }
+.recording-fields label { display: grid; gap: 6px; align-content: start; }
+.recording-actions .button { margin: 0 6px 6px 0; white-space: nowrap; }

@@ -106,6 +106,8 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   identified by a source reference with type
   `http://www.onvif.org/ver10/schema/Profile` and the profile token. The
   recording source descriptor may also carry the physical `VideoSourceToken`.
+  An Active job keeps its configured Mode during a randomized gap.
+  `GetRecordingJobState` reports Idle transfer state for that gap.
 - `FindRecordings` takes `Scope`, optional `MaxMatches`, and
   `KeepAliveTime`. `GetRecordingSearchResults` takes a `SearchToken` and
   optional result counts and wait time. An unknown search session produces
@@ -119,6 +121,23 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   come from the saved JPEG configuration. The validity bounds cover the
   contiguous interval, and search returns `InvalidToken` for an unknown
   recording. [Recording Search WSDL 26.06](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/search.wsdl)
+- `FindEvents` and `GetEventSearchResults` use `READ_MEDIA`. Search combines
+  included sources and recordings, then applies the recording information
+  filter. It supports the Concrete and ConcreteSet topic dialects, the
+  ItemFilter message dialect, and the recording information XPath dialect.
+  Virtual start-state results match the topic filter and carry forward-time
+  property values in either direction. A completed page closes its event
+  session. The deprecated `GetSearchState` remains available for compatibility.
+  Unknown, expired, finished, and wrong-kind result tokens return
+  `InvalidToken`. Unsupported filters return `InvalidFilterFault`.
+  [Recording Search 26.06 §§5.2, 5.9–5.10 and 5.19–5.22](https://www.onvif.org/specs/srv/rsrch/ONVIF-RecordingSearch-Service-Spec.pdf)
+  [Pinned WSDL](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/search.wsdl)
+- Replay selects the next available sync point when a clock range starts
+  in a gap. The range end is exclusive. A successful PLAY delivers one
+  contiguous synthetic JPEG fragment with the archive time in its ONVIF
+  RTP extension. A range without eligible footage returns RTSP 457.
+  [Streaming 26.06 §§6.3 and 6.5.4](https://www.onvif.org/specs/stream/ONVIF-Streaming-Spec.pdf)
+  [RFC 2326 §11.3.8](https://www.rfc-editor.org/rfc/rfc2326.html#section-11.3.8)
 
 ## JPEG encoder operations
 

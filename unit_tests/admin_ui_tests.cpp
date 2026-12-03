@@ -26,11 +26,17 @@ using Tree = boost::property_tree::ptree;
 using Headers = SimpleWeb::CaseInsensitiveMultimap;
 struct TestServer : osrv::IOnvifServer
 {
-	TestServer(const std::string& path, std::function<void()> reboot)
+	TestServer(const std::string& path, std::function<void()> reboot, bool recordings)
 			: IOnvifServer(path, std::shared_ptr<ILogger>(ConsoleLoggerFactory().GetLogger(ILogger::LVL_ERR)))
 	{
 		server_configs_ = osrv::read_server_configs(path + "/common.config");
 		server_configs_->reboot = std::move(reboot);
+		if (recordings)
+		{
+			MediaProfilesManager()->ActivateTopology(path + "/channels.config");
+			profiles_config_ = MediaProfilesManager()->SharedConfigs();
+			server_configs_->archive = std::make_shared<osrv::RecordingArchive>(path + "/recording_archive.json");
+		}
 	}
 };
 struct Endpoint
@@ -43,7 +49,7 @@ struct Endpoint
 	std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client;
 	std::atomic_uint reboots{0};
 	std::string cookie;
-	Endpoint(bool available = true, bool signed_in = true)
+	Endpoint(bool available = true, bool signed_in = true, bool recordings = false)
 	{
 		fs::copy("../../server_configs", path, fs::copy_options::recursive);
 		Tree common;
@@ -64,7 +70,7 @@ struct Endpoint
 		boost::property_tree::write_json(path + "/users.config", users);
 		boost::property_tree::write_json(path + "/common.config", common);
 		server = std::make_shared<TestServer>(path, available ? std::function<void()>([this] { ++reboots; })
-																													: std::function<void()>{});
+																							: std::function<void()>{}, recordings);
 		osrv::RegisterAdminUi(*server);
 		auto http = server->GetHttpServer();
 		http->config.address = "127.0.0.1";
@@ -180,7 +186,8 @@ BOOST_AUTO_TEST_CASE(administration_requires_enabled_administrator_and_revokes_s
 	BOOST_TEST(entry->status_code == "302 Found");
 	BOOST_TEST(entry->header.find("Location")->second == "/admin/");
 	BOOST_TEST(endpoint.Request("GET", "/admin/login")->content.string().find("autocomplete=\"current-password\"") != std::string::npos);
-	for (const auto* path : {"/admin/api/status", "/admin/api/configuration", "/admin/api/detectors", "/admin/api/journal", "/admin/api/reboot"})
+	for (const auto* path : {"/admin/api/status", "/admin/api/configuration", "/admin/api/detectors", "/admin/api/journal",
+							 "/admin/api/recordings", "/admin/api/reboot"})
 	{
 		BOOST_TEST(endpoint.Request("GET", path)->status_code == "401 Unauthorized");
 		if (std::string(path) != "/admin/api/journal")
@@ -221,6 +228,64 @@ BOOST_AUTO_TEST_CASE(administration_requires_enabled_administrator_and_revokes_s
 	BOOST_TEST(logout->header.find("Set-Cookie")->second.find("Max-Age=0") != std::string::npos);
 	BOOST_TEST(endpoint.Request("GET", "/admin/api/status")->status_code == "401 Unauthorized");
 	BOOST_TEST(endpoint.Request("GET", "/admin/system")->status_code == "302 Found");
+}
+
+BOOST_AUTO_TEST_CASE(recording_storage_edits_only_explicit_channels)
+{
+	Endpoint endpoint(true, true, true);
+	constexpr auto route = "/admin/api/recordings";
+	const Headers headers{{"Content-Type", "application/json"}, {"X-ONVIF-Admin", "recordings"}};
+	const auto get = [&] {
+		Tree result;
+		auto response = endpoint.Request("GET", route);
+		BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+		boost::property_tree::read_json(response->content, result);
+		return result;
+	};
+	const auto fill = [&](std::string_view selection, const Headers& requestHeaders) {
+		return endpoint.Request("POST", route,
+			R"({"action":"fill","start":"2020-01-01T00:00:00Z","end":"2020-01-01T00:00:42Z",)"
+			R"("template":{"kind":"randomized","recordingMin":10,"recordingMax":10,"gapMin":5,"gapMax":5},"channels":)"
+			+ std::string(selection) + "}", requestHeaders);
+	};
+	constexpr auto selected = R"([{"channel":"Channel0","profile":"ProfileToken0"}])";
+	auto crossSite = headers;
+	crossSite.emplace("Origin", "http://untrusted.example");
+	BOOST_CHECK_EQUAL(fill(selected, crossSite)->status_code, "403 Forbidden");
+	BOOST_CHECK_EQUAL(fill("[]", headers)->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(fill(R"([{"channel":"absent","profile":"ProfileToken0"}])", headers)->status_code, "400 Bad Request");
+	BOOST_CHECK(get().get_child("jobs").empty());
+	const auto filled = fill(selected, headers);
+	BOOST_REQUIRE_MESSAGE(filled->status_code == "200 OK", filled->status_code + " " + filled->content.string());
+	auto first = get().get_child("jobs").front().second;
+	BOOST_CHECK_EQUAL(first.get<std::string>("mode"), "Idle");
+	BOOST_CHECK_EQUAL(first.get<std::string>("template.kind"), "randomized");
+	BOOST_REQUIRE_EQUAL(first.get_child("coverage").size(), 3);
+	BOOST_CHECK_EQUAL(first.get_child("coverage").front().second.get<std::string>("end"), "2020-01-01T00:00:10.000000Z");
+	BOOST_CHECK_EQUAL(fill(R"([{"channel":"Channel0","profile":"ProfileToken1"}])", headers)->status_code, "400 Bad Request");
+
+	const auto cfg = endpoint.server->GetServerConfigs();
+	const auto source = endpoint.server->RecordingSource("Channel0", "ProfileToken0");
+	BOOST_REQUIRE(source);
+	auto archived = *source;
+	archived.channel = "archived";
+	cfg->archive->Fill({archived}, osrv::RecordingArchive::Time{std::chrono::seconds{1}},
+						osrv::RecordingArchive::Time{std::chrono::seconds{2}}, {});
+	const auto archivePath = endpoint.path + "/recording_archive.json";
+	fs::rename(archivePath, archivePath + ".backup");
+	fs::create_directory(archivePath);
+	const auto batch = R"([{"channel":"Channel0"},{"channel":"archived"}])";
+	BOOST_CHECK_EQUAL(fill(batch, headers)->status_code, "507 Insufficient Storage");
+	BOOST_CHECK_EQUAL(get().get_child("jobs").back().second.get_child("coverage").size(), 1);
+	fs::remove(archivePath);
+	fs::rename(archivePath + ".backup", archivePath);
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", route, R"({"action":"clear","channel":"Channel0"})",
+									  headers)->status_code, "200 OK");
+	const auto jobs = get().get_child("jobs");
+	BOOST_REQUIRE_EQUAL(jobs.size(), 2);
+	BOOST_CHECK(jobs.front().second.get_child("coverage").empty());
+	BOOST_CHECK_EQUAL(jobs.front().second.get<std::string>("job"), first.get<std::string>("job"));
+	BOOST_CHECK_EQUAL(jobs.back().second.get_child("coverage").size(), 1);
 }
 
 BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)
