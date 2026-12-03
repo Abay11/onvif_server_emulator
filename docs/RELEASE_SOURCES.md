@@ -1,14 +1,14 @@
-This release uses GPL-3.0-only for ONVIF Server Emulator's original code.
-Third-party libraries retain their respective licenses and notices.
+# Source bundle for a local build
 
-The matching binary container image is published at
-https://ghcr.io/abay11/onvif_server_emulator with this release's version tag.
-Its corresponding-source companion is attached here at no additional charge.
-Download SOURCE_README.md, SHA256SUMS and every source-bundle.tar.gz.part-* asset.
-Verify with `sha256sum --check SHA256SUMS`, concatenate the ordered parts with
-`cat source-bundle.tar.gz.part-* > source-bundle.tar.gz`, then extract that archive.
+The emulator uses baseline JPEG over RTP for live video and replay. The project
+distributes its original code under GPL-3.0-only. Third-party components retain
+their licenses and notices.
 
-The bundle includes the application source, the metadata plugin and its Rust
-dependencies, exact Debian source packages/patches, and original license notices.
-See SOURCE_README.md for details. The program comes without warranty; commercial
-use and redistribution are permitted subject to its licenses.
+Build the runtime image and export its matching source bundle from the same
+checkout and build context. Follow the [distribution instructions](DISTRIBUTION.md)
+for the Docker commands, checksum verification, and extraction steps.
+
+The source bundle includes the application, the metadata plugin and its Rust
+dependencies, the exact Debian source packages and patches, and their original
+license notices. `BINARY_SHA256SUMS` and `debian-source-packages.tsv` identify the
+runtime build covered by the bundle.

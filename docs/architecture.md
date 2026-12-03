@@ -209,8 +209,8 @@ see [Application Reboot](SYSTEM_REBOOT.md).
 - `discovery.config`: discovery enablement and local multicast interface selection.
 - Other service `.config` files: data for the corresponding SOAP operations.
 
-`MediaProfilesManager` uses `ConfigsReaderWriter` and persists profile changes to
-the JSON file. The server installs a pre-save hook that validates the serialized
+`MediaProfilesManager` uses `ConfigsReaderWriter` to persist active profile
+changes to `channels.config`. The server installs a pre-save hook that validates the serialized
 full candidate with the bundled JSON Schema checker before creating a temporary
 configuration file. The validated bytes are then atomically renamed into place.
 WebUI schema errors carry field paths into a modal while retaining the draft;
@@ -260,7 +260,19 @@ share a video producer before RTP payloading. The fixed `/Live&HighStream`
 and `/Live&LowStream` mounts remain available for manual clients. Replay
 uses an archive-specific path resolved by ONVIF Replay Control.
 
-Live video is encoded as H.264. A profile resolves forward audio from its
+Live video and replay use baseline JPEG over RTP. The catalogs and archive
+snapshots supply resolution, frame rate, and JPEG quality. Both Media services
+report JPEG and derive encoder options from the selected catalog entries.
+JPEG configuration reads omit the optional rate-control block because there is
+no configurable bitrate limit. The file source uses an explicit JPEG decoder.
+
+Protocol references for this change are [ONVIF Streaming 26.06 §5.1.4](https://www.onvif.org/onvif/specs/stream/ONVIF-Streaming-Spec.pdf),
+[RFC 2435](https://www.rfc-editor.org/rfc/rfc2435),
+[Media WSDL](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/media/wsdl/media.wsdl),
+[Media2 WSDL](https://github.com/onvif/specs/blob/26.06/wsdl/ver20/media/wsdl/media.wsdl), and
+[ONVIF types XSD](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/schema/onvif.xsd).
+
+A profile resolves forward audio from its
 attached channel-owned source and encoder. The effective input and RTP format
 determine when the RTSP server replaces a mount and releases its old session
 media. The manual aliases use the startup audio settings. Factories share a
@@ -411,5 +423,5 @@ the runtime contains the application, configuration and runtime dependencies.
 Plugin packaging and isolated transport checks are documented in the
 [metadata development guide](../experiments/rtsp_metadata/README.md).
 The mirrored WSL2 development Compose configuration uses host networking and
-requires Docker Engine inside WSL; the root Compose file runs the published image.
+requires Docker Engine inside WSL. Both Compose files build from the local checkout.
 See [BUILD.md](../BUILD.md) and the networking guide for these workflows.

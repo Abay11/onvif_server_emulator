@@ -11,7 +11,6 @@ RUN apt-get update \
         gstreamer1.0-plugins-base \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-good \
-        gstreamer1.0-plugins-ugly \
         gstreamer1.0-rtsp \
         gstreamer1.0-x \
         libboost-date-time1.83.0 \

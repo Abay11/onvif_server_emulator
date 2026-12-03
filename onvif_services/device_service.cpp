@@ -343,14 +343,12 @@ struct GetScopesHandler : public OnvifRequestBase
 	{
 		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
 
-		static const auto SCOPES_TREE = service_configs_->get_child("GetScopes");
-		for (const auto& it : SCOPES_TREE)
+		auto& result = envelope_tree.add_child("s:Body.tds:GetScopesResponse", {});
+		for (const auto& [category, value] : service_configs_->get_child("GetScopes"))
 		{
-			pt::ptree scopes_tree;
-			scopes_tree.put("tt:ScopeDef", "Fixed");
-			scopes_tree.put("tt:ScopeItem", "onvif://www.onvif.org/" + it.first + "/" + it.second.get_value<std::string>());
-
-			envelope_tree.add_child("s:Body.tds:GetScopesResponse", scopes_tree);
+			auto& scope = result.add_child("tds:Scopes", {});
+			scope.put("tt:ScopeDef", "Fixed");
+			scope.put("tt:ScopeItem", "onvif://www.onvif.org/" + category + "/" + value.data());
 		}
 
 		pt::ptree root_tree;

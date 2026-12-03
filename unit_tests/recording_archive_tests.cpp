@@ -30,7 +30,11 @@ RecordingArchive::Source Source(const std::string& channel)
 	source.videoSource = channel + "-input";
 	source.name = channel;
 	source.address = "http://127.0.0.1:8080/onvif/device_service";
+	source.video.put("Encoding", "JPEG");
 	source.video.put("Resolution.Width", 1280);
+	source.video.put("Resolution.Height", 720);
+	source.video.put("RateControl.FrameRateLimit", 15);
+	source.video.put("Quality", 5);
 	return source;
 }
 } // namespace

@@ -1,7 +1,5 @@
 # ONVIF Server Emulator
 
-[![Docker distribution workflow](https://github.com/Abay11/onvif_server_emulator/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Abay11/onvif_server_emulator/actions/workflows/docker-publish.yml)
-[![Docker image for linux/amd64](https://img.shields.io/badge/Docker-linux%2Famd64-1d63ed?logo=docker&logoColor=white)](https://github.com/Abay11/onvif_server_emulator/pkgs/container/onvif_server_emulator)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599c?logo=cplusplus&logoColor=white)](BUILD.md)
 [![GPL-3.0-only license](https://img.shields.io/badge/License-GPL--3.0--only-6d3cab)](LICENSE)
 
@@ -17,13 +15,15 @@ event, or exercise recording search and replay.
 
 ## Quick start
 
-Start the published `linux/amd64` image and bind the web and RTSP ports to your
-machine's loopback interface.
+Build from the checkout and bind the web and RTSP ports to your machine's
+loopback interface. Live and replay video use baseline JPEG over RTP.
 
 ```bash
+git submodule update --init --recursive
+docker build -f docker/Dockerfile -t osrv-image:latest .
 docker run --rm -d --init --name onvif-emulator \
   -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 -p 127.0.0.1:8554:8554 \
-  ghcr.io/abay11/onvif_server_emulator:latest
+  osrv-image:latest
 ```
 
 | To try | Open or add |
@@ -71,16 +71,18 @@ simulation. [Administration WebUI guide](docs/WEB_UI.md)
   <em><a href="server_configs/rs/README.md#neutral-snapshot">Bundled synthetic image</a> served by <code>/snapshot.jpeg</code>.</em>
 </p>
 
+Use a client that supports JPEG over RTP. Existing installations with older
+video catalogs should follow the [offline upgrade guide](docs/NVR_CHANNELS.md#upgrade-saved-video-configuration).
+
 The emulator implements a subset of ONVIF operations. Analytics use deterministic
 synthetic inputs, and replay generates media for simulated recording intervals.
 See the [architecture overview](docs/architecture.md) for implementation details
 and limits.
 
-## Run the Published Docker Image
+## Run a Locally Built Docker Image
 
-The image includes the application, default configuration, and runtime dependencies.
-Pull it from GHCR without a registry login. The release workflow targets
-`linux/amd64`. The Compose deployment uses Docker Compose v2.
+The project distributes source code. Build the image locally using the
+[quick start](#quick-start) or [Docker Compose](#docker-compose).
 
 ### Linux: LAN access and discovery
 
@@ -91,7 +93,7 @@ docker run -d --init --network host \
   -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
   -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
   --name onvif-emulator \
-  ghcr.io/abay11/onvif_server_emulator:latest
+  osrv-image:latest
 ```
 
 The discovery interface must exist on the Docker Engine host. Host networking
@@ -127,23 +129,20 @@ on native Linux or in the documented WSL2 setup.
 
 ### Docker Compose
 
-Download the raw [compose.yaml](compose.yaml) into an otherwise empty directory, or use
-the copy in this repository. From that directory, on Linux or inside the configured
-WSL2 distribution:
+From the repository root on Linux or inside the configured WSL2 distribution:
 
 ```bash
+git submodule update --init --recursive
 export ONVIF_ADVERTISED_IPV4=192.168.1.10
 export ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10
-docker compose pull
-docker compose up -d
+docker compose up --build -d
 docker compose logs -f
 # Stop and remove the deployment:
 docker compose down
 ```
 
-This Compose file uses the published image and host networking with the ports
-listed above. It does not build source code. Run either the Compose deployment or
-the equivalent `docker run` deployment: both use the same host ports.
+Compose builds the image from the checkout and uses host networking. The
+equivalent `docker run` deployment uses the same host ports.
 
 ### Administration WebUI
 
@@ -166,13 +165,7 @@ and apply live. Rule engine and individual rule enable switches are runtime cont
 
 ### Custom configuration and persistence
 
-Extract the complete bundled configuration into a new local directory:
-
-```bash
-docker create --name onvif-config-export ghcr.io/abay11/onvif_server_emulator:latest
-docker cp onvif-config-export:/app/server_configs ./server_configs
-docker rm onvif-config-export
-```
+Use the complete `server_configs` directory from your checkout.
 
 Edit the JSON `.config` files described below, then add this option **before the
 image name** in the `docker run` command:
@@ -196,34 +189,10 @@ for an additional media mount.
 
 ### Updates and rollback
 
-Before updating, save the current immutable image reference:
-
-```bash
-docker image inspect --format '{{index .RepoDigests 0}}' \
-  ghcr.io/abay11/onvif_server_emulator:latest
-```
-
-Keep the printed `ghcr.io/abay11/onvif_server_emulator@sha256:...` reference and a
-backup of your mounted configuration. Then pull the new image and recreate the
-container with the same network, environment and mount options:
-
-```bash
-docker pull ghcr.io/abay11/onvif_server_emulator:latest
-docker stop onvif-emulator
-docker rm onvif-emulator
-# Repeat your original docker run command.
-```
-
-For the [quick start](#quick-start) container, Docker removes it on stop, so
-skip the `docker rm` line.
-
-For Compose, use `docker compose pull` followed by `docker compose up -d`.
-Pulling alone does not update an existing container, and restarting it does not
-switch images. To roll back, use the saved digest instead of `:latest` in
-`docker run`, or set `ONVIF_IMAGE` to that full reference and run
-`docker compose up -d`. Restore the matching configuration backup if necessary.
-Published version tags can also be selected instead of `latest`; use a tag that
-exists on the [package page](https://github.com/Abay11/onvif_server_emulator/pkgs/container/onvif_server_emulator).
+Back up the mounted configuration and keep the source revision used for the
+current deployment. Check out the desired revision, update its submodules,
+and rebuild with the same configuration. To roll back, rebuild the previous
+revision and restore its matching configuration if needed.
 
 ## Building
 

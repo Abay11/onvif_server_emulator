@@ -21,7 +21,7 @@
                     <wsa:Address>urn:uuid:10101010-1010-1010-1010-000000000001</wsa:Address>
                 </wsa:EndpointReference>
                 <d:Types>dn:NetworkVideoTransmitter tds:Device</d:Types>
-                <d:Scopes>onvif://www.onvif.org/location/country/russia onvif://www.onvif.org/location/city/nalchik onvif://www.onvif.org/type/network_video_transmitter onvif://www.onvif.org/name/IP-Camera-Emulator onvif://www.onvif.org/hardware/Emulator onvif://www.onvif.org/Profile/Streaming</d:Scopes>
+                <d:Scopes>onvif://www.onvif.org/location/country/russia onvif://www.onvif.org/location/city/nalchik onvif://www.onvif.org/type/network_video_transmitter onvif://www.onvif.org/name/IP-Camera-Emulator onvif://www.onvif.org/hardware/Emulator</d:Scopes>
                 <d:XAddrs>http://configured-at-startup/onvif/device_service</d:XAddrs>
                 <d:MetadataVersion>1</d:MetadataVersion>
             </d:ProbeMatch>

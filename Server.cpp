@@ -435,6 +435,8 @@ std::shared_ptr<ServerConfigs> read_server_configs(const std::string& config_pat
 	if (configs_tree.get<bool>("fileStreaming.enabled"))
 	{
 		read_configs->rtsp_streaming_file_ = configs_tree.get<std::string>("fileStreaming.filePath");
+		if (read_configs->rtsp_streaming_file_.empty())
+			throw std::invalid_argument("fileStreaming.filePath must name a JPEG still or numbered sequence");
 	}
 
 	return read_configs;

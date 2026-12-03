@@ -1,6 +1,7 @@
 #include "RecordingArchive.h"
 #include "../utility/DateTime.hpp"
 #include "../utility/MediaProfilesManager.h"
+#include "../utility/VideoEncoding.h"
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/uuid/random_generator.hpp>
@@ -75,6 +76,7 @@ RecordingArchive::RecordingArchive(std::string path, Clock clock) : path_(std::m
 		entry.source.name = node.get<std::string>("source.name");
 		entry.source.address = node.get<std::string>("source.address");
 		entry.source.video = node.get_child("source.video");
+		utility::media::ReadJpegSettings(entry.source.video);
 		if (auto audio = node.get_child_optional("source.audio"))
 			entry.source.audio = *audio;
 		entry.source.metadata = node.get<bool>("source.metadata", false);

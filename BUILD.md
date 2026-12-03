@@ -1,31 +1,5 @@
 # How to Build OnvifServerEmulator
 
-## Run Without Building
-
-To use the emulator, download the public runtime image instead of installing
-the build dependencies below. No repository checkout or registry login is needed:
-
-```bash
-docker pull ghcr.io/abay11/onvif_server_emulator:latest
-docker run -d --init --network host \
-  -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
-  -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
-  --name onvif-emulator \
-  ghcr.io/abay11/onvif_server_emulator:latest
-```
-
-This command targets Docker Engine on native Linux (`linux/amd64`). Replace both
-IPv4 values with the host's LAN interface address. The image includes the
-executable, `/app/server_configs`, fonts and GStreamer runtime plugins.
-Host networking uses TCP 8080/8443/8554, UDP 3702 and UDP 50000–50199 by default;
-do not add port mappings. On Windows, first follow the
-[WSL2 mirrored networking and firewall guide](docs/WSL2.md).
-
-See [README: Run the Published Docker Image](README.md#run-the-published-docker-image)
-for a local TCP-only command, macOS limitations, configuration extraction/mounts,
-updates and rollback. The root [compose.yaml](compose.yaml) runs the published
-image without a build; `docker/compose.mirrored.yaml` below is for source builds.
-
 ## Getting the Source
 
 This project is [hosted on GitHub](https://github.com/Abay11/onvif_server_emulator). You can clone this project directly using this command:
@@ -58,9 +32,7 @@ To build OnvifServerEmulator:
 	- pango plugin
 	- plugins-base
 	- plugins-good
-	- plugins-ugly
 	- plugins-bad
-	- x264
 
 Audio backchannel uses the RTSP session snapshot API available since GStreamer
 **1.20**. The default enabled metadata feature needs the pinned gst-plugins-rs
@@ -68,23 +40,20 @@ ONVIF plugin **0.13.7**.
 Building that plugin requires Rust 1.71+ and Cargo; the documented Docker build
 provides them. CMake requires the RTSP Server, app, video, RTSP, RTP and SDP
 development libraries. Streaming additionally uses GLib/GObject, Pango/Cairo and fonts;
-AAC/G726 encoding and file decoding use gst-libav/FFmpeg. The Dockerfile installs
-the base/good/bad/ugly/x/libav plugin packages and DejaVu fonts explicitly.
+AAC/G726 encoding uses gst-libav/FFmpeg. JPEG input uses GStreamer’s JPEG decoder. The Dockerfile installs
+the base/good/bad/x/libav plugin packages and DejaVu fonts explicitly. Debian's
+bad and libav plugin packages include additional codecs or depend on their
+libraries. The emulator uses baseline JPEG for video.
 
 Boost.Test is needed for CTest. Optional XML checks use lxml, xmlschema,
 elementpath and, for the Python metadata server, PyGObject/introspection.
 Browser checks use Selenium with Chromium/ChromeDriver; these browser tools are
 not installed by the normal `dev` target.
 
-See the [complete dependency inventory](docs/DEPENDENCIES.md) for actual use,
-licenses, optional tools and build-specific dependency inventories. In particular, the
-current x264 and inspected FFmpeg build introduce GPL distribution obligations;
-GStreamer's LGPL license does not cover every codec loaded through its plugins.
-
-The application uses GPL-3.0-only. Before distributing a binary or image, follow
-[the source and notice packaging instructions](docs/DISTRIBUTION.md). The Docker
-`source-bundle` target exports exact dependency sources separately from the
-runtime, and tag releases must publish that companion before pushing the image.
+See the [dependency inventory](docs/DEPENDENCIES.md) for licenses and
+build-specific dependency inventories. The project publishes source code.
+The [distribution notes](docs/DISTRIBUTION.md) describe the source bundle
+and the obligations of anyone who redistributes a local build.
 
 # Building
 
@@ -120,7 +89,6 @@ sudo apt install -y \
   libgstrtspserver-1.0-dev \
   gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad \
-  gstreamer1.0-plugins-ugly \
   gstreamer1.0-x \
   gstreamer1.0-libav \
   gstreamer1.0-tools
@@ -175,8 +143,7 @@ The selected interpreter must also exist in the runtime environment. See
 
 ### Building Docker
 
-This section is for building your own image from source. For the published image,
-use [Run Without Building](#run-without-building) above.
+Build your image from a local checkout.
 
 Initialize the bundled Simple-Web-Server submodule before building. The Docker
 build context excludes `.git`, so CMake cannot download the submodule inside the
@@ -223,7 +190,7 @@ docker run --rm --init --network host \
 
 This read-only example is for scenarios without SOAP profile changes. Remove
 `:ro` and ensure write access when profile changes must persist to
-`media_profiles.config`; see [custom configuration](README.md#custom-configuration-and-persistence).
+`channels.config`; see [custom configuration](README.md#custom-configuration-and-persistence).
 
 For a local-only TCP test with manual device registration:
 
@@ -284,8 +251,9 @@ Inside the container:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-cmake --build build --parallel "$(nproc)"
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DENABLE_UNIT_TESTS=ON
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
 ./build/main ./server_configs
 ```
 
@@ -293,20 +261,19 @@ Do not share the development build volume between concurrent build containers.
 To run network services from this development container, add Linux host networking and the advertised/discovery environment variables
 shown above (or the local-only TCP mappings for a limited test).
 
-For onboarding across machines, publish the development image to your team's
-registry after building it, then let developers pull it instead of reinstalling
-the toolchain. Replace the registry and namespace with your own:
+### Video and file input
 
-```bash
-docker tag osrv-dev:latest registry.example.com/team/osrv-dev:trixie
-docker push registry.example.com/team/osrv-dev:trixie
-# On another machine:
-docker pull registry.example.com/team/osrv-dev:trixie
-```
+Live video and replay use baseline JPEG over RTP. Profile dimensions must be
+multiples of eight from 8 to 2040 pixels per axis. Profile settings control frame
+rate and JPEG quality. Output bandwidth varies with image content.
 
-Use the pulled image name in the development `docker run` command. Rebuild and
-republish it when dependencies change. Publishing is a separate, explicit step;
-a local Docker build does not upload an image.
+Set `fileStreaming.enabled=true` and `fileStreaming.filePath` in `common.config`
+to a readable JPEG still or a numbered sequence such as `/media/frame%03d.jpeg`.
+A sequence uses one `%d` or `%0Nd` placeholder with padding width `N` from 1 to 9.
+Number frames consecutively from zero. The server loops the sequence and uses
+the configured frame rate. File-backed live feeds keep their existing synthetic
+audio and profile tracks. See [configuration upgrade](docs/NVR_CHANNELS.md#upgrade-saved-video-configuration)
+for installations with older catalogs or archives.
 
 ### Network smoke test
 
@@ -337,9 +304,7 @@ acceptance steps in [the mirrored guide](docs/WSL2.md); it does not configure
 firewalls. The test assumes authentication is disabled and creates a short-lived
 PullPoint subscription. The bundled configuration enables `digest/ws-security`,
 so set `authentication` to `none` in a separate test configuration before starting
-the server. The Docker distribution CI mounts a temporary `common.config` with
-this override for its network check; the built and published image retains the
-bundled authentication setting.
+the server.
 
 After changing event delivery, also run `python3 unit_tests/event_delivery_smoke.py`
 against the same source-built server. It checks two independent PullPoints,

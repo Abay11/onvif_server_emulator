@@ -281,7 +281,7 @@
           }
         }
       ],
-      "description": "File input for the high live stream. Enabling requires an accessible media file."
+      "description": "JPEG still or numbered JPEG sequence for live video. Enabling requires a readable JPEG at the configured path or index zero."
     },
     "http": {
       "type": "object",

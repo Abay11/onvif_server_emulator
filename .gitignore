@@ -1,4 +1,5 @@
 build_x64/
+build_x264/
 CMakeLists.txt~
 build/*
 .venv-config-validation/

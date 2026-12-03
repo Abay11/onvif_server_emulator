@@ -80,6 +80,28 @@ class Rtsp:
         return channel, packet
 
 
+def jpeg_payload_type(sdp):
+    match = re.search(rb"^a=rtpmap:(\d+) JPEG/90000\r?$", sdp, re.M)
+    assert match, sdp
+    return int(match.group(1))
+
+
+def jpeg_rtp(packet, payload_type, resolution=None):
+    assert len(packet) >= 20 and packet[0] >> 6 == 2, packet[:12]
+    assert packet[1] & 127 == payload_type, packet[:12]
+    offset = 12 + 4 * (packet[0] & 15)
+    extension = None
+    if packet[0] & 16:
+        extension_size = int.from_bytes(packet[offset+2:offset+4], "big") * 4
+        extension = packet[offset:offset+4+extension_size]
+        offset += len(extension)
+    header = packet[offset:offset+8]
+    assert len(header) == 8 and header[4] in (0, 1, 64, 65), header
+    if resolution:
+        assert (header[6] * 8, header[7] * 8) == resolution, header
+    return int.from_bytes(header[1:4], "big"), extension
+
+
 def udp_pair():
     for port in range(20000, 30000, 2):
         sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
@@ -102,6 +124,8 @@ def check_rtsp(args, transport):
         url = f"rtsp://{args.host}:{args.rtsp_port}/{mount}"
         _, sdp = client.request("DESCRIBE", url, "Accept: application/sdp\r\n")
         assert b"m=video" in sdp and b"m=audio" in sdp, sdp
+        payload_type = jpeg_payload_type(sdp)
+        resolution = (1280, 720) if args.profile_uris else (640, 320)
         controls = re.findall(rb"^a=control:(.+)\r?$", sdp, re.M)
         tracks = [item.decode().strip() for item in controls if item.strip() != b"*"]
         assert tracks, sdp
@@ -127,20 +151,18 @@ def check_rtsp(args, transport):
                 assert args.rtp_min <= int(ports.group(1)) < int(ports.group(2)) <= args.rtp_max, header
         client.request("PLAY", url, f"Session: {session}\r\n")
         if transport == "udp":
-            for receiver in rtp_receivers:
+            for index, receiver in enumerate(rtp_receivers):
                 data, _ = receiver.recvfrom(65536)
                 assert len(data) > 12 and data[0] >> 6 == 2, data[:12]
+                if index == 0:
+                    jpeg_rtp(data, payload_type, resolution)
         else:
             channels = set()
             while not set(range(0, len(tracks) * 2, 2)).issubset(channels):
-                while len(client.buffer) < 4:
-                    client.buffer += client.socket.recv(65536)
-                assert client.buffer[0] == ord("$"), client.buffer[:20]
-                length = int.from_bytes(client.buffer[2:4], "big")
-                while len(client.buffer) < length + 4:
-                    client.buffer += client.socket.recv(65536)
-                channels.add(client.buffer[1])
-                client.buffer = client.buffer[length + 4:]
+                channel, packet = client.interleaved()
+                if channel == 0:
+                    jpeg_rtp(packet, payload_type, resolution)
+                channels.add(channel)
         print(f"PASS RTSP + live video and audio RTP/{transport.upper()}")
     finally:
         client.socket.close()
@@ -190,6 +212,18 @@ def main():
                 expected = http_base + "snapshot.jpeg"
             assert actual == [expected], (service, action, actual, expected)
             print("PASS", service, action)
+        configurations = soap(args.host, args.http_port, service, ns, "GetVideoEncoderConfigurations")
+        encodings = values(configurations, "Encoding")
+        assert encodings and set(encodings) == {"JPEG"}, (service, configurations)
+        assert not values(configurations, "H264"), configurations
+        options = soap(args.host, args.http_port, service, ns, "GetVideoEncoderConfigurationOptions")
+        if service == "media2":
+            encodings = values(options, "Encoding")
+            assert encodings and set(encodings) == {"JPEG"}, options
+        else:
+            assert len(values(options, "JPEG")) == 1, options
+        print("PASS", service, "JPEG video encoder configuration")
+
     try:
         soap(args.host, args.http_port, "replay", "http://www.onvif.org/ver10/replay/wsdl",
              "GetReplayUri", '<t:StreamSetup xmlns:tt="http://www.onvif.org/ver10/schema"><tt:Stream>RTP-Unicast</tt:Stream>'
@@ -211,6 +245,12 @@ def main():
     assert response.status == 200 and response.read().startswith(b"\xff\xd8")
     connection.close()
     print("PASS snapshot download")
+    scopes = values(soap(args.host, args.http_port, "device", device_ns, "GetScopes"), "ScopeItem")
+    assert scopes and not any("/Profile/Streaming" in scope for scope in scopes), scopes
+    capabilities = ET.fromstring(soap(args.host, args.http_port, "device", device_ns, "GetCapabilities"))
+    media_capabilities = capabilities.find(".//{http://www.onvif.org/ver10/schema}Media")
+    if media_capabilities is not None:
+        assert {node.text for node in media_capabilities.iter() if node.tag.endswith("}RTPMulticast")} == {"false"}
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery:
         discovery.bind((args.multicast_interface, 0))
         discovery.settimeout(5)
@@ -231,6 +271,8 @@ def main():
             reply, _ = discovery.recvfrom(65536)
             assert values(reply, "RelatesTo") == [identifier], reply
             assert values(reply, "XAddrs") == [http_base + "onvif/device_service"], reply
+            scopes = " ".join(values(reply, "Scopes")).split()
+            assert scopes and "onvif://www.onvif.org/Profile/Streaming" not in scopes, reply
             print("PASS discovery", destination)
     for transport in ("tcp", "udp"):
         check_rtsp(args, transport)

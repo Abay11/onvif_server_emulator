@@ -53,10 +53,10 @@ def prepare(destination, release="24.12"):
     print(f"Prepared ONVIF {release} schemas at {destination}")
 
 
-def load_schema(destination, resource_faults=False):
+def load_schema(destination, resource_faults=False, release="24.12"):
     from lxml import etree
     root = destination / "specs"
-    verify_repository(root)
+    verify_repository(root, release)
     imports = checked_imports(destination)
 
     class Resolver(etree.Resolver):
@@ -124,5 +124,5 @@ if __name__ == "__main__":
     if args.prepare:
         prepare(args.destination, args.release)
     else:
-        load_schema(args.destination)
+        load_schema(args.destination, release=args.release)
         print("PASS pinned metadata schema and imports compile offline")

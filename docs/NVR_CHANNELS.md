@@ -77,19 +77,41 @@ schemas.
 
 Media and Media2 return the same stable path under `/onvif/profile/`, keyed
 by the profile token. RTSP supports UDP and TCP and can use the configured HTTP
-or HTTPS tunnel transport. Supported H.264 settings include Baseline, Main
-and High profiles, even dimensions from 16 to 4096 pixels, integral frame rates
-from 1 to 120 fps, and configurable bitrate and GOP. Pipeline suitability at
-the upper bounds depends on the host. The primary bundled stream is 1280×720,
-and the secondary stream is 640×480. Existing direct RTSP aliases remain
-available for clients configured by hand.
+or HTTPS tunnel transport. Live video uses baseline JPEG over RTP. Each axis
+must be a multiple of eight between 8 and 2040 pixels. Set an integral frame
+rate from 1 to 120 fps and quality from 0 to 10. The encoder rounds quality
+to the nearest step on GStreamer’s 0–100 scale. The bundled profiles use
+1280×720 and 640×480. Manual RTSP aliases use 640×320.
 
-Matching synthetic video settings share an on-demand H.264 encoder across
-different RTSP mounts. Each mount handles its own audio and metadata tracks.
-The producer stops after its last media instance disconnects. Consumers that
-fill their encoded video queue wait for a keyframe to resume. File input is
-global through `fileStreaming` and uses an independent decoder and encoder
-per active profile. Recording replay uses the saved track configuration.
+Matching synthetic video settings share one on-demand JPEG encoder across
+profile mounts. Each mount handles its own audio and metadata tracks. The
+producer stops after its last media instance disconnects. File input through
+`fileStreaming` uses an independent JPEG decoder and encoder per active profile.
+See [video and file input](../BUILD.md#video-and-file-input) for sequence syntax.
+
+### Upgrade saved video configuration
+
+Stop the old server and back up the complete configuration directory, including
+`recording_archive.json` if present. Run the converter from the checkout using
+the [configuration validation dependencies](../schemas/README.md).
+
+```bash
+python3 scripts/convert_video_to_jpeg.py /path/to/backup /path/to/jpeg-config
+python3 scripts/validate_configs.py /path/to/jpeg-config
+./build/main /path/to/jpeg-config
+```
+
+Choose a new destination directory. The converter reads the backup and validates
+both converted catalogs before publishing the new directory. It preserves
+channel, profile and encoder tokens, track associations, recording and job
+tokens, and UTC intervals. It converts each archived source video snapshot
+independently of its current profile. If a dimension falls outside the JPEG
+limits, use the reported path and token to choose a replacement in a working copy of
+your backup. Both catalogs must describe the same settings for each encoder
+token. The converter reports mismatches, including those in older standalone
+`media_profiles.config` files, so you can choose the intended values. If file
+streaming is enabled, point it at a supported JPEG input before launch. The
+previous build can still use the original backup for rollback.
 
 ### Forward audio
 
@@ -144,7 +166,7 @@ automatic and manual controls. Digital inputs remain device-wide.
 
 Use a PullPoint subscription or the journal to verify the source and rule
 associated with an event. An RTSP profile's metadata uses its own video source
-and analytics configuration. Sharing H.264 between profiles preserves this
+and analytics configuration. Sharing JPEG between profiles preserves this
 routing.
 
 ## Recording
@@ -159,7 +181,7 @@ interval at its last durable start timestamp on recovery.
 
 The archive is stored as `recording_archive.json` in the configuration
 directory. Its intervals and track descriptors are metadata. The emulator
-generates synthetic replay media on demand. The Recording Control service
+generates baseline JPEG replay video on demand. The Recording Control service
 exposes recording and track configuration, job listing, configuration and state,
 and `SetRecordingJobMode`. Search supports recording summaries, information,
 and token-scoped paginated recording sessions. Recording information XPath,
@@ -173,10 +195,17 @@ timestamp extension carries the synthesized archive time. Gap and termination
 flags, accelerated delivery, and frame-type selection are outside the
 simulation.
 
-The recording path uses the advertised RTSP or tunnel endpoint. See the
+The supported Recording and Search operations report track type and identity.
+The video encoding is signalled in replay SDP. The recording path uses the
+advertised RTSP or tunnel endpoint. See the
 [GStreamer RTSP range API](https://gstreamer.freedesktop.org/documentation/rtsplib/gstrtsptransport.html#gst_rtsp_range_get_times).
 
 ## Validation in WSL
+
+Run `python3 unit_tests/jpeg_video_smoke.py --binary build/main --contract /contract`
+in the development container for JPEG decoding, encoder SOAP, file inputs and
+archive conversion and replay. Prepare `/contract` with the June 2026 schemas
+described in the [protocol references](NVR_PROTOCOL.md).
 
 Run `python3 unit_tests/media_profile_lifecycle_smoke.py --binary build/main`
 in the development container. The test starts the server with a disposable

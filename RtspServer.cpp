@@ -14,8 +14,12 @@
 #include <mutex>
 #include <map>
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <regex>
 
 #include "utility/AudioSourceReader.h"
+#include "utility/VideoEncoding.h"
 #include "include/MediaFormats.h"
 
 #include <gst/gst.h>
@@ -178,7 +182,7 @@ static GstElement* create_replay_bin(GstElement* parent)
 
 	MAKE_AND_ADD(src, ret, "videotestsrc", fail, NULL);
 	MAKE_AND_ADD(timestampOSD, ret, "timeoverlay", fail, NULL);
-	MAKE_AND_ADD(enc, ret, "x264enc", fail, NULL);
+	MAKE_AND_ADD(enc, ret, "jpegenc", fail, NULL);
 
 	static const int RUNNING_TIME = 2;
 	g_object_set(timestampOSD, "time-mode", RUNNING_TIME, NULL);
@@ -188,8 +192,15 @@ static GstElement* create_replay_bin(GstElement* parent)
 		goto fail;
 	gst_object_unref(padTmp);
 
-	if (!gst_element_link_many(src, timestampOSD, enc, NULL))
+	if (!gst_element_link(src, timestampOSD))
 		goto fail;
+	{
+		auto* caps = gst_caps_from_string("video/x-raw,format=I420");
+		const bool linked = gst_element_link_filtered(timestampOSD, enc, caps);
+		gst_caps_unref(caps);
+		if (!linked)
+			goto fail;
+	}
 
 done:
 	return ret;
@@ -221,7 +232,8 @@ static GstElement* onvif_factory_create_element(GstRTSPMediaFactory* factory, co
 		goto fail;
 
 	MAKE_AND_ADD(q1, pbin, "queue", fail, NULL);
-	MAKE_AND_ADD(pay, pbin, "rtph264pay", fail, NULL);
+	MAKE_AND_ADD(pay, pbin, "rtpjpegpay", fail, NULL);
+	g_object_set(pay, "pt", 96u, NULL);
 	MAKE_AND_ADD(onvifts, pbin, "rtponviftimestamp", fail, NULL);
 	MAKE_AND_ADD(q2, pbin, "queue", fail, NULL);
 
@@ -463,11 +475,75 @@ static std::string metadata_branch(int index)
 		"caps=application/x-onvif-metadata ! rtponvifmetadatapay name=pay" + std::to_string(index) + " pt=107 mtu=1200 ";
 }
 
+static bool ValidateFileVideoSource(const std::string& path)
+{
+	if (path.empty())
+		return false;
+
+	std::error_code error;
+	const bool still = std::filesystem::is_regular_file(path, error);
+	const auto checkJpeg = [](const std::string& first) {
+		std::ifstream file(first, std::ios::binary);
+		if (file.get() != 0xff || file.get() != 0xd8 || file.get() != 0xff)
+			throw std::invalid_argument("File streaming requires a readable JPEG still or JPEG sequence starting at index 0: " +
+					first);
+	};
+	if (still)
+	{
+		checkJpeg(path);
+		return false;
+	}
+
+	static const std::regex sequencePattern(R"(^([^%]*)%(?:0([1-9]))?d([^%]*)$)");
+	std::smatch sequence;
+	if (std::regex_match(path, sequence, sequencePattern))
+	{
+		const auto digits = sequence[2].matched ? sequence[2].str().front() - '0' : 1;
+		const auto first = sequence[1].str() + std::string(digits, '0') + sequence[3].str();
+		if (std::filesystem::is_regular_file(first, error))
+		{
+			checkJpeg(first);
+			return true;
+		}
+		throw std::invalid_argument("File streaming requires a readable JPEG sequence starting at index 0: " + first);
+	}
+	throw std::invalid_argument("File streaming requires a readable JPEG still or a sequence with one %d or %0Nd placeholder: " +
+			path);
+}
+
+static std::string FileVideoSource(const std::string& path, int frameRate, bool numbered)
+{
+	if (path.empty())
+		return "videotestsrc is-live=true";
+
+	std::unique_ptr<gchar, decltype(&g_free)> escaped(g_strescape(path.c_str(), nullptr), g_free);
+	if (!numbered)
+		return std::format("filesrc location=\"{}\" ! jpegdec ! imagefreeze is-live=true", escaped.get());
+
+	return std::format("multifilesrc location=\"{}\" loop=true caps=image/jpeg,framerate={}/1 ! "
+			"jpegdec ! videorate ! identity sync=true", escaped.get(), frameRate);
+}
+
+static std::string AliasVideoPipeline(const std::string& source)
+{
+	return source + " ! videoconvert ! videoscale ! videorate ! "
+			"video/x-raw,format=I420,width=640,height=320,framerate=30/1 ! timeoverlay ! "
+			"jpegenc ! image/jpeg,sof-marker=0 ! rtpjpegpay name=pay0 pt=96";
+}
+
 Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::optional<AudioInfo>& audio,
 							 std::shared_ptr<event::IEventSource> event_source, std::shared_ptr<scene::ISource> scenes)
 		: logger_(logger), event_source_(std::move(event_source)), server_configs_(&server_configs)
 {
+	file_sequence_ = ValidateFileVideoSource(server_configs_->rtsp_streaming_file_);
 	gst_init(NULL, NULL);
+	for (const auto* element : {"jpegenc", "rtpjpegpay"})
+	{
+		auto* factory = gst_element_factory_find(element);
+		if (!factory)
+			throw std::runtime_error(std::string("Required GStreamer element is unavailable: ") + element);
+		gst_object_unref(factory);
+	}
 	static const bool g726Registered =
 			gst_element_register(nullptr, "forwardg726pay", GST_RANK_NONE, forward_g726_pay_get_type());
 	if (!g726Registered)
@@ -506,37 +582,22 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 	mounts_ = gst_rtsp_server_get_mount_points(server_);
 
 	factoryHighStream_ = gst_rtsp_media_factory_new();
-
-	std::stringstream mediadescr;
-
-	const bool fromFile = !server_configs_->rtsp_streaming_file_.empty();
+	const auto fileSource = FileVideoSource(server_configs_->rtsp_streaming_file_, 30, file_sequence_);
 	if (audio)
 	{
 		auto setup = utility::AudioSetupFactory().AudioSetup(audio->codec, audio->bitrate, audio->samplerate);
 		const auto encode = " ! audioconvert ! audioresample ! audio/x-raw,rate=8000 ! " + setup->Encoding() +
 				" ! " + setup->PayloadPluginName() + " name=pay1 pt=" + std::to_string(setup->PayloadNum());
-		test_audio_pipeline_ = " audiotestsrc is-live=1" + encode;
-		audio_pipeline_ = fromFile ? " demuxer." + encode : test_audio_pipeline_;
+		audio_pipeline_ = " audiotestsrc is-live=1" + encode;
 	}
-	if (fromFile)
-		mediadescr << "( multifilesrc location=\"" << server_configs_->rtsp_streaming_file_
-								<< "\" loop=true stop-index=-1 ! decodebin name=demuxer"
-									 " demuxer. ! autovideoconvert ! x264enc ! rtph264pay name=pay0 pt=96";
-	else
-		mediadescr << "( videotestsrc is-live=1 ! timeoverlay ! video/x-raw,width=640,height=320 ! "
-									"x264enc ! rtph264pay name=pay0 pt=97";
-	high_pipeline_ = mediadescr.str();
-	mediadescr << audio_pipeline_ << " )";
-
-	gst_rtsp_media_factory_set_launch(factoryHighStream_, mediadescr.str().c_str());
+	high_pipeline_ = "( " + AliasVideoPipeline(fileSource);
+	gst_rtsp_media_factory_set_launch(factoryHighStream_, (high_pipeline_ + audio_pipeline_ + " )").c_str());
 	gst_rtsp_media_factory_set_shared(factoryHighStream_, TRUE);
 
 	factoryLowStream_ = gst_rtsp_media_factory_new();
-	std::string low_pipeline = "(videotestsrc is-live=1 ! timeoverlay ! video/x-raw,width=640,height=320 ! "
-			"x264enc ! rtph264pay name=pay0 pt=96 ";
-	low_pipeline_ = low_pipeline;
+	low_pipeline_ = "( " + AliasVideoPipeline(fileSource) + " ";
 	producers_ = std::make_unique<VideoProducerPool>(*logger_);
-	gst_rtsp_media_factory_set_launch(factoryLowStream_, (low_pipeline + " )").c_str());
+	gst_rtsp_media_factory_set_launch(factoryLowStream_, (low_pipeline_ + " )").c_str());
 	gst_rtsp_media_factory_set_shared(factoryLowStream_, TRUE);
 
 	replayFactory_ = onvif_factory_new();
@@ -572,7 +633,7 @@ void Server::ConfigureProfile(const std::string& path, const std::string& encode
 	auto pipeline = encoder.empty() ? "( " : high ? high_pipeline_ : low_pipeline_;
 	if (audio)
 	{
-		auto branch = high ? audio_pipeline_ : test_audio_pipeline_;
+		auto branch = audio_pipeline_;
 		if (encoder.empty())
 			branch.replace(branch.find("name=pay1"), 9, "name=pay0");
 		pipeline += branch;
@@ -592,28 +653,12 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 	unsigned index = 0;
 	if (video)
 	{
-		std::unique_ptr<gchar, decltype(&g_free)> file(g_strescape(server_configs_->rtsp_streaming_file_.c_str(), nullptr),
-																									 g_free);
-		const auto source = server_configs_->rtsp_streaming_file_.empty() ?
-				std::string("videotestsrc is-live=true") :
-				std::format("multifilesrc location=\"{}\" loop=true stop-index=-1 ! decodebin", file.get());
-		auto profile = video->get<std::string>("Profile");
-		if (profile == "Baseline")
-			profile = "baseline";
-		else if (profile == "Main")
-			profile = "main";
-		else
-			profile = "high";
-		const int rate = video->get<double>("RateControl.FrameRateLimit");
-		const int gop = video->get<int>("GovLength");
+		const auto settings = utility::media::ReadJpegSettings(*video);
+		const auto source = FileVideoSource(server_configs_->rtsp_streaming_file_, settings.frameRate, file_sequence_);
 		producer = std::format("{} ! videoconvert ! videoscale ! videorate ! "
 				"video/x-raw,format=I420,width={},height={},framerate={}/1 ! timeoverlay ! "
-				"x264enc name=shared_encoder speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} "
-				"qp-min={} ! video/x-h264,profile={} ! h264parse config-interval=-1 ! "
-				"video/x-h264,stream-format=byte-stream,alignment=au",
-				source, video->get<int>("Resolution.Width"), video->get<int>("Resolution.Height"), rate,
-				video->get<int>("RateControl.BitrateLimit"), gop,
-				20 - static_cast<int>(video->get<double>("Quality")), profile);
+				"jpegenc quality={} ! image/jpeg,sof-marker=0", source, settings.width, settings.height,
+				settings.frameRate, utility::media::JpegQuality(settings.quality));
 		if (server_configs_->rtsp_streaming_file_.empty())
 			pipeline += "appsrc name=shared_video format=time is-live=true block=false max-buffers=8 max-bytes=0";
 		else
@@ -621,7 +666,7 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 			pipeline += producer;
 			producer.clear();
 		}
-		pipeline += " ! rtph264pay name=pay0 pt=96 config-interval=-1 ";
+		pipeline += " ! rtpjpegpay name=pay0 pt=96 ";
 		++index;
 	}
 	if (audio)

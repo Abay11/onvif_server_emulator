@@ -177,53 +177,17 @@
           "UseCount": {
             "$ref": "types.schema.json#/$defs/nonNegativeInteger"
           },
-          "GuaranteedFrameRate": {
-            "$ref": "types.schema.json#/$defs/boolean"
-          },
           "Encoding": {
-            "$ref": "types.schema.json#/$defs/token"
+            "const": "JPEG"
           },
           "Resolution": {
-            "$ref": "types.schema.json#/$defs/resolution"
+            "$ref": "#/$defs/jpegResolution"
           },
           "Quality": {
-            "$ref": "types.schema.json#/$defs/nonNegativeNumber"
+            "$ref": "#/$defs/jpegQuality"
           },
           "RateControl": {
-            "type": "object",
-            "properties": {
-              "FrameRateLimit": {
-                "$ref": "types.schema.json#/$defs/positiveInteger"
-              },
-              "EncodingInterval": {
-                "$ref": "types.schema.json#/$defs/positiveInteger"
-              },
-              "BitrateLimit": {
-                "$ref": "types.schema.json#/$defs/nonNegativeInteger"
-              }
-            },
-            "required": [
-              "FrameRateLimit",
-              "EncodingInterval",
-              "BitrateLimit"
-            ],
-            "additionalProperties": false
-          },
-          "H264": {
-            "type": "object",
-            "properties": {
-              "GovLength": {
-                "$ref": "types.schema.json#/$defs/positiveInteger"
-              },
-              "H264Profile": {
-                "$ref": "types.schema.json#/$defs/token"
-              }
-            },
-            "required": [
-              "GovLength",
-              "H264Profile"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/jpegFrameRate"
           },
           "Multicast": {
             "type": "object",
@@ -276,12 +240,10 @@
           "token",
           "Name",
           "UseCount",
-          "GuaranteedFrameRate",
           "Encoding",
           "Resolution",
           "Quality",
           "RateControl",
-          "H264",
           "Multicast",
           "SessionTimeout"
         ],
@@ -302,110 +264,27 @@
           "UseCount": {
             "$ref": "types.schema.json#/$defs/nonNegativeInteger"
           },
-          "GuaranteedFrameRate": {
-            "$ref": "types.schema.json#/$defs/boolean"
-          },
           "Encoding": {
-            "$ref": "types.schema.json#/$defs/token"
+            "const": "JPEG"
           },
           "Resolution": {
-            "$ref": "types.schema.json#/$defs/resolution"
+            "$ref": "#/$defs/jpegResolution"
           },
           "Quality": {
-            "$ref": "types.schema.json#/$defs/nonNegativeNumber"
-          },
-          "GovLength": {
-            "$ref": "types.schema.json#/$defs/positiveInteger"
-          },
-          "Profile": {
-            "$ref": "types.schema.json#/$defs/token"
+            "$ref": "#/$defs/jpegQuality"
           },
           "RateControl": {
-            "type": "object",
-            "properties": {
-              "ConstantBitRate": {
-                "$ref": "types.schema.json#/$defs/boolean"
-              },
-              "FrameRateLimit": {
-                "$ref": "types.schema.json#/$defs/nonNegativeNumber"
-              },
-              "BitrateLimit": {
-                "$ref": "types.schema.json#/$defs/nonNegativeInteger"
-              }
-            },
-            "required": [
-              "ConstantBitRate",
-              "FrameRateLimit",
-              "BitrateLimit"
-            ],
-            "additionalProperties": false
+            "$ref": "#/$defs/jpegFrameRate"
           }
         },
         "required": [
           "token",
           "Name",
           "UseCount",
-          "GuaranteedFrameRate",
           "Encoding",
           "Resolution",
           "Quality",
-          "GovLength",
-          "Profile",
           "RateControl"
-        ],
-        "additionalProperties": false
-      }
-    },
-    "VideoEncoderConfigurationOptions2": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "GovLengthRange": {
-            "type": "string",
-            "pattern": "^[0-9]+ [0-9]+$"
-          },
-          "FrameRatesSupported": {
-            "type": "array",
-            "items": {
-              "$ref": "types.schema.json#/$defs/nonNegativeNumber"
-            }
-          },
-          "ProfilesSupported": {
-            "type": "array",
-            "items": {
-              "$ref": "types.schema.json#/$defs/token"
-            }
-          },
-          "ConstantBitRateSupported": {
-            "$ref": "types.schema.json#/$defs/boolean"
-          },
-          "GuaranteedFrameRateSupported": {
-            "$ref": "types.schema.json#/$defs/boolean"
-          },
-          "Encoding": {
-            "$ref": "types.schema.json#/$defs/token"
-          },
-          "QualityRange": {
-            "$ref": "types.schema.json#/$defs/range"
-          },
-          "ResolutionsAvailable": {
-            "$ref": "types.schema.json#/$defs/resolution"
-          },
-          "BitrateRange": {
-            "$ref": "types.schema.json#/$defs/range"
-          }
-        },
-        "required": [
-          "GovLengthRange",
-          "FrameRatesSupported",
-          "ProfilesSupported",
-          "ConstantBitRateSupported",
-          "GuaranteedFrameRateSupported",
-          "Encoding",
-          "QualityRange",
-          "ResolutionsAvailable",
-          "BitrateRange"
         ],
         "additionalProperties": false
       }
@@ -912,7 +791,6 @@
     "VideoSource",
     "VideoEncoderConfigurations",
     "VideoEncoder",
-    "VideoEncoderConfigurationOptions2",
     "AudioSources",
     "AudioSource",
     "AudioEncoder",
@@ -921,6 +799,72 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "jpegResolution": {
+      "type": "object",
+      "required": [
+        "Width",
+        "Height"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "Width": {
+          "$ref": "#/$defs/jpegDimension"
+        },
+        "Height": {
+          "$ref": "#/$defs/jpegDimension"
+        }
+      }
+    },
+    "jpegDimension": {
+      "description": "Each RTP/JPEG dimension must be a multiple of 8 from 8 to 2040.",
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 2040,
+          "multipleOf": 8
+        },
+        {
+          "type": "string",
+          "pattern": "^(?:8|16|24|32|40|48|56|64|72|80|88|96|(?:[13579]|1[13579])(?:04|12|20|28|36|44|52|60|68|76|84|92)|(?:[2468]|1[02468])(?:00|08|16|24|32|40|48|56|64|72|80|88|96)|20(?:00|08|16|24|32|40))$"
+        }
+      ]
+    },
+    "jpegQuality": {
+      "oneOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        {
+          "type": "string",
+          "pattern": "^(?:[0-9](?:\\.[0-9]+)?|10(?:\\.0+)?)$"
+        }
+      ]
+    },
+    "jpegFrameRate": {
+      "type": "object",
+      "required": [
+        "FrameRateLimit"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "FrameRateLimit": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]?|1[01][0-9]|120)$"
+            }
+          ]
+        }
+      }
+    },
     "audioOutputToken": { "type": "string", "minLength": 1, "maxLength": 64 }
   }
 }

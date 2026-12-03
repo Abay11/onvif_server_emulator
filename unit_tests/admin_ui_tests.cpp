@@ -262,6 +262,19 @@ BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)
 	channel.put("audioOutput.format", "wav");
 	channel.put("audioOutput.directory", endpoint.path + "/absent");
 	BOOST_CHECK_EQUAL(submit(utility::media::ChannelConfigJson(updated))->status_code, "422 Unprocessable Entity");
+	auto& modern = channel.get_child("media.VideoEncoder").front().second;
+	auto& legacy = channel.get_child("media.VideoEncoderConfigurations").front().second;
+	const auto activeQuality = endpoint.server->MediaProfilesManager()->ReaderWriter()->ConfigsTree()
+			.get_child("VideoEncoder").front().second.get<double>("Quality");
+	channel.put("audioOutput.directory", endpoint.path);
+	modern.put("Quality", 7.5);
+	BOOST_CHECK_EQUAL(submit(utility::media::ChannelConfigJson(updated))->status_code, "400 Bad Request");
+	legacy.put("Quality", 7.5);
+	modern.put("Encoding", "H264");
+	BOOST_CHECK_EQUAL(submit(utility::media::ChannelConfigJson(updated))->status_code, "422 Unprocessable Entity");
+	modern.put("Encoding", "JPEG");
+	BOOST_CHECK_EQUAL(endpoint.server->MediaProfilesManager()->ReaderWriter()->ConfigsTree()
+			.get_child("VideoEncoder").front().second.get<double>("Quality"), activeQuality);
 	Tree afterInvalid;
 	boost::property_tree::read_json(endpoint.path + "/channels.config", afterInvalid);
 	BOOST_CHECK(afterInvalid == saved);
@@ -287,6 +300,8 @@ BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)
 	BOOST_CHECK_EQUAL(saved.get_child("channels").front().second.get<std::string>("name"), "Lobby");
 	const auto reloaded = utility::media::ChannelTopology::Load(endpoint.path + "/channels.config");
 	const auto& reloadedChannel = reloaded.Channels().front().second;
+	for (const auto* catalog : {"VideoEncoder", "VideoEncoderConfigurations"})
+		BOOST_CHECK_EQUAL(reloaded.Media().get_child(catalog).front().second.get<double>("Quality"), 7.5);
 	BOOST_CHECK_EQUAL(reloadedChannel.get<std::string>("audioOutput.format"), "wav");
 	BOOST_CHECK_EQUAL(reloadedChannel.get<std::string>("audioOutput.directory"), endpoint.path);
 	const auto& reloadedProfile = reloaded.Media().get_child("MediaProfiles").front().second;
@@ -504,7 +519,7 @@ BOOST_AUTO_TEST_CASE(schema_failure_reports_field_and_keeps_file_and_rule_model_
 	const auto rule = config.get_child("templates").front().second;
 	// Simulate a previously loaded invalid setting outside the edited rule.
 	// Validating just the request/rule would miss this configuration error.
-	reader->ConfigsTree().get_child("VideoEncoder").front().second.put("RateControl.BitrateLimit", "bad-number");
+	reader->ConfigsTree().get_child("VideoEncoder").front().second.put("Quality", "bad-number");
 	Tree command;
 	command.put("action", "create");
 	command.put("configuration", config.get<std::string>("token"));
@@ -520,7 +535,7 @@ BOOST_AUTO_TEST_CASE(schema_failure_reports_field_and_keeps_file_and_rule_model_
 	BOOST_TEST(error.get<std::string>("error") == "ConfigValidationFailed");
 	BOOST_REQUIRE(!error.get_child("validation_errors").empty());
 	BOOST_TEST(error.get_child("validation_errors").front().second.get<std::string>("file") == "media_profiles.config");
-	BOOST_TEST(error.get_child("validation_errors").front().second.get<std::string>("path").find("BitrateLimit") !=
+	BOOST_TEST(error.get_child("validation_errors").front().second.get<std::string>("path").find("Quality") !=
 						 std::string::npos);
 	std::ifstream unchanged(endpoint.path + "/media_profiles.config");
 	BOOST_TEST(std::string((std::istreambuf_iterator<char>(unchanged)), {}) == bytes);

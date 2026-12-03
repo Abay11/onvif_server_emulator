@@ -27,20 +27,19 @@ linked. `ldd /app/main` in the inspected runtime confirms shared GStreamer,
 GLib, libcrypto, libssl and GNU runtime libraries. Header-only dependencies are not shown
 by `ldd`.
 
-## Media plugins, codecs, fonts and graphics
+## Media plugins, fonts and graphics
 
-The Dockerfile installs complete plugin packages, which pull in substantially
-more libraries than the default pipelines use. A package's `base`, `good`, `bad`
-or `ugly` name is not its license. In particular, an LGPL plugin wrapper can load
-a GPL codec library.
+GStreamer uses `jpegdec` for file input, `jpegenc` for baseline JPEG encoding,
+and `rtpjpegpay` for live and replay RTP payloading. The Dockerfile installs
+complete GStreamer plugin packages. The package manifest and original notices
+cover the libraries these packages bring into the runtime image.
 
 | Component | Where used | License findings |
 | --- | --- | --- |
-| GStreamer base/good/x plugins | Test video/audio sources, converters, resampling, queues, RTP payloaders, `alawenc`, `mulawenc`, `timeoverlay`; `pngdec`, `videoscale`, `pngenc` for startup scene previews | Primarily LGPL-2.1-or-later plus per-file permissive terms; inspect the exact package notices. `gstreamer1.0-x` supplies the Pango overlay plugin. |
-| x264 / `x264enc` (ugly) | Hardcoded high/low live video and replay in `RtspServer.cpp`, including file-backed streams | Debian `libx264-164` uses GPL-2.0-or-later for its main code. Runtime version `0.164.3108+git31e19f9`. A separate upstream commercial license, if obtained, does not automatically cover Debian's binary or other GPL dependencies. |
-| gst-libav and FFmpeg | `avenc_aac`, `avenc_g726` in `utility/AudioSourceReader.cpp`; file playback through `decodebin` can load additional decoders | The inspected FFmpeg 7.1.5 library reports **GPL version 2 or later**, and `avcodec_configuration()` includes `--enable-gpl`, `--enable-libx264` and `--enable-libx265`. Do not label this distribution LGPL-only based on FFmpeg's default upstream license. See [FFmpeg's explanation](https://ffmpeg.org/legal.html). |
-| GStreamer bad plugins | Replay `rtponviftimestamp` and extra installed plugins | Mixed dependency obligations. Removing `ugly` alone does not eliminate GPL components in the rest of the image. |
-| Other installed codecs/media support | Examples: x265, Xvid, libmpeg2, liba52, libdca, FAAD, libcdio, Rubber Band, FFTW; also Opus, Vorbis, Ogg, FLAC, libvpx, dav1d, OpenH264, JPEG, PNG and WebP | Includes GPL, LGPL, BSD, MIT and other terms, depending on library and file. These are transitive packages, not all direct emulator links. Build-specific package versions and original license notices are preserved as described below. Codec patents are separate from copyright licenses. |
+| GStreamer base/good/x plugins | Test video/audio sources, converters, resampling, queues, RTP payloaders, `jpegenc`, `jpegdec`, `rtpjpegpay`, `alawenc`, `mulawenc`, `timeoverlay`; `pngdec`, `videoscale`, `pngenc` for startup scene previews | Primarily LGPL-2.1-or-later plus per-file permissive terms; inspect the exact package notices. `gstreamer1.0-x` supplies the Pango overlay plugin. |
+| gst-libav and FFmpeg | AAC and G.726 audio encoding through `avenc_aac` and `avenc_g726` | Debian’s FFmpeg build reports GPL version 2 or later. Consult the package notices and the exact source manifest for the local build. [FFmpeg licensing](https://ffmpeg.org/legal.html) |
+| GStreamer bad plugins | ONVIF replay timestamps through `rtponviftimestamp` | Package and file-specific terms are recorded in the corresponding Debian notices. |
+| Transitive media libraries | Dependencies of the installed Debian plugin and graphics packages | The build records exact source package versions and preserves original notices for all installed packages. |
 | Pango/PangoCairo, Cairo, HarfBuzz, FreeType, Fontconfig, FriBidi, Pixman | Overlay text, metadata plugin and their dependencies | Pango/FriBidi primarily LGPL; Cairo LGPL-2.1-or-later OR MPL-1.1; FreeType FTL OR GPL-2.0-or-later; HarfBuzz/Fontconfig/Pixman have permissive terms and exceptions. Preserve exact package notices and choose a compatible offered alternative. |
 | DejaVu fonts | Explicit `fonts-dejavu-core` package for text overlays | Bitstream Vera terms plus public-domain DejaVu changes and package-specific notices; font notices and naming restrictions remain separate from the application license. |
 | TimGM soundfont, icons and other image data packages | Pulled transitively by the broad plugin/graphics packages | TimGM has GPL terms; icons include Creative Commons and other terms. Their presence in an image does not automatically relicense emulator code, but their own distribution conditions still apply. |
@@ -58,7 +57,6 @@ a GPL codec library.
 | Selenium / Chromium / ChromeDriver | Optional `unit_tests/*browser.py`; absent from the declared Docker `dev` package list, installed in the inspected browser-test image | Selenium Apache-2.0; Chromium/ChromeDriver BSD-style licenses plus numerous third-party notices. These are test tools, not embedded WebUI dependencies. |
 | Selenium's Python dependency chain | Inspected browser environment | certifi MPL-2.0; websocket-client and sortedcontainers Apache-2.0; trio, outcome and sniffio MIT OR Apache-2.0; attrs, urllib3, trio-websocket, wsproto, h11 and idna MIT/BSD-style terms; typing_extensions PSF-2.0; packaging Apache-2.0 OR BSD-2-Clause. Read the exact Debian source-package notices in the development environment. |
 | Docker Engine/BuildKit/Buildx/Compose, curl, CA certificates | Documented development/deployment tools | Docker projects principally Apache-2.0, curl under the curl license; other components retain their terms. These host tools are not all packaged in the runtime image. Debian's ca-certificates build package is distinct from its included certificate data. |
-| GitHub Actions checkout v7 and Docker setup-buildx v4, build-push v7, login v4 | `.github/workflows/docker-publish.yml` | Upstream action repositories use MIT (checkout) and Apache-2.0 (Docker actions), with their own dependencies/notices. Version tags are mutable references, not source-content locks. They are not application libraries. |
 
 The WebUI uses project-local HTML/CSS/JavaScript embedded by CMake. No npm
 manifest, third-party frontend framework, downloaded web font or CDN dependency
@@ -107,16 +105,11 @@ to the extent copyright applies.
 
 ## Build-specific inventories and review limits
 
-The initial inspection used existing local Trixie runtime/development images,
-not a proven rebuild of this checkout. Version examples above describe that
-inspection, not permanent dependency locks. Local image IDs and large raw package
-snapshots are intentionally not committed as release evidence.
-
-New runtime builds generate `debian-source-packages.tsv` and binary hashes in
+Runtime builds generate `debian-source-packages.tsv` and binary hashes in
 `/usr/local/share/onvif-server-emulator/`. The `source-bundle` target retrieves
 those exact source packages (including Debian patches), plugin and Rust sources,
-and original notices. The release workflow compares the bundle's binary hashes
-and source-version manifest against the tested runtime before publication.
+and original notices. Compare the bundle’s binary hashes and source-version manifest with the runtime
+image when preparing it for redistribution.
 See [DISTRIBUTION.md](DISTRIBUTION.md) for extraction and availability requirements.
 
 Debian copyright files may cover source-only tests, documentation, alternative

@@ -29,10 +29,10 @@ the relevant GPL/LGPL/MPL provisions. Private development and execution generall
 do not create an obligation to publish private changes. These distinctions follow
 [GPLv3 sections 2, 4, 5 and 6](https://opensource.org/license/gpl-3.0).
 
-No third-party source is modified by the licensing/packaging changes of
-2026-11-21. The new packaging scripts, application notices, WebUI legal links,
-license metadata and source-distribution workflow are original project changes.
-The neutral JPEG replacement has separate [provenance](../server_configs/rs/README.md).
+The packaging scripts, application notices, WebUI legal links, and license
+metadata are original project materials. The source bundle retains the
+third-party source packages and notices. The bundled JPEG snapshot has its own
+[provenance](../server_configs/rs/README.md).
 
 ## Materials inside a new runtime image
 
@@ -113,23 +113,19 @@ archive side by side; manifest paths in `cargo-artifacts.json` identify the
 corresponding sources. Original version/revision pins are retained. The archives
 are not a promise that rebuilding requires no toolchain or network access.
 
-## Publishing and native binaries
+## Redistributing a local build
 
-The tag workflow builds and tests the runtime, exports the source companion,
-compares binary hashes and Debian source versions to the tested image, publishes
-the companion as GitHub release assets, then pushes the binary image. A failed
-source build, mismatch or upload prevents that push. Existing releases are not
-retroactively repaired by this change. The old snapshot in existing releases or
-Git history still has unresolved provenance.
-Source assets are not overwritten on reruns; use a new version tag for a changed
-build rather than invalidating the sources associated with a previous binary.
+The project distributes source code for local builds. The emulator uses
+GStreamer to decode JPEG file input and to encode and packetize baseline JPEG
+for live video and replay over RTP. The runtime package manifest and accompanying
+notices identify the dependencies of each build. See the [dependency inventory](DEPENDENCIES.md).
 
 For manual distribution, provide equivalent access to **all matching source
 parts** at no additional charge and clear directions alongside the binary/image
 download. Preserve that access for the required duration; an upstream package
 mirror alone is not a source-availability commitment by this project. Do not
-advertise a source bundle for a differently built image. The root Compose file
-does not build or export sources.
+advertise a source bundle for a differently built image. The root Compose file builds a local image. The separate `source-bundle` target
+exports matching sources for the selected build.
 
 Native binary distributors must package the same application notices and the
 actual dependencies/source materials used in their build, along with

@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
 from https_smoke import request, values
-from network_smoke import Rtsp
+from network_smoke import Rtsp, jpeg_payload_type, jpeg_rtp
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTEXT = ssl._create_unverified_context()  # Only for the isolated development certificate.
@@ -102,7 +102,8 @@ class TunnelSocket:
             stream.close()
 
 
-def stream(scheme, port, path, metadata, replay_start=None):
+def stream(scheme, port, path, metadata, replay_start=None, resolution=(1280, 720), require_audio=True,
+           replay_end="", expected_status=200, frame_check=None):
     client = Rtsp.__new__(Rtsp)
     client.socket = TunnelSocket(scheme, port, path)
     client.buffer, client.sequence = b'', 0
@@ -110,7 +111,8 @@ def stream(scheme, port, path, metadata, replay_start=None):
         uri = f'rtsp://127.0.0.1:{port}{path}'
         client.request('OPTIONS', uri)
         _, sdp = client.request('DESCRIBE', uri, 'Accept: application/sdp\r\n')
-        assert b'm=video' in sdp and b'm=audio' in sdp, sdp
+        assert b'm=video' in sdp and (b'm=audio' in sdp) == require_audio, sdp
+        payload_type = jpeg_payload_type(sdp)
         assert (b'm=application' in sdp) == metadata, sdp
         tracks = [track.decode().strip() for track in re.findall(rb'^a=control:(.+)\r?$', sdp, re.M)
                   if track.strip() != b'*']
@@ -122,22 +124,36 @@ def stream(scheme, port, path, metadata, replay_start=None):
                 headers += f'Session: {session}\r\n'
             response, _ = client.request('SETUP', track if '://' in track else uri + '/' + track, headers)
             session = re.search(r'Session:\s*([^;\r\n]+)', response, re.I).group(1)
-        replay_range = f'Range: clock={replay_start}-\r\n' if replay_start else ''
-        client.request('PLAY', uri, f'Session: {session}\r\n' + require + replay_range)
+        replay_range = f'Range: clock={replay_start}-{replay_end}\r\n' if replay_start else ''
+        client.request('PLAY', uri, f'Session: {session}\r\n' + require + replay_range, expected=expected_status)
+        if expected_status != 200:
+            return
         channels, deadline = set(), time.monotonic() + 20
         expected = set(range(0, 2 * len(tracks), 2))
+        frame = []
         while not expected.issubset(channels):
             assert time.monotonic() < deadline, channels
-            while len(client.buffer) < 4:
-                client.buffer += client.socket.recv(65536)
-            assert client.buffer[0] == ord('$'), client.buffer[:50]
-            channel, size = client.buffer[1], int.from_bytes(client.buffer[2:4], 'big')
-            while len(client.buffer) < size + 4:
-                client.buffer += client.socket.recv(65536)
+            channel, packet = client.interleaved()
             if channel in expected:
-                assert size >= 12 and client.buffer[4] >> 6 == 2
+                assert len(packet) >= 12 and packet[0] >> 6 == 2
+                if channel == 0:
+                    fragment, extension = jpeg_rtp(packet, payload_type, resolution)
+                    if replay_start and fragment == 0 and 0 not in channels:
+                        assert extension and extension[:2] == b"\xab\xac", extension
+                        stamp = int.from_bytes(extension[4:8], "big") - 2208988800
+                        stamp += int.from_bytes(extension[8:12], "big") / 2**32
+                        start = datetime.strptime(replay_start, '%Y%m%dT%H%M%S.%fZ').replace(tzinfo=timezone.utc)
+                        assert start.timestamp() - .02 <= stamp <= start.timestamp() + 1, stamp
+                        assert extension[13] == client.sequence & 255, extension
+                    if frame_check and 0 not in channels:
+                        if fragment == 0:
+                            frame = []
+                        if fragment == 0 or frame:
+                            frame.append(packet)
+                        if not frame or not packet[1] & 128:
+                            continue
+                        frame_check(frame, payload_type)
                 channels.add(channel)
-            client.buffer = client.buffer[size+4:]
         mode = 'replay' if replay_start else 'live'
         print(f'PASS {scheme.upper()} {mode} tunnel: {len(tracks)} RTP tracks, fragmented POST and read-ahead')
     finally:
@@ -209,17 +225,17 @@ def main():
     parser.add_argument('--binary', default='build/main')
     parser.add_argument('--network-smoke', action='store_true')
     parser.add_argument('--gstreamer', action='store_true', help='Also test the native rtspsrc HTTP/HTTPS client')
-    parser.add_argument('--contract', type=Path, help='Prepared pinned ONVIF 24.12 schema cache')
+    parser.add_argument('--contract', type=Path, help='Prepared pinned ONVIF 26.06 schema cache')
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
     if args.contract:
         global FAULT_SCHEMA
         sys.path.insert(0, str(ROOT / 'experiments/rtsp_metadata'))
-        from contract import load_media_schema, load_service_schema, load_schema
-        SCHEMAS['media'] = load_media_schema(args.contract, False)
-        SCHEMAS['media2'] = load_media_schema(args.contract, True)
-        SCHEMAS['replay'] = load_service_schema(args.contract, 'wsdl/ver10/replay.wsdl')
-        FAULT_SCHEMA = load_schema(args.contract, resource_faults=True)
+        from contract import load_service_schema, load_schema
+        for service, path in (('media', 'ver10/media/wsdl/media.wsdl'), ('media2', 'ver20/media/wsdl/media.wsdl'),
+                              ('replay', 'ver10/replay.wsdl')):
+            SCHEMAS[service] = load_service_schema(args.contract, 'wsdl/' + path, '26.06')
+        FAULT_SCHEMA = load_schema(args.contract, resource_faults=True, release='26.06')
     for metadata, http, https in ((True, True, True), (False, True, True), (True, False, True), (True, True, False)):
         with tempfile.TemporaryDirectory(prefix='osrv-tunnel-') as directory:
             config = Path(directory) / 'configs'
@@ -258,7 +274,8 @@ def main():
                         for selector, port in (('rtsph', 8080), ('rtspsh', 8443)):
                             subprocess.run(['gst-launch-1.0', '-q', 'rtspsrc',
                                             f'location={selector}://127.0.0.1:{port}/Live&HighStream',
-                                            'tls-validation-flags=0', '!', 'application/x-rtp,media=video',
+                                            'tls-validation-flags=0', '!', 'application/x-rtp,media=video,encoding-name=JPEG',
+                                            '!', 'rtpjpegdepay', '!', 'jpegdec', '!', 'video/x-raw,width=640,height=320',
                                             '!', 'identity', 'eos-after=10', '!', 'fakesink', 'sync=false'],
                                            check=True, timeout=30)
                             print(f'PASS GStreamer rtspsrc {selector}')

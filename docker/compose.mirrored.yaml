@@ -2,6 +2,7 @@
 services:
   emulator:
     image: osrv-image:latest
+    pull_policy: build
     build:
       context: ..
       dockerfile: docker/Dockerfile

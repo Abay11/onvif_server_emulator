@@ -532,12 +532,17 @@
           const encoder = catalog.VideoEncoder.find((item) => item.token === profile.VideoEncoder);
           const legacy = catalog.VideoEncoderConfigurations.find((item) => item.token === profile.VideoEncoder);
           if (encoder && legacy) {
-            for (const [label, name] of [["Width", "Width"], ["Height", "Height"], ["Frame rate", "FrameRateLimit"], ["Bitrate (kbit/s)", "BitrateLimit"]]) {
-              const a = name.endsWith("Limit") ? encoder.RateControl : encoder.Resolution;
-              const b = name.endsWith("Limit") ? legacy.RateControl : legacy.Resolution;
+            const fields = [
+              ["Width", "Width", encoder.Resolution, legacy.Resolution, 8, 2040, 8],
+              ["Height", "Height", encoder.Resolution, legacy.Resolution, 8, 2040, 8],
+              ["Frame rate", "FrameRateLimit", encoder.RateControl, legacy.RateControl, 1, 120, 1],
+              ["JPEG quality", "Quality", encoder, legacy, 0, 10, "any"]
+            ];
+            for (const [label, name, current, other, min, max, step] of fields) {
               const wrap = node("label", label), number = node("input");
-              number.type = "number"; number.min = 1; number.step = 1; number.required = true; number.value = a[name];
-              number.addEventListener("input", () => { a[name] = b[name] = number.value; changed(); });
+              number.type = "number"; number.min = min; number.max = max; number.step = step;
+              number.required = true; number.value = current[name];
+              number.addEventListener("input", () => { current[name] = other[name] = number.value; changed(); });
               wrap.append(number); stream.append(wrap);
             }
           }

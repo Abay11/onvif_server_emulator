@@ -1,5 +1,6 @@
 #include "ArchiveReplay.h"
 #include "../utility/AudioSourceReader.h"
+#include "../utility/VideoEncoding.h"
 
 #include <gst/app/gstappsrc.h>
 #include <gst/rtsp/gstrtsprange.h>
@@ -17,6 +18,52 @@ constexpr std::uint64_t NtpEpoch = 2208988800ULL * GST_SECOND;
 using Nano = std::chrono::nanoseconds;
 using Time = RecordingArchive::Time;
 using Archive = std::shared_ptr<RecordingArchive>;
+
+constexpr const char* TimestampElements[] = {"archive_stamp", "archive_audio_stamp", "archive_metadata_stamp"};
+
+struct ReplayClock
+{
+	explicit ReplayClock(GstClockTime start) : offset(start) {}
+
+	std::atomic<GstClockTime> offset;
+	std::atomic<guint> sequence = 0;
+};
+
+using Clock = std::shared_ptr<ReplayClock>;
+
+void ConfigureReplayClock(GstRTSPMedia* media, GstClockTime initialOffset)
+{
+	auto clock = std::make_shared<ReplayClock>(initialOffset);
+	g_object_set_data_full(G_OBJECT(media), "onvif-archive-clock", new Clock(clock),
+			+[](gpointer data) { delete static_cast<Clock*>(data); });
+	auto* root = gst_rtsp_media_get_element(media);
+	for (const auto* name : TimestampElements)
+		if (auto* stamp = gst_bin_get_by_name_recurse_up(GST_BIN(root), name))
+		{
+			auto* sink = gst_element_get_static_pad(stamp, "sink");
+			gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+					+[](GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+						if (GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info)) == GST_EVENT_SEGMENT)
+						{
+							const auto& clock = **static_cast<Clock*>(data);
+							auto* timestamp = gst_pad_get_parent_element(pad);
+							g_object_set(timestamp, "cseq", clock.sequence.load(), nullptr);
+							gst_object_unref(timestamp);
+							// The element reads its ntp-offset property at startup. Inject the
+							// new absolute offset before the first packet of each seek segment.
+							auto* event = gst_event_new_custom(GST_EVENT_CUSTOM_DOWNSTREAM,
+									gst_structure_new("GstOnvifTimestamp", "ntp-offset", G_TYPE_UINT64,
+											clock.offset.load(), "discont", G_TYPE_BOOLEAN, TRUE, nullptr));
+							gst_pad_send_event(pad, event);
+						}
+						return GST_PAD_PROBE_OK;
+					},
+					new Clock(clock), +[](gpointer data) { delete static_cast<Clock*>(data); });
+			gst_object_unref(sink);
+			gst_object_unref(stamp);
+		}
+	gst_object_unref(root);
+}
 
 void ConfigureMetadata(GstRTSPMedia* media)
 {
@@ -97,15 +144,10 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 		const auto range = std::format("npt=0-{:.9f}", seconds);
 		gst_rtsp_message_remove_header(context->request, GST_RTSP_HDR_RANGE, -1);
 		gst_rtsp_message_add_header(context->request, GST_RTSP_HDR_RANGE, range.c_str());
-		auto* root = gst_rtsp_media_get_element(context->media);
-		const auto offset = std::chrono::duration_cast<Nano>(begin.time_since_epoch()).count() + NtpEpoch;
-		for (const auto* name : {"archive_stamp", "archive_audio_stamp", "archive_metadata_stamp"})
-			if (auto* stamp = gst_bin_get_by_name_recurse_up(GST_BIN(root), name))
-			{
-				g_object_set(stamp, "ntp-offset", static_cast<guint64>(offset), nullptr);
-				gst_object_unref(stamp);
-			}
-		gst_object_unref(root);
+		auto& clock = **static_cast<Clock*>(g_object_get_data(G_OBJECT(context->media), "onvif-archive-clock"));
+		clock.offset.store(std::chrono::duration_cast<Nano>(begin.time_since_epoch()).count() + NtpEpoch);
+		if (gst_rtsp_message_get_header(context->request, GST_RTSP_HDR_CSEQ, &value, 0) == GST_RTSP_OK)
+			clock.sequence.store(static_cast<guint>(g_ascii_strtoull(value, nullptr, 10) & 0xff));
 		return GST_RTSP_STS_OK;
 	}
 	return GST_RTSP_STS_INVALID_RANGE;
@@ -157,18 +199,13 @@ void archive_media_factory_class_init(ArchiveMediaFactoryClass* klass)
 
 GstRTSPMediaFactory* ArchiveFactory(const RecordingArchive::Entry& entry)
 {
-	const auto& video = entry.source.video;
-	auto profile = video.get<std::string>("Profile");
-	std::ranges::transform(profile, profile.begin(), [](unsigned char letter) { return std::tolower(letter); });
+	const auto video = utility::media::ReadJpegSettings(entry.source.video);
 	auto tracks = std::make_unique<std::vector<std::string>>();
 	tracks->push_back(std::format(
 			"videotestsrc ! video/x-raw,format=I420,width={},height={},framerate={}/1 ! timeoverlay ! "
-			"x264enc speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} ! video/x-h264,profile={} ! "
-			"h264parse config-interval=-1 ! rtph264pay pt=96 config-interval=-1 ! "
+			"jpegenc quality={} ! image/jpeg,sof-marker=0 ! rtpjpegpay pt=96 ! "
 			"rtponviftimestamp name=archive_stamp ntp-offset=0 drop-out-of-segment=false",
-			video.get<int>("Resolution.Width"), video.get<int>("Resolution.Height"),
-			static_cast<int>(video.get<double>("RateControl.FrameRateLimit")), video.get<int>("RateControl.BitrateLimit"),
-			video.get<int>("GovLength"), profile));
+			video.width, video.height, video.frameRate, utility::media::JpegQuality(video.quality)));
 	if (entry.source.audio)
 	{
 		const auto& audio = *entry.source.audio;
@@ -191,13 +228,17 @@ GstRTSPMediaFactory* ArchiveFactory(const RecordingArchive::Entry& entry)
 			G_OBJECT(factory), "onvif-archive-tracks", tracks.release(),
 			+[](gpointer data) { delete static_cast<std::vector<std::string>*>(data); });
 	gst_rtsp_media_factory_set_eos_shutdown(factory, TRUE);
+	using Identity = std::pair<std::string, GstClockTime>;
+	const auto start = std::chrono::duration_cast<Nano>(entry.intervals.front().start.time_since_epoch()).count();
 	g_signal_connect_data(
 			factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
-				g_object_set_data_full(G_OBJECT(media), "onvif-archive-recording", g_strdup(static_cast<const char*>(data)),
-															 g_free);
+				const auto& [token, offset] = *static_cast<const Identity*>(data);
+				g_object_set_data_full(G_OBJECT(media), "onvif-archive-recording", g_strdup(token.c_str()), g_free);
+				ConfigureReplayClock(media, offset);
 				ConfigureMetadata(media);
 			})),
-			g_strdup(entry.token.c_str()), +[](gpointer data, GClosure*) { g_free(data); }, G_CONNECT_DEFAULT);
+			new Identity(entry.token, start + NtpEpoch),
+			+[](gpointer data, GClosure*) { delete static_cast<Identity*>(data); }, G_CONNECT_DEFAULT);
 	return factory;
 }
 

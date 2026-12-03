@@ -53,7 +53,7 @@ are needed. `--network none` retains container loopback. The default internal
 RTSP port is 18554. Use `--port` to select another unused port.
 
 For manual inspection, run `server.py` in the same container/network namespace
-as the client. The two paths are `/metadata` (H.264 plus metadata) and
+as the client. The two paths are `/metadata` (JPEG plus metadata) and
 `/metadata-only` (metadata alone). Only loopback connections are accepted.
 
 To check the plugin in the smaller runtime image independently of the development

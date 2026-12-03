@@ -81,6 +81,10 @@ BOOST_AUTO_TEST_CASE(profiles_to_soap_func)
 	auto ve_config_result = result_profile_tree.get_child("tr2:Configurations.tr2:VideoEncoder");
 	BOOST_TEST(ve_config_result.get<std::string>("<xmlattr>.token") == "VideoEncoderToken0");
 	BOOST_TEST(ve_config_result.get<std::string>("tt:Name") == "VideoEncConfig0");
+	BOOST_TEST(ve_config_result.get<std::string>("tt:Encoding") == "JPEG");
+	BOOST_TEST(!ve_config_result.get_optional<int>("<xmlattr>.GovLength"));
+	BOOST_TEST(!ve_config_result.get_optional<std::string>("<xmlattr>.Profile"));
+	BOOST_TEST(!ve_config_result.get_child_optional("tt:RateControl"));
 
 	// Just make sure that the profile node also is in the result tree
 	ptree profile2_configs = configs_file.get_child("MediaProfiles").back().second;

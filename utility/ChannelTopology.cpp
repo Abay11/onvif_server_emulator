@@ -2,12 +2,12 @@
 #include "ConfigValidation.h"
 #include "ForwardAudio.h"
 #include "MediaProfilesManager.h"
+#include "VideoEncoding.h"
 
 #include <boost/property_tree/json_parser.hpp>
 #include <openssl/sha.h>
 
 #include <algorithm>
-#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -260,30 +260,10 @@ ChannelTopology::ChannelTopology(const Tree& document) : channels_(document.get_
 			const auto match = FindToken(legacy, token, "token");
 			if (match == legacy.end())
 				Invalid("VideoEncoderConfigurations", token);
-			const auto width = encoder.get<int>("Resolution.Width");
-			const auto height = encoder.get<int>("Resolution.Height");
-			const auto rate = encoder.get<double>("RateControl.FrameRateLimit");
-			const auto bitrate = encoder.get<int>("RateControl.BitrateLimit");
-			const auto gop = encoder.get<int>("GovLength");
-			const auto quality = encoder.get<double>("Quality");
-			const auto profile = encoder.get<std::string>("Profile");
-			if (encoder.get<std::string>("Encoding") != "H264" ||
-					(profile != "Baseline" && profile != "Main" && profile != "High") || width < 16 || height < 16 ||
-					width > 4096 || height > 4096 || width % 2 || height % 2 || rate < 1 || rate > 120 ||
-					std::floor(rate) != rate || bitrate < 1 || bitrate > 2048000 || gop < 1 || gop > 250 || quality < 0 ||
-					quality > 10)
-				Invalid("H264 settings", token);
 			const auto& other = match->second;
-			for (const auto* field : {"Name", "Encoding", "Resolution.Width", "Resolution.Height", "GuaranteedFrameRate"})
-				if (encoder.get<std::string>(field, "") != other.get<std::string>(field, ""))
-					Invalid("VideoEncoderConfigurations", token);
-			for (const auto* field : {"RateControl.FrameRateLimit", "RateControl.BitrateLimit", "Quality"})
-				if (encoder.get<double>(field, 0) != other.get<double>(field, 0))
-					Invalid("VideoEncoderConfigurations", token);
-			if (encoder.get<std::string>("Profile") != other.get<std::string>("H264.H264Profile") ||
-					encoder.get<int>("GovLength") != other.get<int>("H264.GovLength") ||
-					other.get<int>("RateControl.EncodingInterval") != 1)
-				Invalid("H264", token);
+			const auto settings = ReadJpegSettings(encoder);
+			if (settings != ReadJpegSettings(other) || encoder.get<std::string>("Name") != other.get<std::string>("Name"))
+				Invalid("VideoEncoderConfigurations (must match VideoEncoder JPEG settings)", token);
 		}
 		for (const auto& [unused, encoder] : catalog.get_child("VideoEncoderConfigurations"))
 		{

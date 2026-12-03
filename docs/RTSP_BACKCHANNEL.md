@@ -21,8 +21,7 @@ directory.
 
 In the client, use the profile URI returned by Media or Media2 `GetStreamUri`.
 The fixed `/Live&HighStream` and `/Live&LowStream` aliases are forward-only.
-When launching the root Compose file with a locally built image, set
-`ONVIF_IMAGE=osrv-image:latest`. The default Compose image is the published one.
+The [root Compose file](../compose.yaml) builds the emulator from the local checkout.
 
 ## Negotiation and ownership
 

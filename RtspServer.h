@@ -87,7 +87,8 @@ private:
 	std::unique_ptr<AudioBackchannels> backchannels_;
 	struct Profiles;
 	std::shared_ptr<Profiles> profiles_;
-	std::string high_pipeline_, low_pipeline_, audio_pipeline_, test_audio_pipeline_;
+	std::string high_pipeline_, low_pipeline_, audio_pipeline_;
+	bool file_sequence_ = false;
 	void InstallProfile(const std::string& path, std::string pipeline, std::string producer,
 											std::shared_ptr<const metadata::Settings> settings,
 										std::optional<AudioBackchannelSettings> backchannel = {},

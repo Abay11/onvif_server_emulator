@@ -38,7 +38,7 @@ The admin WebUI SHALL allow administrators to select a channel, edit its rules u
 
 Analytics notifications SHALL identify the originating channel through the applicable ONVIF source fields. RTSP metadata configured for a profile SHALL respect its source, analytics configuration and filters. Property synchronization SHALL preserve source identity for each reported property.
 
-#### Scenario: Share H.264 without mixing analytics
+#### Scenario: Keep analytics separate when profiles share JPEG video
 
 - **WHEN** two live profiles share encoded video and a detector on the first channel publishes an event and scene
 - **THEN** PullPoint identifies the first channel as the source and the second channel's metadata stream contains neither the first channel's event nor its scene

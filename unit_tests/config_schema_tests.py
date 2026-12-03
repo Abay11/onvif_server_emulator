@@ -160,8 +160,18 @@ class ConfigSchemaTests(unittest.TestCase):
         config = deepcopy(self.configs["media_profiles.config"])
         config["MediaProfiles"].append({"token": "new-profile", "fixed": "false", "Name": ""})
         self.check("media_profiles.config", config, True)
-        config["VideoEncoder"][0]["RateControl"]["BitrateLimit"] = "12oops"
-        self.check("media_profiles.config", config, False)
+        for catalog in ("VideoEncoder", "VideoEncoderConfigurations"):
+            for path, invalid in ((("Encoding",), "H264"), (("Resolution", "Height"), "1082"),
+                                  (("Resolution", "Width"), 2048), (("Resolution", "Width"), "1079"),
+                                  (("RateControl", "FrameRateLimit"), 121), (("Quality",), "10.1"),
+                                  (("RateControl", "BitrateLimit"), 1024)):
+                with self.subTest(catalog=catalog, path=path, invalid=invalid):
+                    candidate = deepcopy(config)
+                    target = candidate[catalog][0]
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = invalid
+                    self.check("media_profiles.config", candidate, False)
         config = deepcopy(self.configs["media_profiles.config"])
         config["VideoSource"][0]["Bounds"]["width"] = "-1280"
         self.check("media_profiles.config", config, False)

@@ -1,3 +1,4 @@
+#include "../utility/VideoEncoding.h"
 #include "../utility/StreamTransport.h"
 #include "metadata_handlers.h"
 #include "audio_backchannel_handlers.h"
@@ -36,12 +37,9 @@ static const std::string GetProfiles = "GetProfiles";
 static const std::string GetServiceCapabilities = "GetServiceCapabilities";
 static const std::string GetSnapshotUri = "GetSnapshotUri";
 static const std::string GetStreamUri = "GetStreamUri";
-static const std::string GetVideoEncoderConfigurationOptions = "GetVideoEncoderConfigurationOptions";
-static const std::string GetVideoEncoderConfigurations = "GetVideoEncoderConfigurations";
 static const std::string GetVideoSourceConfigurationOptions = "GetVideoSourceConfigurationOptions";
 static const std::string GetVideoSourceConfigurations = "GetVideoSourceConfigurations";
 static const std::string RemoveConfiguration = "RemoveConfiguration";
-static const std::string SetVideoEncoderConfiguration = "SetVideoEncoderConfiguration";
 static const std::string SetVideoSourceConfiguration = "SetVideoSourceConfiguration";
 
 static const std::string CONFIG_PROP_TOKEN{"token"};
@@ -259,148 +257,6 @@ public:
 
 		pt::ptree root_tree;
 		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-};
-
-struct GetVideoEncoderConfigurationsHandler : public OnvifRequestBase
-{
-	GetVideoEncoderConfigurationsHandler(const std::map<std::string, std::string>& xs,
-															 const std::shared_ptr<pt::ptree>& configs,
-															 const utility::media::MediaProfilesManager& manager)
-			: OnvifRequestBase(GetVideoEncoderConfigurations, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				manager_(manager)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree requestXml, result;
-		pt::xml_parser::read_xml(request->content, requestXml);
-		for (const auto& [_, config] : CompatibleConfigurations(manager_, requestXml, GetVideoEncoderConfigurations, "VideoEncoder"))
-		{
-			pt::ptree xml;
-			osrv::media2::util::fill_video_encoder(config, xml);
-			result.add_child("tr2:Configurations", xml);
-		}
-		auto envelope = utility::soap::getEnvelopeTree(ns_);
-		envelope.put_child("s:Body.tr2:GetVideoEncoderConfigurationsResponse", result);
-		pt::ptree root;
-		root.put_child("s:Envelope", envelope);
-		std::ostringstream xml;
-		pt::write_xml(xml, root);
-		utility::http::fillResponseWithHeaders(*response, xml.str());
-	}
-
-private:
-	const utility::media::MediaProfilesManager& manager_;
-};
-
-struct GetVideoEncoderConfigurationOptionsHandler : public OnvifRequestBase
-{
-private:
-	const std::shared_ptr<pt::ptree>& profiles_configs_;
-
-public:
-	GetVideoEncoderConfigurationOptionsHandler(const std::map<std::string, std::string>& xs,
-																						 const std::shared_ptr<pt::ptree>& configs,
-																						 const std::shared_ptr<pt::ptree>& profiles_configs)
-			: OnvifRequestBase(GetVideoEncoderConfigurationOptions, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				profiles_configs_(profiles_configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		// a request may contain specific config token or profile token,
-		// but for now, I no see reason somehow filter and process that additional conditions
-		// so just return "as is" from config files all encoding options
-
-		//// extract requested encoder configuration token
-		std::string configuration_token;
-		std::string profile_token;
-		{
-			auto request_str = request->content.string();
-			std::istringstream is(request_str);
-			pt::ptree xml_tree;
-			pt::xml_parser::read_xml(is, xml_tree);
-			configuration_token =
-					exns::find_hierarchy("Envelope.Body.GetVideoEncoderConfigurationOptions.ConfigurationToken", xml_tree);
-			profile_token = exns::find_hierarchy("Envelope.Body.GetVideoEncoderConfigurationOptions.ProfileToken", xml_tree);
-		}
-
-		if (!profile_token.empty())
-		{
-			const auto profiles_configs_list = profiles_configs_->get_child("MediaProfiles");
-
-			auto req_profile_config = std::find_if(profiles_configs_list.begin(), profiles_configs_list.end(),
-																						 [profile_token](const pt::ptree::value_type& it) {
-																							 return it.second.get<std::string>(CONFIG_PROP_TOKEN) == profile_token;
-																						 });
-
-			if (req_profile_config == profiles_configs_list.end())
-			{
-				throw std::runtime_error("Client error: Not found requeried profile token!");
-			}
-		}
-
-		const auto enc_config_options_list = profiles_configs_->get_child("VideoEncoderConfigurationOptions2");
-
-		pt::ptree response_node;
-		for (const auto& ec : enc_config_options_list)
-		{
-			pt::ptree option_node;
-
-			{ // GOV length
-				option_node.add("<xmlattr>.GovLengthRange", ec.second.get<std::string>("GovLengthRange"));
-			}
-
-			{ // FrameRatesSupported
-
-				std::vector<float> framerates;
-				auto fps_list = ec.second.get_child("FrameRatesSupported");
-				for (auto n : fps_list)
-				{
-					framerates.push_back(n.second.get_value<float>());
-				}
-				option_node.add("<xmlattr>.FrameRatesSupported", media2::util::to_value_list(framerates));
-			}
-
-			{ // ProfilesSupported
-
-				std::vector<std::string> profiles;
-				auto fps_list = ec.second.get_child("ProfilesSupported");
-				for (auto n : fps_list)
-				{
-					profiles.push_back(n.second.get_value<std::string>());
-				}
-				option_node.add("<xmlattr>.ProfilesSupported", media2::util::to_value_list(profiles));
-			}
-
-			option_node.add("<xmlattr>.GuaranteedFrameRateSupported", ec.second.get<bool>("GuaranteedFrameRateSupported"));
-
-			option_node.add("tt:Encoding ", ec.second.get<std::string>("Encoding"));
-
-			option_node.add("tt:QualityRange.tt:Min", ec.second.get<float>("QualityRange.Min"));
-			option_node.add("tt:QualityRange.tt:Max", ec.second.get<float>("QualityRange.Max"));
-
-			option_node.add("tt:ResolutionsAvailable.tt:Width", ec.second.get<float>("ResolutionsAvailable.Width"));
-			option_node.add("tt:ResolutionsAvailable.tt:Height", ec.second.get<float>("ResolutionsAvailable.Height"));
-
-			option_node.add("tt:BitrateRange.tt:Min", ec.second.get<int>("BitrateRange.Min"));
-			option_node.add("tt:BitrateRange.tt:Max", ec.second.get<int>("BitrateRange.Max"));
-
-			response_node.add_child("tr2:Options", option_node);
-		}
-
-		auto env_tree = utility::soap::getEnvelopeTree(ns_);
-		env_tree.put_child("s:Body.tr2:GetVideoEncoderConfigurationOptionsResponse", response_node);
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", env_tree);
 
 		std::ostringstream os;
 		pt::write_xml(os, root_tree);
@@ -746,37 +602,6 @@ public:
 	}
 };
 
-struct SetVideoEncoderConfigurationHandler : public OnvifRequestBase
-{
-private:
-public:
-	SetVideoEncoderConfigurationHandler(const std::map<std::string, std::string>& xs,
-																			const std::shared_ptr<pt::ptree>& configs)
-			: OnvifRequestBase(SetVideoEncoderConfiguration, auth::SECURITY_LEVELS::ACTUATE, xs, configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		pt::ptree request_xml;
-		std::istringstream is(request->content.string());
-		pt::xml_parser::read_xml(is, request_xml);
-
-		// TODO: add impmlementation
-
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-		envelope_tree.put("s:Body.tr2:SetVideoEncoderConfigurationResponse", "");
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-};
-
 struct SetVideoSourceConfigurationHandler : public OnvifRequestBase
 {
 private:
@@ -859,17 +684,10 @@ void profile_to_soap(const ptree& profile_config, const ptree& configs_file, ptr
 					CONFIGURATION_ENUMERATION[CONFIGURATION_TYPE::VIDEOENCODER], DEFAULT_EMPTY_STRING);
 			!ve_token.empty())
 	{
-		// TODO: use the same configuartion structure with Media1  --->get_child("VideoEncoderConfigurations2")
-		auto vs_configs_list = configs_file.get_child(CONFIGURATION_ENUMERATION[CONFIGURATION_TYPE::VIDEOENCODER]);
-		auto vs_config = std::ranges::find_if(vs_configs_list, [&ve_token](const pt::ptree::value_type& vs_obj) {
-			return vs_obj.second.get<std::string>(CONFIG_PROP_TOKEN) == ve_token;
-		});
-
-		if (vs_config == vs_configs_list.end())
-			throw std::runtime_error("Can't find VideoEncoderConfiguration with token '" + ve_token + "'");
-		pt::ptree videoencoder_configuration;
-		osrv::media2::util::fill_video_encoder(vs_config->second, videoencoder_configuration);
-		result.put_child("tr2:Configurations.tr2:VideoEncoder", videoencoder_configuration);
+		pt::ptree videoEncoder;
+		fill_video_encoder(profilesMgr.GetConfigByToken(ve_token, "VideoEncoder"), videoEncoder);
+		videoEncoder.put("tt:UseCount", profilesMgr.GetUseCount(ve_token, "VideoEncoder"));
+		result.put_child("tr2:Configurations.tr2:VideoEncoder", videoEncoder);
 	}
 
 	// Audio encoder
@@ -913,18 +731,14 @@ void profile_to_soap(const ptree& profile_config, const ptree& configs_file, ptr
 
 void fill_video_encoder(const pt::ptree& config_node, pt::ptree& videoencoder_node)
 {
-	videoencoder_node.add("<xmlattr>.token", config_node.get<std::string>(CONFIG_PROP_TOKEN));
-	videoencoder_node.add("tt:Name", config_node.get<std::string>("Name"));
-	videoencoder_node.add("tt:UseCount", config_node.get<int>("UseCount"));
-	videoencoder_node.add("<xmlattr>.GovLength", config_node.get<int>("GovLength"));
-	videoencoder_node.add("<xmlattr>.Profile", config_node.get<std::string>("Profile"));
-	videoencoder_node.add("<xmlattr>.GuaranteedFrameRate", config_node.get<bool>("GuaranteedFrameRate"));
-	videoencoder_node.add("tt:Encoding", config_node.get<std::string>("Encoding"));
-	videoencoder_node.add("tt:Resolution.tt:Width", config_node.get<int>("Resolution.Width"));
-	videoencoder_node.add("tt:Resolution.tt:Height", config_node.get<int>("Resolution.Height"));
-	videoencoder_node.add("tt:Quality", config_node.get<float>("Quality"));
-	videoencoder_node.add("tt:RateControl.tt:FrameRateLimit", config_node.get<float>("RateControl.FrameRateLimit"));
-	videoencoder_node.add("tt:RateControl.tt:BitrateLimit", config_node.get<int>("RateControl.BitrateLimit"));
+	const auto video = utility::media::ReadJpegSettings(config_node);
+	videoencoder_node.put("<xmlattr>.token", config_node.get<std::string>(CONFIG_PROP_TOKEN));
+	videoencoder_node.put("tt:Name", config_node.get<std::string>("Name"));
+	videoencoder_node.put("tt:UseCount", config_node.get<int>("UseCount"));
+	videoencoder_node.put("tt:Encoding", utility::media::VideoEncoding);
+	videoencoder_node.put("tt:Resolution.tt:Width", video.width);
+	videoencoder_node.put("tt:Resolution.tt:Height", video.height);
+	videoencoder_node.put("tt:Quality", video.quality);
 }
 } // namespace util
 } // namespace media2
@@ -1013,18 +827,13 @@ Media2Service::Media2Service(const std::string& service_uri, const std::string& 
 			xml_namespaces_, configs_ptree_, srv->ProfilesConfig(), *srv));
 	requestHandlers_.push_back(std::make_shared<media2::GetSnapshotUriHandler>(
 			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), *srv->GetServerConfigs()));
-	requestHandlers_.push_back(std::make_shared<media2::GetVideoEncoderConfigurationOptionsHandler>(
-			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
-	requestHandlers_.push_back(std::make_shared<media2::GetVideoEncoderConfigurationsHandler>(
-			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
+	media::AddVideoEncoderHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), true);
 	requestHandlers_.push_back(std::make_shared<media2::GetVideoSourceConfigurationOptionsHandler>(
 			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
 	requestHandlers_.push_back(std::make_shared<media2::GetVideoSourceConfigurationsHandler>(
 			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
 	requestHandlers_.push_back(std::make_shared<media2::RemoveConfigurationHandler>(xml_namespaces_, configs_ptree_,
 																																									srv->MediaProfilesManager()));
-	requestHandlers_.push_back(
-			std::make_shared<media2::SetVideoEncoderConfigurationHandler>(xml_namespaces_, configs_ptree_));
 	requestHandlers_.push_back(
 			std::make_shared<media2::SetVideoSourceConfigurationHandler>(xml_namespaces_, configs_ptree_));
 }

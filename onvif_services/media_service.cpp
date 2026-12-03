@@ -1,3 +1,4 @@
+#include "../utility/VideoEncoding.h"
 #include "../utility/StreamTransport.h"
 #include "metadata_handlers.h"
 #include "audio_backchannel_handlers.h"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <format>
+#include <set>
 #include <glib.h>
 
 namespace pt = boost::property_tree;
@@ -93,6 +95,26 @@ struct ProfileElement
 	}
 };
 
+ProfileElement Operation(const pt::ptree& document, std::string_view name, std::string_view uri)
+{
+	constexpr std::string_view soap = "http://www.w3.org/2003/05/soap-envelope";
+	const auto roots = ProfileElement{document, {}, {}, {}}.Children();
+	if (roots.size() != 1)
+		throw well_formed();
+	roots.front().Require("Envelope", soap);
+	for (const auto& body : roots.front().Children())
+		if (body.name == "Body")
+		{
+			body.Require("Body", soap);
+			const auto operations = body.Children();
+			if (operations.size() != 1)
+				throw well_formed();
+			operations.front().Require(name, uri);
+			return operations.front();
+		}
+	throw well_formed();
+}
+
 struct ProfileLifecycleHandler : OnvifRequestBase
 {
 	ProfileLifecycleHandler(const std::string& operation, const std::map<std::string, std::string>& ns,
@@ -106,7 +128,7 @@ struct ProfileLifecycleHandler : OnvifRequestBase
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
 	{
 		const auto document = exns::to_ptree(request->content.string());
-		auto fields = Operation(document).Children();
+		auto fields = Operation(document, name(), uri_).Children();
 		if (fields.empty())
 			throw well_formed();
 
@@ -130,25 +152,6 @@ struct ProfileLifecycleHandler : OnvifRequestBase
 	}
 
 private:
-	ProfileElement Operation(const pt::ptree& document) const
-	{
-		constexpr std::string_view soap = "http://www.w3.org/2003/05/soap-envelope";
-		const auto roots = ProfileElement{document, {}, {}, {}}.Children();
-		if (roots.size() != 1)
-			throw well_formed();
-		roots.front().Require("Envelope", soap);
-		for (const auto& body : roots.front().Children())
-			if (body.name == "Body")
-			{
-				body.Require("Body", soap);
-				const auto operations = body.Children();
-				if (operations.size() != 1)
-					throw well_formed();
-				operations.front().Require(name(), uri_);
-				return operations.front();
-			}
-		throw well_formed();
-	}
 
 	pt::ptree Create(const std::vector<ProfileElement>& fields) const
 	{
@@ -218,6 +221,301 @@ void AddProfileLifecycleHandlers(std::vector<HandlerSP>& handlers, const std::ma
 {
 	for (const auto* operation : {"CreateProfile", "DeleteProfile"})
 		handlers.push_back(std::make_shared<ProfileLifecycleHandler>(operation, ns, configs, manager, media2));
+}
+
+namespace
+{
+constexpr auto VideoCatalog = "VideoEncoder";
+constexpr auto VideoOptionsOperation = "GetVideoEncoderConfigurationOptions";
+constexpr auto VideoSetOperation = "SetVideoEncoderConfiguration";
+constexpr auto TypesNamespace = "http://www.onvif.org/ver10/schema";
+
+pt::ptree VideoEncoderXml(const utility::media::MediaProfilesManager& manager, const std::string& token, bool media2)
+{
+	const auto& config = manager.GetConfigByToken(token, media2 ? VideoCatalog : "VideoEncoderConfigurations");
+	pt::ptree xml;
+	osrv::media2::util::fill_video_encoder(config, xml);
+	xml.put("tt:UseCount", manager.GetUseCount(token, VideoCatalog));
+	if (!media2)
+	{
+		const auto type = config.get<std::string>("Multicast.Address.Type");
+		xml.put("tt:Multicast.tt:Address.tt:Type", type);
+		const std::string address = type == "IPv6" ? "IPv6Address" : "IPv4Address";
+		xml.put("tt:Multicast.tt:Address.tt:" + address, config.get<std::string>("Multicast.Address." + address));
+		xml.put("tt:Multicast.tt:Port", config.get<int>("Multicast.Port"));
+		xml.put("tt:Multicast.tt:TTL", config.get<int>("Multicast.TTL"));
+		xml.put("tt:Multicast.tt:AutoStart", config.get<bool>("Multicast.AutoStart"));
+		xml.put("tt:SessionTimeout", config.get<std::string>("SessionTimeout"));
+	}
+	return xml;
+}
+
+void PutRange(pt::ptree& xml, const std::string& path, auto min, auto max)
+{
+	xml.put(path + ".tt:Min", min);
+	xml.put(path + ".tt:Max", max);
+}
+
+struct VideoFault
+{
+	const char* detail;
+};
+
+constexpr VideoFault ConfigModify{"ConfigModify"};
+constexpr VideoFault VideoIncompatible{"IncompatibleConfiguration"};
+
+bool SameVideoSetting(const ProfileElement& field, const pt::ptree& expected)
+{
+	if (field.uri != TypesNamespace)
+		return false;
+	if (const auto attributes = field.xml.get_child_optional("<xmlattr>"))
+		for (const auto& [key, _] : *attributes)
+			if (key != "xmlns" && !key.starts_with("xmlns:"))
+				return false;
+
+	const auto fields = field.Children();
+	if (fields.size() != expected.size())
+		return false;
+	if (!fields.empty())
+		return std::ranges::equal(fields, expected, [](const auto& actual, const auto& value) {
+			return "tt:" + actual.name == value.first && SameVideoSetting(actual, value.second);
+		});
+	if (field.name == "AutoStart")
+		return field.xml.get_value_optional<bool>() == expected.get_value_optional<bool>();
+	if (field.name == "Quality")
+		return field.xml.get_value_optional<float>() == expected.get_value_optional<float>();
+	if (field.name == "UseCount" || field.name == "Width" || field.name == "Height" ||
+			field.name == "Port" || field.name == "TTL" || field.name == "EncodingInterval" || field.name == "BitrateLimit")
+		return field.xml.get_value_optional<int>() == expected.get_value_optional<int>();
+	if (field.name == "FrameRateLimit")
+		return field.xml.get_value_optional<double>() == expected.get_value_optional<double>();
+	return field.xml.data() == expected.data();
+}
+
+struct VideoEncoderHandler : OnvifRequestBase
+{
+	VideoEncoderHandler(const std::string& operation, const std::map<std::string, std::string>& ns,
+			const std::shared_ptr<pt::ptree>& config, const utility::media::MediaProfilesManager& manager, bool media2)
+		: OnvifRequestBase(operation, operation == VideoSetOperation ? auth::SECURITY_LEVELS::ACTUATE :
+				auth::SECURITY_LEVELS::READ_MEDIA, ns, config),
+			manager_(manager), media2_(media2), prefix_(media2 ? "tr2:" : "trt:"),
+			uri_(media2 ? SERVICE_URI::MEDIA2 : SERVICE_URI::MEDIA)
+	{
+	}
+
+	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
+	{
+		const auto document = exns::to_ptree(request->content.string());
+		const auto fields = Operation(document, name(), uri_).Children();
+		auto envelope = utility::soap::getEnvelopeTree(ns_);
+		auto writer = utility::http::NoErrorDefaultWriter;
+		try
+		{
+			pt::ptree result;
+			if (name() == VideoSetOperation)
+				CheckUpdate(fields);
+			else
+				result = Read(fields);
+			envelope.add_child("s:Body." + prefix_ + name() + "Response", result);
+		}
+		catch (const VideoFault& fault)
+		{
+			envelope.put("<xmlattr>.xmlns:ter", "http://www.onvif.org/ver10/error");
+			envelope.put("s:Body.s:Fault.s:Code.s:Value", "s:Sender");
+			envelope.put("s:Body.s:Fault.s:Code.s:Subcode.s:Value", "ter:InvalidArgVal");
+			envelope.put("s:Body.s:Fault.s:Code.s:Subcode.s:Subcode.s:Value", std::string("ter:") + fault.detail);
+			envelope.put("s:Body.s:Fault.s:Reason.s:Text", fault.detail);
+			envelope.put("s:Body.s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
+			writer = utility::http::ClientErrorDefaultWriter;
+		}
+		pt::ptree root;
+		root.add_child("s:Envelope", envelope);
+		std::ostringstream xml;
+		pt::write_xml(xml, root);
+		utility::http::fillResponseWithHeaders(*response, xml.str(), writer);
+	}
+
+private:
+	pt::ptree Read(const std::vector<ProfileElement>& fields) const
+	{
+		const bool options = name() == VideoOptionsOperation;
+		const bool singular = name() == "GetVideoEncoderConfiguration";
+		const bool compatible = name() == "GetCompatibleVideoEncoderConfigurations";
+		const pt::ptree* profile = nullptr;
+		std::optional<std::string> token;
+		bool profileSeen = false;
+		for (const auto& field : fields)
+		{
+			if ((media2_ || options || compatible) && field.name == "ProfileToken" && !profileSeen)
+			{
+				field.Require("ProfileToken", uri_);
+				profile = &manager_.GetProfileByToken(field.Text());
+				profileSeen = true;
+			}
+			else if ((media2_ || options || singular) && !token && !profileSeen)
+			{
+				field.Require("ConfigurationToken", uri_);
+				token = field.Text();
+			}
+			else
+				throw well_formed();
+		}
+		if ((singular && !token) || (compatible && !profile))
+			throw well_formed();
+
+		std::vector<const pt::ptree*> selected;
+		if (token)
+		{
+			const auto& config = manager_.GetConfigByToken(*token, VideoCatalog);
+			if (profile && !manager_.Compatible(*profile, VideoCatalog, *token))
+			{
+				if (media2_ && options)
+					throw VideoIncompatible;
+				throw no_config();
+			}
+			selected.push_back(&config);
+		}
+		else
+		{
+			const auto attached = profile && options ? profile->get<std::string>(VideoCatalog, "") : "";
+			for (const auto& [_, config] : manager_.ReaderWriter()->ConfigsTree().get_child(VideoCatalog))
+			{
+				const auto candidate = config.get<std::string>("token");
+				if ((!profile || manager_.Compatible(*profile, VideoCatalog, candidate)) &&
+						(attached.empty() || attached == candidate))
+					selected.push_back(&config);
+			}
+		}
+
+		if (options)
+			return Options(selected);
+		pt::ptree result;
+		for (const auto* config : selected)
+			result.add_child(prefix_ + (singular ? "Configuration" : "Configurations"),
+					VideoEncoderXml(manager_, config->get<std::string>("token"), media2_));
+		return result;
+	}
+
+	pt::ptree Options(const std::vector<const pt::ptree*>& selected) const
+	{
+		if (selected.empty())
+			throw no_config();
+		pt::ptree result;
+		std::vector<utility::media::JpegSettings> settings;
+		for (const auto* config : selected)
+		{
+			const auto current = utility::media::ReadJpegSettings(*config);
+			if (std::ranges::find(settings, current) == settings.end())
+				settings.push_back(current);
+		}
+		if (media2_)
+		{
+			for (const auto& video : settings)
+			{
+				auto& option = result.add_child("tr2:Options", {});
+				option.put("<xmlattr>.FrameRatesSupported", video.frameRate);
+				option.put("tt:Encoding", utility::media::VideoEncoding);
+				PutRange(option, "tt:QualityRange", video.quality, video.quality);
+				option.put("tt:ResolutionsAvailable.tt:Width", video.width);
+				option.put("tt:ResolutionsAvailable.tt:Height", video.height);
+				// Media2 requires this range even when there is no selectable bitrate.
+				PutRange(option, "tt:BitrateRange", 0, 0);
+			}
+			return result;
+		}
+		auto& option = result.add_child("trt:Options", {});
+		const auto [lowQuality, highQuality] = std::ranges::minmax_element(settings, {},
+				&utility::media::JpegSettings::quality);
+		PutRange(option, "tt:QualityRange", static_cast<int>(std::lround(lowQuality->quality)),
+				static_cast<int>(std::lround(highQuality->quality)));
+		auto& jpeg = option.add_child("tt:JPEG", {});
+		std::set<std::pair<int, int>> dimensions;
+		for (const auto& video : settings)
+			if (dimensions.emplace(video.width, video.height).second)
+			{
+				auto& resolution = jpeg.add_child("tt:ResolutionsAvailable", {});
+				resolution.put("tt:Width", video.width);
+				resolution.put("tt:Height", video.height);
+			}
+		const auto [lowRate, highRate] = std::ranges::minmax_element(settings, {}, &utility::media::JpegSettings::frameRate);
+		PutRange(jpeg, "tt:FrameRateRange", lowRate->frameRate, highRate->frameRate);
+		PutRange(jpeg, "tt:EncodingIntervalRange", 1, 1);
+		return result;
+	}
+
+	void CheckUpdate(const std::vector<ProfileElement>& fields) const
+	{
+		if (fields.size() != (media2_ ? 1u : 2u))
+			throw well_formed();
+		const auto& configuration = fields.front();
+		configuration.Require("Configuration", uri_);
+		if (!media2_)
+		{
+			fields[1].Require("ForcePersistence", uri_);
+			if (!fields[1].Children().empty() || !fields[1].xml.get_value_optional<bool>())
+				throw well_formed();
+		}
+		const auto token = configuration.xml.get("<xmlattr>.token", std::string{});
+		const auto& config = manager_.GetConfigByToken(token, VideoCatalog);
+		const auto settings = utility::media::ReadJpegSettings(config);
+		auto expected = VideoEncoderXml(manager_, token, media2_);
+		expected.erase("<xmlattr>");
+		if (const auto attributes = configuration.xml.get_child_optional("<xmlattr>"))
+			for (const auto& [key, _] : *attributes)
+				if (key != "token" && key != "xmlns" && !key.starts_with("xmlns:"))
+					throw ConfigModify;
+
+		const auto children = configuration.Children();
+		auto next = expected.begin();
+		bool rateSeen = false;
+		for (const auto& child : children)
+		{
+			if (child.name == "RateControl" && !rateSeen && next != expected.end() &&
+					next->first == (media2_ ? "tt:Quality" : "tt:Multicast"))
+			{
+				pt::ptree rate;
+				rate.put("tt:FrameRateLimit", settings.frameRate);
+				if (!media2_)
+					rate.put("tt:EncodingInterval", 1);
+				rate.put("tt:BitrateLimit", 0);
+				if (SameVideoSetting(child, rate))
+				{
+					rateSeen = true;
+					continue;
+				}
+			}
+			if (next == expected.end() || next->first != "tt:" + child.name)
+				throw ConfigModify;
+			if (!SameVideoSetting(child, next->second))
+			{
+				if (media2_ || child.name != "Quality")
+					throw ConfigModify;
+				// Media represents its advertised quality range as integers.
+				pt::ptree advertisedQuality;
+				advertisedQuality.put_value(std::lround(settings.quality));
+				if (!SameVideoSetting(child, advertisedQuality))
+					throw ConfigModify;
+			}
+			++next;
+		}
+		if (next != expected.end())
+			throw ConfigModify;
+	}
+
+	const utility::media::MediaProfilesManager& manager_;
+	bool media2_;
+	std::string prefix_, uri_;
+};
+} // namespace
+
+void AddVideoEncoderHandlers(std::vector<HandlerSP>& handlers, const std::map<std::string, std::string>& ns,
+		const std::shared_ptr<pt::ptree>& config, const utility::media::MediaProfilesManager& manager, bool media2)
+{
+	for (const auto* operation : {"GetVideoEncoderConfigurations", VideoOptionsOperation, VideoSetOperation})
+		handlers.push_back(std::make_shared<VideoEncoderHandler>(operation, ns, config, manager, media2));
+	if (!media2)
+		for (const auto* operation : {"GetVideoEncoderConfiguration", "GetCompatibleVideoEncoderConfigurations"})
+			handlers.push_back(std::make_shared<VideoEncoderHandler>(operation, ns, config, manager, false));
 }
 
 struct GetServiceCapabilitiesHandler : OnvifRequestBase
@@ -760,10 +1058,10 @@ MediaService::MediaService(const std::string& service_uri, const std::string& se
 	{
 		add(std::string("Add") + element + "Configuration", Level::ACTUATE, type, element);
 		add(std::string("Remove") + element + "Configuration", Level::ACTUATE, type, element);
-		if (std::string_view(type) != "PTZ")
+		if (std::string_view(type) != "PTZ" && std::string_view(type) != "VideoEncoder")
 			add(std::string("GetCompatible") + element + "Configurations", Level::READ_MEDIA, type, element);
 	}
-	add("GetVideoEncoderConfigurations", Level::READ_MEDIA, "VideoEncoder", "VideoEncoder");
+	media::AddVideoEncoderHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, manager, false);
 	AddMetadataHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, srv, false);
 	AddAudioConfigurationHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, manager, false);
 	requestHandlers_.push_back(
@@ -827,74 +1125,8 @@ void fill_soap_media_profile(const pt::ptree& profileConfigs, pt::ptree& profile
 		}
 	}
 
-	// VideoEncoder
-	{
-		auto ve_configs_list = profiles_cfg.get_child("VideoEncoderConfigurations", emptyIfNoNode);
-		std::string ve_token = profileConfigs.get<std::string>("VideoEncoder", "");
-		auto ve_config = std::ranges::find_if(ve_configs_list, [&ve_token](const pt::ptree::value_type& ve_obj) {
-			return ve_obj.second.get<std::string>("token") == ve_token;
-		});
-
-		if (ve_config != ve_configs_list.end())
-		{
-			profileOutNode.put("tt:VideoEncoderConfiguration.<xmlattr>.token", ve_config->second.get<std::string>("token"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.<xmlattr>.GuaranteedFrameRate",
-												 ve_config->second.get<std::string>("GuaranteedFrameRate"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Name", ve_config->second.get<std::string>("Name"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:UseCount", ve_config->second.get<std::string>("UseCount"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Encoding", ve_config->second.get<std::string>("Encoding"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Resolution.tt:Width",
-												 ve_config->second.get<std::string>("Resolution.Width"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Resolution.tt:Height",
-												 ve_config->second.get<std::string>("Resolution.Height"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Quality", ve_config->second.get<std::string>("Quality"));
-
-			// ratecontrol is optional
-			if (auto ratecontrol_config_it = ve_config->second.find("RateControl");
-					ratecontrol_config_it != ve_config->second.not_found())
-			{
-				profileOutNode.put("tt:VideoEncoderConfiguration.tt:RateControl.tt:FrameRateLimit",
-													 ratecontrol_config_it->second.get<std::string>("FrameRateLimit"));
-				profileOutNode.put("tt:VideoEncoderConfiguration.tt:RateControl.tt:EncodingInterval",
-													 ratecontrol_config_it->second.get<std::string>("EncodingInterval"));
-				profileOutNode.put("tt:VideoEncoderConfiguration.tt:RateControl.tt:BitrateLimit",
-													 ratecontrol_config_it->second.get<std::string>("BitrateLimit"));
-			}
-
-			const auto& codec = ve_config->second.get<std::string>("Encoding");
-			if ("H264" == codec)
-			{
-				// codecs info is optional
-				auto h264_config_it = ve_config->second.find("H264");
-				if (h264_config_it != ve_config->second.not_found())
-				{
-					profileOutNode.put("tt:VideoEncoderConfiguration.tt:H264.tt:GovLength",
-														 h264_config_it->second.get<std::string>("GovLength"));
-					profileOutNode.put("tt:VideoEncoderConfiguration.tt:H264.tt:H264Profile",
-														 h264_config_it->second.get<std::string>("H264Profile"));
-				}
-			}
-			else if ("MPEG4" == codec)
-			{
-				// TODO
-			}
-
-			// Multicast
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Multicast.tt:Address.tt:Type",
-												 ve_config->second.get<std::string>("Multicast.Address.Type"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Multicast.tt:Address.tt:IPv4Address",
-												 ve_config->second.get<std::string>("Multicast.Address.IPv4Address"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Multicast.tt:Port",
-												 ve_config->second.get<std::string>("Multicast.Port"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Multicast.tt:TTL",
-												 ve_config->second.get<std::string>("Multicast.TTL"));
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:Multicast.tt:AutoStart",
-												 ve_config->second.get<std::string>("Multicast.AutoStart"));
-
-			profileOutNode.put("tt:VideoEncoderConfiguration.tt:SessionTimeout",
-												 ve_config->second.get<std::string>("SessionTimeout"));
-		}
-	}
+	if (const auto token = profileConfigs.get<std::string>("VideoEncoder", ""); !token.empty())
+		profileOutNode.put_child("tt:VideoEncoderConfiguration", osrv::media::VideoEncoderXml(media, token, false));
 
 	// audio encoder
 	{

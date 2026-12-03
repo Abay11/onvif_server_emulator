@@ -26,6 +26,12 @@ includes `common.xsd` and imports `humanface.xsd` and `humanbody.xsd` from
 `wsdl/ver20/analytics/`, which also contains `rules.xsd`. Resolve the external
 SOAP, XML MIME, XOP and WS-Notification imports when loading the schemas.
 
+Prepare a local cache for the validation scripts from the checkout.
+
+```bash
+python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to/contract
+```
+
 ## Operation checks
 
 - Media 24.12 §5.2 and Media2 26.06 §5.1 define the profile lifecycle.
@@ -107,3 +113,28 @@ SOAP, XML MIME, XOP and WS-Notification imports when loading the schemas.
   `RecordingToken`, with `NoRecording` for unknown archive identities and
   `InvalidStreamSetup` for unsupported transport selections. Search and replay
   use `READ_MEDIA` for these operations.
+
+## JPEG encoder operations
+
+Media 24.12 §5.6.2 and Media2 26.06 §5.2 define the encoder operations.
+Both encoder catalogs describe the same JPEG resolution, frame rate and
+quality. Media uses `tt:JPEG` options with a frame-rate and encoding-interval
+range. Media2 uses JPEG option rows with the supported frame rate and its
+required bitrate range. The emulator uses a zero-to-zero bitrate range to
+represent the absence of a selectable bitrate and omits the optional
+rate-control block from encoder reads. Generic Media options summarize the
+configured resolutions and ranges. Clients can query a specific encoder for
+its exact tuple.
+
+The emulator configures video through Channels administration and applies
+changes after restart. An authorized SOAP setter can reapply the effective
+configuration. Attempts to change it return `InvalidArgVal/ConfigModify`.
+An unknown token returns `NoProfile` or `NoConfig` as applicable. Media2
+options return `InvalidArgVal/IncompatibleConfiguration` for a profile and
+encoder owned by different channels. Both services require `READ_MEDIA`
+for options and `ACTUATE` for setters.
+
+Streaming 26.06 and RFC 2435 describe JPEG payloading. Clients need baseline
+JPEG over RTP for live video and replay. Device GetScopes and WS-Discovery
+omit the `Profile/Streaming` scope reserved for Profile S. Transport capability
+flags describe the supported RTP and RTSP transports. [ONVIF Profile S v1.3, §9](https://www.onvif.org/wp-content/uploads/2019/12/ONVIF_Profile_-S_Specification_v1-3.pdf)

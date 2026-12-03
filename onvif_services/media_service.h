@@ -32,6 +32,10 @@ void AddProfileLifecycleHandlers(std::vector<HandlerSP>& handlers, const std::ma
 		const std::shared_ptr<boost::property_tree::ptree>& configs,
 		const utility::media::MediaProfilesManager& manager, bool media2);
 
+void AddVideoEncoderHandlers(std::vector<HandlerSP>& handlers, const std::map<std::string, std::string>& ns,
+		const std::shared_ptr<boost::property_tree::ptree>& config,
+		const utility::media::MediaProfilesManager& manager, bool media2);
+
 namespace util
 {
 std::string generate_rtsp_url(const ServerConfigs& server_configs,

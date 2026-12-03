@@ -3,7 +3,6 @@
 
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
-#include <gst/video/video-event.h>
 
 #include <map>
 #include <mutex>
@@ -60,11 +59,6 @@ public:
 			Remove(source);
 			throw std::runtime_error("Unable to start video producer");
 		}
-		auto* encoder = gst_bin_get_by_name(GST_BIN(pipeline_), "shared_encoder");
-		auto* pad = gst_element_get_static_pad(encoder, "src");
-		gst_pad_send_event(pad, gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0));
-		gst_object_unref(pad);
-		gst_object_unref(encoder);
 	}
 
 	void Remove(GstAppSrc* source)
@@ -77,7 +71,7 @@ private:
 	struct Cursor
 	{
 		GstClockTime start = GST_CLOCK_TIME_NONE;
-		bool needKey = true;
+		bool discontinuity = true;
 	};
 
 	void Publish(GstSample* sample)
@@ -86,19 +80,14 @@ private:
 		const auto time = GST_BUFFER_PTS(input);
 		if (!GST_CLOCK_TIME_IS_VALID(time))
 			return;
-		const bool key = !GST_BUFFER_FLAG_IS_SET(input, GST_BUFFER_FLAG_DELTA_UNIT);
 		std::lock_guard lock(mutex_);
 		for (auto& [source, cursor] : consumers_)
 		{
 			if (gst_app_src_get_current_level_buffers(source) >= 8)
 			{
-				cursor.needKey = true;
+				cursor.discontinuity = true;
 				continue;
 			}
-			if (cursor.needKey && !key)
-				continue;
-
-			const bool discontinuity = cursor.needKey;
 			if (!GST_CLOCK_TIME_IS_VALID(cursor.start))
 				cursor.start = time;
 			if (time < cursor.start)
@@ -109,12 +98,12 @@ private:
 			GST_BUFFER_DTS(output) = GST_BUFFER_DTS_IS_VALID(input) && GST_BUFFER_DTS(input) >= cursor.start
 																	 ? GST_BUFFER_DTS(input) - cursor.start
 																	 : GST_CLOCK_TIME_NONE;
-			if (discontinuity)
+			if (cursor.discontinuity)
 			{
 				gst_app_src_set_caps(source, gst_sample_get_caps(sample));
 				GST_BUFFER_FLAG_SET(output, GST_BUFFER_FLAG_DISCONT);
 			}
-			cursor.needKey = gst_app_src_push_buffer(source, output) != GST_FLOW_OK;
+			cursor.discontinuity = gst_app_src_push_buffer(source, output) != GST_FLOW_OK;
 		}
 	}
 

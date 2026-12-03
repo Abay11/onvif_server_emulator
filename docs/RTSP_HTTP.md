@@ -91,11 +91,9 @@ disabled. It checks HTTP/HTTPS simultaneously, each listener alone, metadata
 on/off, Media/Media2 URI selection, unsupported transport faults, fragmented and
 open-ended POST, and video/audio/metadata RTP reception. `--gstreamer` also
 checks a native rtspsrc receiver. `--contract /contract` validates requests,
-responses and SOAP faults against the existing pinned ONVIF 24.12 schema cache
-(prepared as described in [the metadata experiment](../experiments/rtsp_metadata/README.md#pinned-contract)).
-The transport types used here are unchanged between that cache and the referenced
-service versions. The optional network smoke also
-checks ordinary TCP/UDP streaming and discovery. Windows/WSL networking and VMS
+responses and SOAP faults against the pinned ONVIF 26.06 schema cache
+(see [protocol references](NVR_PROTOCOL.md) for the cache command).
+The optional network smoke also checks ordinary TCP/UDP streaming and discovery. Windows/WSL networking and VMS
 acceptance still require the actual deployment checks in [WSL2.md](WSL2.md).
 
 ## Contract references

@@ -35,8 +35,8 @@ def notification(sequence):
 class Factory(GstRtspServer.RTSPMediaFactory):
     def __init__(self, with_video):
         super().__init__()
-        video = ("videotestsrc is-live=true ! video/x-raw,width=160,height=120,framerate=5/1 "
-                 "! x264enc tune=zerolatency speed-preset=ultrafast ! rtph264pay name=pay0 pt=96 "
+        video = ("videotestsrc is-live=true ! video/x-raw,format=I420,width=160,height=120,framerate=5/1 "
+                 "! jpegenc ! rtpjpegpay name=pay0 pt=96 "
                  if with_video else "")
         index = 1 if with_video else 0
         self.set_launch(f'( {video} appsrc name=metadata_src is-live=true format=time '
@@ -88,7 +88,7 @@ def main():
     parser.add_argument("--port", default="18554")
     args = parser.parse_args()
     Gst.init(None)
-    for plugin in ("appsrc", "rtponvifmetadatapay", "x264enc"):
+    for plugin in ("appsrc", "rtponvifmetadatapay", "jpegenc", "rtpjpegpay"):
         if not Gst.ElementFactory.find(plugin):
             raise SystemExit(f"Missing GStreamer element: {plugin}")
     server = GstRtspServer.RTSPServer()

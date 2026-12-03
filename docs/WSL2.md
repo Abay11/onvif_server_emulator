@@ -71,47 +71,10 @@ server is not this profile. Remove stale `DOCKER_HOST`/`DOCKER_CONTEXT` override
 if they select another daemon. Merely running `docker` from a WSL terminal does
 not establish which daemon runs the container.
 
-## 3. Download and run
+## 3. Build and run locally
 
-Run these commands in WSL after completing the networking and Docker Engine setup:
-
-```bash
-docker pull ghcr.io/abay11/onvif_server_emulator:latest
-docker run -d --init --network host \
-  -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
-  -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
-  --name onvif-emulator \
-  ghcr.io/abay11/onvif_server_emulator:latest
-docker logs -f onvif-emulator
-```
-
-Replace both IPv4 values with the mirrored LAN IPv4 checked in step 1. The public
-image includes the default configuration and requires no registry login, source
-checkout or compiler. The release workflow currently publishes `linux/amd64`;
-Windows on ARM is not a validated deployment profile.
-
-Alternatively, download the root [compose.yaml](../compose.yaml) into a local WSL
-directory and follow [the published-image Compose commands](../README.md#docker-compose).
-It pulls the image without building it. See
-[updates and rollback](../README.md#updates-and-rollback) before changing versions.
-
-To stop and remove the `docker run` deployment:
-
-```bash
-docker stop onvif-emulator
-docker rm onvif-emulator
-```
-
-Host networking shares the WSL distribution's network namespace. Do not combine
-it with `-p`; only one emulator can occupy these ports at a time. No privileged
-container or additional Linux capabilities are required. If Linux firewall rules
-are enabled in your distribution, allow the same inbound ports there as well.
-These requirements apply to both downloaded and locally built images. Choose
-one deployment method; do not run the published and source-built containers together.
-
-### Optional: build from source
-
-From the repository root in WSL:
+Run from the checkout in WSL using the Docker Engine configured above. Replace
+both IPv4 values with the mirrored LAN address.
 
 ```bash
 git submodule update --init --recursive
@@ -119,16 +82,11 @@ export ONVIF_ADVERTISED_IPV4=192.168.1.10
 export ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10
 docker compose -f docker/compose.mirrored.yaml up --build -d
 docker compose -f docker/compose.mirrored.yaml logs -f
+# Stop and remove the deployment:
+docker compose -f docker/compose.mirrored.yaml down
 ```
 
-Or build the image as described in [BUILD.md](../BUILD.md) and run:
-
-```bash
-docker run --rm --init --network host \
-  -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
-  -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
-  --name onvif-emulator osrv-image:latest
-```
+Alternatively use the [local Docker build and run commands](../BUILD.md#building-docker).
 
 ## 4. Configure the firewall
 
@@ -237,8 +195,7 @@ for identity/types/scopes; its XAddrs is replaced at startup with the advertised
 HTTP endpoint. IPv6 discovery, WS-Discovery Hello/Bye/Resolve, and multicast RTP
 are not added by this deployment; discovery currently answers IPv4 Probes.
 
-For a downloaded image, first [extract the bundled configuration](../README.md#custom-configuration-and-persistence)
-without cloning the repository. Mount the **complete** directory to
+Use `server_configs` from your checkout. Mount the **complete** directory to
 `/app/server_configs` when customizing it. Use a writable mount to persist SOAP
 profile changes, or add `:ro` when those operations are not needed. Changes made
 by editing files can be applied through ONVIF
@@ -257,12 +214,13 @@ docker run --rm --init --network host \
   -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
   -v "$(pwd)/server_configs:/app/server_configs:ro" \
   -v /mnt/c/Videos:/media:ro \
-  ghcr.io/abay11/onvif_server_emulator:latest
+  osrv-image:latest
 ```
 
-Set `fileStreaming.enabled=true` and `fileStreaming.filePath=/media/video.mp4`
-in `common.config`. Paths are Linux paths **inside the container** and are case
-sensitive. Windows paths such as `C:\Videos\video.mp4` and WSL paths not mounted
+For JPEG file streaming, set `fileStreaming.enabled=true` and
+`fileStreaming.filePath=/media/frame.jpeg` in `common.config`. Use a JPEG image
+or a [numbered JPEG sequence](../BUILD.md#video-and-file-input). Paths
+are Linux paths **inside the container** and are case sensitive. Windows paths such as `C:\Videos\video.mp4` and WSL paths not mounted
 into the container cannot be used there. Clients access HTTP/RTSP URLs and do not
 need filesystem access to media. Snapshots are served from
 `server_configs/rs/snapshot.jpeg`.
