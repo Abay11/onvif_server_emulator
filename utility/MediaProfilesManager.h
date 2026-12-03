@@ -225,6 +225,8 @@ private:
 };
 
 // Hold Lock() across reads that retain references and across edits through ReaderWriter().
+struct JpegSettings;
+
 class MediaProfilesManager
 {
 public:
@@ -275,6 +277,7 @@ public:
 	};
 
 	const boost::property_tree::ptree& GetConfigByToken(std::string_view token, std::string_view configType) const;
+	void SetVideoEncoder(std::string_view token, const JpegSettings& settings) const;
 	void SetAudioBackchannelConfiguration(std::string_view type, std::string_view token,
 																			 const std::string& name, std::optional<int> outputLevel) const;
 

@@ -263,8 +263,9 @@ uses an archive-specific path resolved by ONVIF Replay Control.
 Live video and replay use baseline JPEG over RTP. The catalogs and archive
 snapshots supply resolution, frame rate, and JPEG quality. Both Media services
 report JPEG and derive encoder options from the selected catalog entries.
-JPEG configuration reads omit the optional rate-control block because there is
-no configurable bitrate limit. The file source uses an explicit JPEG decoder.
+JPEG configuration reads omit the optional rate-control block because output
+bitrate varies with the image. Encoder writes update both catalogs atomically
+and refresh affected live RTSP mounts. The file source uses an explicit JPEG decoder.
 
 Protocol references for this change are [ONVIF Streaming 26.06 §5.1.4](https://www.onvif.org/onvif/specs/stream/ONVIF-Streaming-Spec.pdf),
 [RFC 2435](https://www.rfc-editor.org/rfc/rfc2435),
@@ -298,7 +299,8 @@ PLAY and media synchronization points. See [RTSP Metadata](RTSP_METADATA.md).
 
 `onvif/RecordingArchive.*` persists job modes, source descriptors, and
 recorded intervals. The Recording Control, Recording Search, and Replay
-services share it with the WebUI. For configuration and playback scope,
+services share it with the WebUI. Recording Search uses each saved source
+snapshot and contiguous interval to answer `GetMediaAttributes`. For configuration and playback scope,
 see [NVR channels](NVR_CHANNELS.md#recording).
 
 ## Analytics Rules

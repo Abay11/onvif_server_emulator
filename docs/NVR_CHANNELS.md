@@ -184,8 +184,8 @@ directory. Its intervals and track descriptors are metadata. The emulator
 generates baseline JPEG replay video on demand. The Recording Control service
 exposes recording and track configuration, job listing, configuration and state,
 and `SetRecordingJobMode`. Search supports recording summaries, information,
-and token-scoped paginated recording sessions. Recording information XPath,
-event and media-attribute searches, dynamic SOAP recording and track creation,
+time-scoped media attributes, and token-scoped paginated recording sessions.
+Recording information XPath, event search, dynamic SOAP recording and track creation,
 exports, and retention editing are outside the simulation. Replay supports
 forward playback within one contiguous archived interval per PLAY request.
 A clock range spanning a gap ends at the first interval boundary. Request the
@@ -195,8 +195,9 @@ timestamp extension carries the synthesized archive time. Gap and termination
 flags, accelerated delivery, and frame-type selection are outside the
 simulation.
 
-The supported Recording and Search operations report track type and identity.
-The video encoding is signalled in replay SDP. The recording path uses the
+Search `GetMediaAttributes` reports the saved JPEG encoding, resolution and frame
+rate for the requested interval. A query in a gap yields no media attributes
+for that recording. Replay SDP signals the same format. The recording path uses the
 advertised RTSP or tunnel endpoint. See the
 [GStreamer RTSP range API](https://gstreamer.freedesktop.org/documentation/rtsplib/gstrtsptransport.html#gst_rtsp_range_get_times).
 

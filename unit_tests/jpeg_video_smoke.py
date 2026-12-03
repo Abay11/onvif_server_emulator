@@ -85,19 +85,21 @@ def soap_contract(config):
 
         operation = "SetVideoEncoderConfiguration"
         call(service, operation, update_xml(service, deepcopy(node)))
-        for change in ("encoding", "rate", "resolution", "token"):
+        for change in ("encoding", "rate", "resolution", "quality", "token"):
             modified = deepcopy(node)
             if change == "encoding":
                 modified.find(f"{{{TT}}}Encoding").text = "H264"
             elif change == "rate":
                 rate = ET.Element(f"{{{TT}}}RateControl")
-                ET.SubElement(rate, f"{{{TT}}}FrameRateLimit").text = "15"
+                ET.SubElement(rate, f"{{{TT}}}FrameRateLimit").text = "0"
                 if service == "media":
                     ET.SubElement(rate, f"{{{TT}}}EncodingInterval").text = "1"
                 ET.SubElement(rate, f"{{{TT}}}BitrateLimit").text = "512"
                 modified.insert(5 if service == "media" else 4, rate)
             elif change == "resolution":
-                modified.find(f".//{{{TT}}}Width").text = "640"
+                modified.find(f".//{{{TT}}}Width").text = "641"
+            elif change == "quality":
+                modified.find(f"{{{TT}}}Quality").text = "11"
             else:
                 modified.set("token", "unknown")
             result = call(service, operation, update_xml(service, modified), expected=400)
@@ -109,11 +111,9 @@ def soap_contract(config):
             assert values(low, "Quality") == ["7.5"]
             advertised = call(service, options, selectors(low_token))
             assert values(advertised, "Min")[0] == "8"
-            low.find(f"{{{TT}}}Quality").text = "8"
-            call(service, operation, update_xml(service, low))
         assert ET.tostring(describe_encoder(service)) == ET.tostring(node), service
         assert (config / "channels.config").read_bytes() == original
-    print("PASS Media and Media2 JPEG readback, options, selectors, no-op writes and rejection without persistence")
+    print("PASS Media and Media2 JPEG readback, options, selectors, no-op writes and rejected settings")
 
 
 @contextmanager
@@ -195,6 +195,55 @@ def check_live(config):
     print("PASS decodable JPEG profile and manual streams, track combinations and shared producer lifetime")
 
 
+def check_encoder_updates(binary, config):
+    def assert_settings(resolution, quality, frame_rate):
+        for service in ("media", "media2"):
+            node = describe_encoder(service)
+            assert values(node, "Encoding") == ["JPEG"]
+            assert values(node, "Width") == [str(resolution[0])]
+            assert values(node, "Height") == [str(resolution[1])]
+            assert float(values(node, "Quality")[0]) == quality
+        media = json.loads((config / "channels.config").read_text())["channels"][0]["media"]
+        for catalog in CATALOGS:
+            encoder = next(node for node in media[catalog] if node["token"] == ENCODER)
+            assert tuple(map(int, (encoder["Resolution"]["Width"], encoder["Resolution"]["Height"]))) == resolution
+            assert float(encoder["Quality"]) == quality
+            assert int(encoder["RateControl"]["FrameRateLimit"]) == frame_rate
+        with video_packets(uri("media", MAIN), [b"video", b"audio", b"application"]) as (pay, packets):
+            frames = jpeg_frames(packets, pay, resolution)
+            first, second = next(frames), next(frames)
+            assert decode(first, pay)[0] == resolution
+            timestamps = [int.from_bytes(frame[0][4:8], "big") for frame in (first, second)]
+            delta = (timestamps[1] - timestamps[0]) % (1 << 32)
+            assert abs(delta - 90000 // frame_rate) <= 1, delta
+
+    with running(binary, config):
+        generic = call("media", "GetVideoEncoderConfigurationOptions")
+        assert values(generic, "Min")[0] == "5" and values(generic, "Max")[0] == "8"
+        assert "640" in values(generic, "Width") and "480" in values(generic, "Height")
+        legacy = describe_encoder("media")
+        legacy.find(f".//{{{TT}}}Width").text = "640"
+        legacy.find(f".//{{{TT}}}Height").text = "480"
+        legacy.find(f"{{{TT}}}Quality").text = "6"
+        call("media", "SetVideoEncoderConfiguration", update_xml("media", legacy))
+        assert_settings((640, 480), 6, 15)
+
+        modern = describe_encoder("media2")
+        modern.find(f".//{{{TT}}}Width").text = "800"
+        modern.find(f".//{{{TT}}}Height").text = "600"
+        modern.find(f"{{{TT}}}Quality").text = "7.5"
+        rate = ET.Element(f"{{{TT}}}RateControl")
+        ET.SubElement(rate, f"{{{TT}}}FrameRateLimit").text = "20"
+        ET.SubElement(rate, f"{{{TT}}}BitrateLimit").text = "512"
+        modern.insert(4, rate)
+        call("media2", "SetVideoEncoderConfiguration", update_xml("media2", modern))
+        assert_settings((800, 600), 7.5, 20)
+
+    with running(binary, config):
+        assert_settings((800, 600), 7.5, 20)
+    print("PASS advertised JPEG options are writable, persist in both catalogs and reach RTP across restart")
+
+
 def check_file(binary, config):
     common = config / "common.config"
     settings = json.loads(common.read_text())
@@ -242,8 +291,12 @@ def check_access(binary, config, encoders):
             update = f"<d:SetVideoEncoderConfiguration>{update_xml(service, encoders[service])}</d:SetVideoEncoderConfiguration>"
             check_not_authorized(authenticated_call(envelope(update, namespace, token("u", "u1")), path))
             assert authenticated_call(envelope(update, namespace, token("o", "o1")), path)[0] == 200
+        search = "<d:GetMediaAttributes><d:Time>2024-01-02T00:00:00Z</d:Time></d:GetMediaAttributes>"
+        path = "/onvif/search_service"
+        check_not_authorized(authenticated_call(envelope(search, NAMESPACES["search"]), path))
+        assert authenticated_call(envelope(search, NAMESPACES["search"], token("u", "u1")), path)[0] == 200
         assert (config / "channels.config").read_bytes() == original
-    print("PASS video encoder READ_MEDIA and ACTUATE role checks")
+    print("PASS video encoder and recording attributes access checks")
     settings["authentication"] = "none"
     write_json(common, settings)
 
@@ -369,6 +422,24 @@ def check_migration_and_replay(binary, original):
             assert values(info, "RecordingToken") == [recording_token]
             assert [datetime.fromisoformat(value) for value in values(info, "EarliestRecording")] == [start]
             assert [datetime.fromisoformat(value) for value in values(info, "LatestRecording")] == [start + timedelta(seconds=7)]
+            def attributes(time, tokens=""):
+                return call("search", "GetMediaAttributes", tokens + f"<t:Time>{time}</t:Time>")
+
+            selector = f"<t:RecordingTokens>{recording_token}</t:RecordingTokens>"
+            for second, instant in ((0, "2024-01-02T00:00:00Z"), (5, "2024-01-02T03:00:05+03:00")):
+                result = attributes(instant, selector)
+                assert values(result, "RecordingToken") == [recording_token]
+                assert values(result, "TrackToken") == ["Video", "Audio", "Metadata"]
+                assert values(result, "Width") == ["800"] and values(result, "Height") == ["600"]
+                assert values(result, "Encoding") == ["JPEG", "G711"]
+                assert values(result, "Framerate") == ["15"]
+                for key, offset in (("From", second), ("Until", second + 2)):
+                    assert [datetime.fromisoformat(value) for value in values(result, key)] == [
+                        start + timedelta(seconds=offset)]
+            assert values(attributes("2024-01-02T00:00:00Z"), "RecordingToken") == [recording_token]
+            assert not values(attributes("2024-01-02T00:00:03Z", selector), "RecordingToken")
+            unknown = "<t:RecordingTokens>unknown</t:RecordingTokens><t:Time>2024-01-02T00:00:00Z</t:Time>"
+            fault(call("search", "GetMediaAttributes", unknown, expected=400), "Sender", "InvalidArgVal", "InvalidToken")
             replay = call("replay", "GetReplayUri", setup("HTTP") + f"<t:RecordingToken>{recording_token}</t:RecordingToken>")
             path = urlsplit(values(replay, "Uri")[0]).path
             assert path == f"/onvif/replay/{recording_token}"
@@ -413,6 +484,7 @@ def main():
         check_access(binary, config, encoders)
         check_file(binary, config)
         check_migration_and_replay(binary, config)
+        check_encoder_updates(binary, config)
 
 
 if __name__ == "__main__":

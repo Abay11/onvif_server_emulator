@@ -1,6 +1,7 @@
 #include "MediaProfilesManager.h"
 #include "../onvif/SceneDescription.h"
 #include "ChannelTopology.h"
+#include "VideoEncoding.h"
 
 #include <boost/property_tree/json_parser.hpp>
 
@@ -242,6 +243,34 @@ std::vector<std::string> MediaProfilesManager::ReferencingProfiles(std::string_v
 		if (profile.get<std::string>(std::string(type), "") == token)
 			result.push_back(profile.get<std::string>("token"));
 	return result;
+}
+
+void MediaProfilesManager::SetVideoEncoder(std::string_view token, const JpegSettings& settings) const
+{
+	const auto lock = Lock();
+	const auto& current = GetConfigByToken(token, "VideoEncoder");
+	if (ReadJpegSettings(current) == settings)
+		return;
+
+	auto& tree = readerWriter_->ConfigsTree();
+	auto backup = tree;
+	try
+	{
+		for (const auto* catalog : {"VideoEncoder", "VideoEncoderConfigurations"})
+		{
+			auto& encoder = const_cast<pt::ptree&>(GetConfigByToken(token, catalog));
+			encoder.put("Resolution.Width", settings.width);
+			encoder.put("Resolution.Height", settings.height);
+			encoder.put("RateControl.FrameRateLimit", settings.frameRate);
+			encoder.put("Quality", settings.quality);
+		}
+		readerWriter_->Save();
+	}
+	catch (...)
+	{
+		tree = std::move(backup);
+		throw;
+	}
 }
 
 void MediaProfilesManager::SetForwardAudio(std::string_view type, std::string_view token,

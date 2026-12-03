@@ -113,10 +113,16 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   `RecordingToken`, with `NoRecording` for unknown archive identities and
   `InvalidStreamSetup` for unsupported transport selections. Search and replay
   use `READ_MEDIA` for these operations.
+- Recording Search `GetMediaAttributes` uses `READ_MEDIA` and accepts zero or
+  more `RecordingTokens` followed by a required `Time`. It returns track
+  attributes when that time falls in a recorded interval. The video attributes
+  come from the saved JPEG configuration. The validity bounds cover the
+  contiguous interval, and search returns `InvalidToken` for an unknown
+  recording. [Recording Search WSDL 26.06](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/search.wsdl)
 
 ## JPEG encoder operations
 
-Media 24.12 §5.6.2 and Media2 26.06 §5.2 define the encoder operations.
+Media 24.12 §§5.5.4–5.5.5 and Media2 26.06 §5.2 define the encoder operations.
 Both encoder catalogs describe the same JPEG resolution, frame rate and
 quality. Media uses `tt:JPEG` options with a frame-rate and encoding-interval
 range. Media2 uses JPEG option rows with the supported frame rate and its
@@ -126,13 +132,17 @@ rate-control block from encoder reads. Generic Media options summarize the
 configured resolutions and ranges. Clients can query a specific encoder for
 its exact tuple.
 
-The emulator configures video through Channels administration and applies
-changes after restart. An authorized SOAP setter can reapply the effective
-configuration. Attempts to change it return `InvalidArgVal/ConfigModify`.
-An unknown token returns `NoProfile` or `NoConfig` as applicable. Media2
-options return `InvalidArgVal/IncompatibleConfiguration` for a profile and
-encoder owned by different channels. Both services require `READ_MEDIA`
-for options and `ACTUATE` for setters.
+The Channels administration page stages video edits for restart. An authorized
+`SetVideoEncoderConfiguration` request persists supported JPEG resolution, frame
+rate and quality in both catalogs and applies them to new RTSP sessions at the
+existing URI. Omitting `RateControl` keeps the configured frame rate. The encoder
+uses all input frames and treats `BitrateLimit` as a hint without changing its
+variable output bitrate. SOAP quality edits are rounded to the encoder’s nearest
+step. Unsupported settings return `InvalidArgVal/ConfigModify`. Unknown tokens
+return `NoProfile` or `NoConfig` as applicable. Media2 options return
+`InvalidArgVal/IncompatibleConfiguration` for a profile and encoder owned by
+different channels. Both services require `READ_MEDIA` for options and `ACTUATE`
+for setters.
 
 Streaming 26.06 and RFC 2435 describe JPEG payloading. Clients need baseline
 JPEG over RTP for live video and replay. Device GetScopes and WS-Discovery

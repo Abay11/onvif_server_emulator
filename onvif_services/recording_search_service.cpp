@@ -2,16 +2,21 @@
 #include "../Server.h"
 #include "../onvif/OnvifRequest.h"
 #include "../onvif/RecordingArchive.h"
+#include "../utility/ForwardAudio.h"
 #include "../utility/HttpHelper.h"
 #include "../utility/MetadataConfiguration.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../utility/SoapHelper.h"
 #include "../utility/StreamTransport.h"
+#include "../utility/VideoEncoding.h"
 #include "../utility/XmlParser.h"
 
+#include <boost/algorithm/string/trim.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
+
+#include <glib.h>
 
 #include <algorithm>
 #include <regex>
@@ -26,6 +31,17 @@ using Entry = RecordingArchive::Entry;
 using Time = RecordingArchive::Time;
 using Steady = std::chrono::steady_clock;
 
+Tree TrackInformation(const std::string& type, const std::string& begin, const std::string& end)
+{
+	Tree track;
+	track.put("tt:TrackToken", type);
+	track.put("tt:TrackType", type);
+	track.put("tt:Description", "Synthetic " + type);
+	track.put("tt:DataFrom", begin);
+	track.put("tt:DataTo", end);
+	return track;
+}
+
 Tree Information(const Entry& entry, Time now)
 {
 	Tree result;
@@ -37,16 +53,71 @@ Tree Information(const Entry& entry, Time now)
 	result.put("tt:LatestRecording", end);
 	result.put("tt:Content", "Synthetic recording");
 	for (const auto& type : RecordingTracks(entry.source))
-	{
-		Tree track;
-		track.put("tt:TrackToken", type);
-		track.put("tt:TrackType", type);
-		track.put("tt:Description", "Synthetic " + type);
-		track.put("tt:DataFrom", begin);
-		track.put("tt:DataTo", end);
-		result.add_child("tt:Track", track);
-	}
+		result.add_child("tt:Track", TrackInformation(type, begin, end));
 	result.put("tt:RecordingStatus", entry.active ? "Recording" : "Stopped");
+	return result;
+}
+
+Time AttributeTime(std::string text)
+{
+	boost::trim(text);
+	static const std::regex stamp(
+			R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-]((0[0-9]|1[0-3]):[0-5][0-9]|14:00))?$)");
+	if (!std::regex_match(text, stamp))
+		throw well_formed();
+
+	using namespace std::chrono;
+	std::unique_ptr<GTimeZone, decltype(&g_time_zone_unref)> utc(g_time_zone_new_utc(), g_time_zone_unref);
+	std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> date(
+			g_date_time_new_from_iso8601(text.c_str(), utc.get()), g_date_time_unref);
+	if (!date)
+		throw well_formed();
+	const auto micros = seconds{g_date_time_to_unix(date.get())} +
+			microseconds{g_date_time_get_microsecond(date.get())};
+	if (micros < ceil<microseconds>(Time::min().time_since_epoch()) ||
+			micros > floor<microseconds>(Time::max().time_since_epoch()))
+		throw well_formed();
+	return Time{duration_cast<Time::duration>(micros)};
+}
+
+Tree Attributes(const Entry& entry, const RecordingArchive::Interval& interval, Time now)
+{
+	Tree result;
+	const auto begin = RecordingUtc(entry.intervals.front().start);
+	const auto end = RecordingUtc(entry.intervals.back().end.value_or(now));
+	result.put("tt:RecordingToken", entry.token);
+	for (const auto& type : RecordingTracks(entry.source))
+	{
+		auto& track = result.add_child("tt:TrackAttributes", {});
+		track.add_child("tt:TrackInformation", TrackInformation(type, begin, end));
+		if (type == "Video")
+		{
+			const auto video = utility::media::ReadJpegSettings(entry.source.video);
+			auto& info = track.add_child("tt:VideoAttributes", {});
+			info.put("tt:Width", video.width);
+			info.put("tt:Height", video.height);
+			info.put("tt:Encoding", utility::media::VideoEncoding);
+			info.put("tt:Framerate", video.frameRate);
+		}
+		else if (type == "Audio")
+		{
+			const auto& format = utility::media::ResolveAudioFormat(*entry.source.audio);
+			auto& info = track.add_child("tt:AudioAttributes", {});
+			info.put("tt:Bitrate", format.bitrate);
+			info.put("tt:Encoding", std::string(format.legacyEncoding));
+			info.put("tt:Samplerate", format.sampleRate);
+		}
+		else
+		{
+			// Replay synthesizes empty metadata frames.
+			auto& info = track.add_child("tt:MetadataAttributes", {});
+			info.put("tt:CanContainPTZ", false);
+			info.put("tt:CanContainAnalytics", false);
+			info.put("tt:CanContainNotifications", false);
+		}
+	}
+	result.put("tt:From", RecordingUtc(interval.start));
+	result.put("tt:Until", RecordingUtc(interval.end.value_or(now)));
 	return result;
 }
 
@@ -101,6 +172,8 @@ public:
 				throw metadata::Fault("InvalidToken", "The recording does not exist");
 			result.put_child("tse:RecordingInformation", Information(*entry, archive_.Now()));
 		}
+		else if (operation == "GetMediaAttributes")
+			return GetMediaAttributes(request);
 		else if (operation == "FindRecordings")
 		{
 			const auto scope = exns::find("Scope", request);
@@ -137,6 +210,45 @@ public:
 	}
 
 private:
+	Tree GetMediaAttributes(const Tree& request) const
+	{
+		std::set<std::string> tokens;
+		std::optional<Time> time;
+		for (const auto& [key, node] : request)
+		{
+			if (key == "<xmlattr>")
+				continue;
+			const auto field = exns::get_element_without_ns(key);
+			if (time || (field != "Time" && field != "RecordingTokens"))
+				throw well_formed();
+			if (field == "Time")
+				time = AttributeTime(node.data());
+			else
+				tokens.insert(node.data());
+		}
+		if (!time)
+			throw well_formed();
+
+		const auto snapshot = archive_.Snapshot();
+		for (const auto& token : tokens)
+			if (std::ranges::none_of(snapshot, [&](const auto& entry) { return entry.token == token; }))
+				throw metadata::Fault("InvalidToken", "The recording does not exist");
+
+		const auto now = archive_.Now();
+		Tree result;
+		for (const auto& entry : snapshot)
+		{
+			if (!tokens.empty() && !tokens.contains(entry.token))
+				continue;
+			const auto interval = std::ranges::find_if(entry.intervals, [&](const auto& item) {
+				return item.start <= *time && *time < item.end.value_or(now);
+			});
+			if (interval != entry.intervals.end())
+				result.add_child("tse:MediaAttributes", Attributes(entry, *interval, now));
+		}
+		return result;
+	}
+
 	static std::size_t Limit(const std::string& text, std::size_t fallback)
 	{
 		if (text.empty())
@@ -243,8 +355,8 @@ RecordingSearchService::RecordingSearchService(const std::string& uri, const std
 	: IOnvifService(uri, name, server)
 {
 	auto search = std::make_shared<Search>(*server->GetServerConfigs()->archive);
-	for (const auto* operation : {"GetServiceCapabilities", "GetRecordingSummary", "GetRecordingInformation",
-																 "FindRecordings", "GetRecordingSearchResults", "GetSearchState", "EndSearch"})
+	for (const auto* operation : {"GetServiceCapabilities", "GetRecordingSummary", "GetRecordingInformation", "GetMediaAttributes",
+								 "FindRecordings", "GetRecordingSearchResults", "GetSearchState", "EndSearch"})
 		requestHandlers_.push_back(std::make_shared<Handler>(operation, xml_namespaces_, configs_ptree_, search));
 }
 } // namespace osrv

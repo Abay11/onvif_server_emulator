@@ -292,6 +292,16 @@ bool SameVideoSetting(const ProfileElement& field, const pt::ptree& expected)
 	return field.xml.data() == expected.data();
 }
 
+template <typename T>
+T VideoValue(const pt::ptree& parent, const char* name)
+{
+	const auto field = exns::find(name, parent);
+	if (field != parent.not_found())
+		if (const auto value = field->second.get_value_optional<T>())
+			return *value;
+	throw ConfigModify;
+}
+
 struct VideoEncoderHandler : OnvifRequestBase
 {
 	VideoEncoderHandler(const std::string& operation, const std::map<std::string, std::string>& ns,
@@ -457,7 +467,7 @@ private:
 		}
 		const auto token = configuration.xml.get("<xmlattr>.token", std::string{});
 		const auto& config = manager_.GetConfigByToken(token, VideoCatalog);
-		const auto settings = utility::media::ReadJpegSettings(config);
+		auto settings = utility::media::ReadJpegSettings(config);
 		auto expected = VideoEncoderXml(manager_, token, media2_);
 		expected.erase("<xmlattr>");
 		if (const auto attributes = configuration.xml.get_child_optional("<xmlattr>"))
@@ -465,41 +475,64 @@ private:
 				if (key != "token" && key != "xmlns" && !key.starts_with("xmlns:"))
 					throw ConfigModify;
 
-		const auto children = configuration.Children();
 		auto next = expected.begin();
 		bool rateSeen = false;
-		for (const auto& child : children)
+		for (const auto& child : configuration.Children())
 		{
 			if (child.name == "RateControl" && !rateSeen && next != expected.end() &&
 					next->first == (media2_ ? "tt:Quality" : "tt:Multicast"))
 			{
+				const auto frameRate = media2_ ? VideoValue<double>(child.xml, "FrameRateLimit") :
+						VideoValue<int>(child.xml, "FrameRateLimit");
+				if (!utility::media::IsJpegFrameRate(frameRate))
+					throw ConfigModify;
+
 				pt::ptree rate;
-				rate.put("tt:FrameRateLimit", settings.frameRate);
+				rate.put("tt:FrameRateLimit", frameRate);
 				if (!media2_)
 					rate.put("tt:EncodingInterval", 1);
-				rate.put("tt:BitrateLimit", 0);
-				if (SameVideoSetting(child, rate))
-				{
-					rateSeen = true;
-					continue;
-				}
+				// Accept the bitrate hint. A JPEG stream has no configurable bitrate limit.
+				rate.put("tt:BitrateLimit", VideoValue<int>(child.xml, "BitrateLimit"));
+				if (!SameVideoSetting(child, rate))
+					throw ConfigModify;
+				settings.frameRate = static_cast<int>(frameRate);
+				rateSeen = true;
+				continue;
 			}
 			if (next == expected.end() || next->first != "tt:" + child.name)
 				throw ConfigModify;
-			if (!SameVideoSetting(child, next->second))
+			auto& field = next->second;
+			if (child.name == "Resolution")
 			{
-				if (media2_ || child.name != "Quality")
+				settings.width = VideoValue<int>(child.xml, "Width");
+				settings.height = VideoValue<int>(child.xml, "Height");
+				if (!utility::media::IsRtpJpegDimension(settings.width) ||
+						!utility::media::IsRtpJpegDimension(settings.height))
 					throw ConfigModify;
-				// Media represents its advertised quality range as integers.
-				pt::ptree advertisedQuality;
-				advertisedQuality.put_value(std::lround(settings.quality));
-				if (!SameVideoSetting(child, advertisedQuality))
-					throw ConfigModify;
+				field.put("tt:Width", settings.width);
+				field.put("tt:Height", settings.height);
 			}
+			else if (child.name == "Quality")
+			{
+				const auto quality = child.xml.get_value_optional<float>();
+				if (!quality || !utility::media::IsJpegQuality(*quality))
+					throw ConfigModify;
+				field.put_value(*quality);
+				if (*quality != static_cast<float>(settings.quality))
+					settings.quality = utility::media::JpegQuality(*quality) / 10.;
+			}
+			else if (child.name == "UseCount")
+			{
+				// UseCount is read-only and derived from profile associations.
+				field.put_value(child.xml.get_value_optional<int>().value_or(-1));
+			}
+			if (!SameVideoSetting(child, field))
+				throw ConfigModify;
 			++next;
 		}
 		if (next != expected.end())
 			throw ConfigModify;
+		manager_.SetVideoEncoder(token, settings);
 	}
 
 	const utility::media::MediaProfilesManager& manager_;
