@@ -5,3 +5,4 @@ build/*
 .venv-config-validation/
 __pycache__/
 output/
+server_configs/recording_archive.json

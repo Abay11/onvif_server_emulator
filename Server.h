@@ -89,6 +89,7 @@ struct ServerConfigs
 
 	std::string rtsp_streaming_file_;
 	bool rtsp_metadata_enabled_ = true;
+	bool initialize_recording_archive_ = false;
 };
 
 class Server : public IOnvifServer

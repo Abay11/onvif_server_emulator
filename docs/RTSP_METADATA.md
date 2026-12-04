@@ -349,9 +349,8 @@ and their imported `onvif.xsd` GeoOrientation and ColorDescriptor types.
 The Analytics WSDL and schema validation baseline remain the pinned 24.12 set;
 no newer-only face/body features are emitted. The scene smoke check validates
 both supported metadata responses and live RTP XML against that set and checks
-the scenario values separately. This covers the missing descriptor assertions in
-ANALYTICS-5-1-4-v20.06 and ANALYTICS-5-1-6-v20.06 without claiming a complete
-ONVIF test-tool or conformance run.
+the scenario values separately. These checks cover the missing descriptor
+assertions for human face and body metadata.
 See
 [the contract references/cache instructions](../experiments/rtsp_metadata/README.md)
 and [the immutable release](https://github.com/onvif/specs/tree/d7f3684501c4a6d58f879e72e1e3322c120f95e6).

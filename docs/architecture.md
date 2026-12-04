@@ -214,8 +214,8 @@ changes to `channels.config`. The server installs a pre-save hook that validates
 full candidate with the bundled JSON Schema checker before creating a temporary
 configuration file. The validated bytes are then atomically renamed into place.
 WebUI schema errors carry field paths into a modal while retaining the draft;
-see [configuration validation](../schemas/README.md#server-save-gate-and-webui-errors). Profile mutation requires write access to the configuration
-location; a read-only mount is suitable for scenarios without those operations.
+see [configuration validation](../schemas/README.md#server-save-gate-and-webui-errors).
+Profile mutation and archive writes require a writable configuration directory.
 Snapshots are served from `rs/snapshot.jpeg`, rather than extracted from the
 current RTSP stream.
 
@@ -300,8 +300,11 @@ PLAY and media synchronization points. See [RTSP Metadata](RTSP_METADATA.md).
 `onvif/RecordingArchive.*` persists job modes, templates, source descriptors,
 and recorded intervals. The Recording Control, Recording Search, and Replay
 services share it with the WebUI. The server owns a scheduler that waits on
-monotonic phase deadlines. Archive reads and writes serialize phase transitions
-under the archive mutex, and each save publishes its state after the archive
+monotonic phase deadlines. With `recording.initialize_archive` enabled and no
+saved archive, startup snapshots each channel's first video stream and saves
+the initial 24-hour spans and Active jobs together at a shared UTC boundary.
+Archive reads and writes serialize phase transitions under the archive mutex,
+and each save publishes its state after the archive
 file is replaced. A failed transition logs the error and retries after one
 second. Shutdown joins the scheduler and checkpoints the open interval.
 Recording Search uses each saved source

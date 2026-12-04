@@ -171,9 +171,21 @@ routing.
 
 ## Recording
 
-In **Recording Storage**, select a stream and start simulation. The first start
-creates the channel's recording and job. The job retains its selected profile
-and tokens. An Active continuous job keeps an interval open. An Active
+The shipped `common.config` sets `recording.initialize_archive` to `true`.
+On the first startup without `recording_archive.json`, the server opens an
+Active continuous job on each channel's first video-capable profile in
+`channels.config`. All channels share a UTC boundary. The server seeds the
+preceding 24 hours of synthetic footage and continues recording from that
+boundary. Each channel needs a video-capable profile, and the configuration
+directory must be writable.
+
+Set `recording.initialize_archive` to `false` for a fresh empty archive and
+explicit job setup. Older configuration files that omit this setting also start
+empty. An existing archive takes precedence, including after a stop or clear.
+
+For a channel without a recording, select a stream and start simulation in
+**Recording Storage**. This creates the channel's recording and job. The job
+retains its selected profile and tokens. An Active continuous job keeps an interval open. An Active
 randomized job alternates recorded phases and gaps using the saved bounds.
 Stopping in either phase keeps all elapsed footage and cancels future phases.
 A later start begins with a recorded phase. A graceful restart checkpoints
@@ -201,6 +213,10 @@ time-scoped media attributes, and paginated recording and event sessions.
 Event results describe track availability and job mode changes in the saved
 archive. Search can return virtual state at the requested start and at both
 boundaries of a reverse search. A token keeps the snapshot it started with.
+Recording and event result pages report `Searching` while results remain.
+Each successful request on an unfinished session renews its keep-alive window.
+Stop polling once a page reports `Completed`. The server releases the token
+with that page, and further requests return `InvalidToken`.
 Detector history, general virtual property events, dynamic SOAP recording and
 track creation, exports, and retention editing are outside the simulation.
 
@@ -225,10 +241,39 @@ its required time fields. Replay SDP signals the saved format. The recording pat
 advertised RTSP or tunnel endpoint. See the
 [GStreamer RTSP range API](https://gstreamer.freedesktop.org/documentation/rtsplib/gstrtsptransport.html#gst_rtsp_range_get_times).
 
+### Query a prepared recording archive
+
+1. Start the emulator with a disposable copy of `server_configs`, an empty
+   archive, and `recording.initialize_archive=false`. Enable
+   `rtsp_metadata.enabled` and associate a metadata configuration with the
+   profiles that should expose a Metadata track. To exercise track filters,
+   configure three channel profiles for Video, Video+Metadata, and
+   Video+Audio+Metadata. The Audio track requires both audio source and encoder
+   associations.
+2. In **Recording Storage**, select a profile on each channel. Fill a completed
+   UTC interval using the **Continuous** template on at least one channel and
+   leave the jobs Idle. For a known gap, fill a separate channel from
+   `2020-01-01T00:00:00Z` to `2020-01-01T00:00:25Z` with both recording
+   bounds set to 10 seconds and both gap bounds set to 5 seconds. Its two
+   recorded intervals are `00:00:00–00:00:10Z` and `00:00:15–00:00:25Z`.
+3. Use Recording Control `GetRecordings` to find the channel by its source
+   name and copy the returned `RecordingToken`. Call Search
+   `GetRecordingInformation` with that token and confirm its tracks and UTC
+   bounds. For an event search, choose a completed interval from the channel's
+   coverage and use `GetMediaAttributes` inside it to confirm that footage is
+   available. `EarliestRecording` and `LatestRecording` can span gaps.
+4. Send `FindEvents` with the recording token in `Scope.IncludedRecordings`
+   and the confirmed UTC interval. Use `RecordingHistory/Recording/State` or
+   `RecordingHistory/Track/State` in the ONVIF topics namespace for archive
+   event filters. To query mode transitions, start and stop the job and select
+   a range that includes those transitions. Historical
+   fills produce track-availability transitions.
+
 ## Validation in WSL
 
-The recording storage scenario uses a disposable three-channel catalog. It
-fills two explicit channels, validates Search against the pinned schemas,
+The recording storage scenario uses disposable three-channel catalogs. It
+checks the startup archive and empty opt-out, verifies three explicit track
+combinations and validates Search against the pinned schemas,
 checks RTSP range and RTP timestamps, restarts an Active job, and verifies
 that a clear persists on the selected channel.
 

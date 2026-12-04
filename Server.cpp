@@ -132,7 +132,27 @@ void Server::init(std::function<void()> reboot)
 			});
 	server_configs_->archive = archive;
 	auto available = [this](const auto& channel, const auto& profile) { return RecordingProfileAvailable(channel, profile); };
-	archive->Resume(available);
+	if (server_configs_->initialize_recording_archive_ && !archive->HasSavedArchive())
+	{
+		std::vector<RecordingArchive::Source> sources;
+		for (const auto& [_, channel] : MediaProfilesManager()->Topology()->Channels())
+		{
+			const auto token = channel.get<std::string>("token");
+			std::optional<RecordingArchive::Source> source;
+			for (const auto& [key, profile] : channel.get_child("media.MediaProfiles"))
+			{
+				source = RecordingSource(token, profile.get<std::string>("token"));
+				if (source)
+					break;
+			}
+			if (!source)
+				throw std::runtime_error("Initial recording archive requires a video stream for " + token);
+			sources.push_back(std::move(*source));
+		}
+		archive->InitializeContinuous(sources);
+	}
+	else
+		archive->Resume(available);
 	if (reboot)
 		server_configs_->reboot = [archive, reboot = std::move(reboot), available] {
 			archive->Suspend();
@@ -402,6 +422,7 @@ std::shared_ptr<ServerConfigs> read_server_configs(const std::string& config_pat
 	read_configs->rtp_port_min_ = configs_tree.get<unsigned short>("rtp.port_min", 50000);
 	read_configs->rtp_port_max_ = configs_tree.get<unsigned short>("rtp.port_max", 50199);
 	read_configs->rtsp_metadata_enabled_ = configs_tree.get<bool>("rtsp_metadata.enabled", true);
+	read_configs->initialize_recording_archive_ = configs_tree.get<bool>("recording.initialize_archive", false);
 	if (read_configs->rtp_port_min_ == 0 || read_configs->rtp_port_min_ % 2 != 0 ||
 		read_configs->rtp_port_max_ <= read_configs->rtp_port_min_ || read_configs->rtp_port_max_ % 2 != 1)
 		throw std::runtime_error("RTP range must start at a positive even port and end at a larger odd port");

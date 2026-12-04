@@ -2,12 +2,14 @@
 """Validate the recording archive across the admin API, Search SOAP, and Replay RTSP."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -24,15 +26,27 @@ from rtsp_forward_audio_smoke import configure
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = {
+    "device": "http://www.onvif.org/ver10/device/wsdl",
+    "event": "http://www.onvif.org/ver10/events/wsdl",
     "search": "http://www.onvif.org/ver10/search/wsdl",
     "recording": "http://www.onvif.org/ver10/recording/wsdl",
     "replay": "http://www.onvif.org/ver10/replay/wsdl",
 }
+WSDL = {"device": "device/wsdl/devicemgmt", "event": "events/wsdl/event"}
 TT = "http://www.onvif.org/ver10/schema"
 WSNT = "http://docs.oasis-open.org/wsn/b-2"
+WSTOP = "http://docs.oasis-open.org/wsn/t-1"
+XSD = "http://www.w3.org/2001/XMLSchema"
 TOPICS = "http://www.onvif.org/ver10/topics"
 ROUTE = "/admin/api/recordings"
 KIND = {"kind": "randomized", "recordingMin": 10, "recordingMax": 10, "gapMin": 5, "gapMax": 5}
+VIDEO_FILTER = 'boolean(//Track[TrackType = "Video"])'
+METADATA_FILTER = 'boolean(//Track[TrackType = "Metadata"])'
+RECORDING_TRACKS = {
+    "Channel0": {"Video", "Audio", "Metadata"},
+    "Channel1": {"Video", "Metadata"},
+    "Channel2": {"Video"},
+}
 
 
 def utc(seconds):
@@ -51,10 +65,10 @@ def jobs():
     return {entry["channel"]: entry for entry in admin()["jobs"]}
 
 
-def fill(*channels):
+def fill(*channels, start=0, end=25, template=KIND):
     admin({"action": "fill", "channels": [{"channel": f"Channel{channel}",
            "profile": "ProfileToken0" + (f"_{channel}" if channel else "")} for channel in channels],
-           "start": utc(0), "end": utc(42), "template": KIND})
+           "start": utc(start), "end": utc(end), "template": template})
 
 
 def field(name, value):
@@ -65,7 +79,8 @@ class Soap:
     def __init__(self, path):
         sys.path.insert(0, str(ROOT / "experiments/rtsp_metadata"))
         from contract import load_schema, load_service_schema
-        self.service = {name: load_service_schema(path, f"wsdl/ver10/{name}.wsdl", "26.06") for name in SERVICE}
+        self.service = {name: load_service_schema(path, f"wsdl/ver10/{WSDL.get(name, name)}.wsdl", "26.06")
+                        for name in SERVICE}
         self.fault = load_schema(path, resource_faults=True, release="26.06")
         wsdl = etree.parse(str(path / "specs/wsdl/ver10/search.wsdl"))
         namespaces = {"w": "http://schemas.xmlsoap.org/wsdl/", "s": "http://schemas.xmlsoap.org/wsdl/soap12/"}
@@ -73,24 +88,49 @@ class Soap:
             action, = wsdl.xpath(f"//w:binding/w:operation[@name='{name}']/s:operation/@soapAction", namespaces=namespaces)
             assert action == f"{SERVICE['search']}/{name}", (name, action)
 
-    def __call__(self, operation, body="", *, service="search", fault=None, status=200):
+    def __call__(self, operation, body="", *, service="search", fault=None, status=200, scheme="http"):
         uri = SERVICE[service]
         payload = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:t="{uri}" xmlns:tt="{TT}" xmlns:wsnt="{WSNT}">'
                    f'<s:Body><t:{operation}>{body}</t:{operation}></s:Body></s:Envelope>').encode()
         request_node = etree.fromstring(payload).find(f"{{{SOAP}}}Body")[0]
         self.service[service].validate(etree.tostring(request_node))
-        received, _, data = request("http", 8080, f"/onvif/{service}_service", payload,
-                                    {"Content-Type": f'application/soap+xml; action="{uri}/{operation}"'})
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if scheme == "https" else None
+        if context:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE  # The disposable server generates its own certificate.
+        received, _, data = request(scheme, 8443 if context else 8080, f"/onvif/{service}_service", payload,
+                                    {"Content-Type": f'application/soap+xml; action="{uri}/{operation}"'}, context)
         assert received == status, (operation, received, data)
         xml = etree.fromstring(data)
         node, = xml.find(f"{{{SOAP}}}Body")
         if fault:
             self.fault.assertValid(xml)
-            assert values(node, "Value")[-1] == f"ter:{fault}", etree.tostring(xml)
+            code = ["s:Receiver", "ter:Action"] if fault == "ResourceProblem" else ["s:Sender", "ter:InvalidArgVal"]
+            assert values(node, "Value") == [*code, f"ter:{fault}"], etree.tostring(xml)
         else:
             assert node.tag == f"{{{uri}}}{operation}Response", node.tag
             self.service[service].validate(etree.tostring(node))
         return node
+
+
+def check_capabilities(soap):
+    device, search_ns = (SERVICE[name] for name in ("device", "search"))
+    for scheme, port in (("http", 8080), ("https", 8443)):
+        direct, = soap("GetServiceCapabilities", scheme=scheme)
+        assert direct.tag == f"{{{search_ns}}}Capabilities"
+        assert direct.attrib == {"MetadataSearch": "false", "GeneralStartEvents": "false"}
+        for literal in ("true", "1", "false", "0"):
+            listing = soap("GetServices", field("IncludeCapability", literal), service="device", scheme=scheme)
+            entry, = [item for item in listing if values(item, "Namespace") == [search_ns]]
+            assert values(entry, "XAddr") == [f"{scheme}://127.0.0.1:{port}/onvif/search_service"]
+            wrapper = entry.find(f"{{{device}}}Capabilities")
+            if literal in ("true", "1"):
+                nested, = wrapper
+                assert nested.tag == direct.tag and nested.attrib == direct.attrib
+                soap.service["search"].validate(etree.tostring(nested))
+            else:
+                assert wrapper is None
+    print("PASS Device and Search capabilities over HTTP and HTTPS with all four boolean literals")
 
 
 def topic(name="Track", dialect="ConcreteSet"):
@@ -127,6 +167,132 @@ def selectors(*tokens):
     return "".join(f"<tt:IncludedRecordings>{token}</tt:IncludedRecordings>" for token in tokens)
 
 
+def source(profile):
+    return f'<tt:IncludedSources Type="{TT}/Profile"><tt:Token>{profile}</tt:Token></tt:IncludedSources>'
+
+
+def recording_filter(expression):
+    return f"<tt:RecordingInformationFilter>{escape(expression)}</tt:RecordingInformationFilter>"
+
+
+def find_recordings(soap, scope="", *, matches=None, lifetime="PT10S", fault=None):
+    body = f"<t:Scope>{scope}</t:Scope>"
+    if matches is not None:
+        body += field("MaxMatches", matches)
+    result = soap("FindRecordings", body + field("KeepAliveTime", lifetime), fault=fault, status=400 if fault else 200)
+    if not fault:
+        return values(result, "SearchToken")[0]
+
+
+def recording_page(soap, token, *, maximum=None, minimum=None, wait_time=None, scheme="http"):
+    args = field("SearchToken", token)
+    for name, value in (("MinResults", minimum), ("MaxResults", maximum), ("WaitTime", wait_time)):
+        if value is not None:
+            args += field(name, value)
+    result = soap("GetRecordingSearchResults", args, scheme=scheme)
+    state, = values(result, "SearchState")
+    return state, result.findall(f".//{{{TT}}}RecordingInformation")
+
+
+def information_signature(node):
+    return [(child.tag, child.text, dict(child.attrib)) for child in list(node.iter())[1:]]
+
+
+def track_identities(node):
+    return {tuple(values(track, "TrackToken") + values(track, "TrackType"))
+            for track in node.findall(f".//{{{TT}}}Track")}
+
+
+def check_empty_archive(soap):
+    assert not list(soap("GetRecordings", service="recording"))
+    assert not jobs()
+    summary = soap("GetRecordingSummary")
+    assert values(summary, "NumberRecordings") == ["0"]
+    for name in ("DataFrom", "DataUntil"):
+        assert datetime.fromisoformat(values(summary, name)[0]) == datetime.fromtimestamp(0, timezone.utc)
+    assert recording_page(soap, find_recordings(soap)) == ("Completed", [])
+
+
+def check_recording_search(soap, archive):
+    first, second_token, third = [archive[f"Channel{channel}"]["recording"] for channel in range(3)]
+    all_tokens = {first, second_token, third}
+    info = {token: soap("GetRecordingInformation", field("RecordingToken", token))[0] for token in all_tokens}
+    video, audio, metadata = VIDEO_FILTER, 'boolean(//Track[TrackType = "Audio"])', METADATA_FILTER
+    for expression, expected in (("", all_tokens), (video, all_tokens), (audio, {first}),
+                                 (metadata, {first, second_token}), (f"{video} and {audio}", {first}),
+                                 (f"{video} and {metadata}", {first, second_token}),
+                                 (f"{video} and not({video})", set())):
+        scope = recording_filter(expression) if expression else ""
+        state, found = recording_page(soap, find_recordings(soap, scope))
+        assert state == "Completed" and len(found) == len(expected), (expression, state, found)
+        assert {values(item, "RecordingToken")[0] for item in found} == expected
+        for item in found:
+            token = values(item, "RecordingToken")[0]
+            assert information_signature(item) == information_signature(info[token])
+
+    union = source("ProfileToken0") + selectors(first, second_token, third) + recording_filter(metadata)
+    state, found = recording_page(soap, find_recordings(soap, union))
+    assert state == "Completed" and {values(item, "RecordingToken")[0] for item in found} == {first, second_token}
+    assert len(found) == 2
+    state, found = recording_page(soap, find_recordings(soap, source("ProfileToken0") + selectors(second_token)))
+    assert state == "Completed" and len(found) == 2
+    assert {values(item, "RecordingToken")[0] for item in found} == {first, second_token}
+    assert recording_page(soap, find_recordings(soap, source("ProfileToken1"))) == ("Completed", [])
+    for token in ("", "unknown-recording"):
+        soap("GetRecordingInformation", field("RecordingToken", token), fault="InvalidToken", status=400)
+    find_recordings(soap, selectors("unknown-recording"), fault="InvalidToken")
+    find_recordings(soap, source("unknown-profile"), fault="InvalidSource")
+    print("PASS report track filters, selector union and faults, and agreement with Recording Control and Search")
+
+
+def check_recording_sessions(soap, archive):
+    tokens = {job["recording"] for job in archive.values()}
+    limited = find_recordings(soap, matches=2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pages = [pool.submit(recording_page, soap, limited, maximum=1, minimum=2147483647,
+                             wait_time="P999D", scheme=scheme) for scheme in ("http", "https")]
+        replies = [page.result() for page in pages]
+    assert {state for state, _ in replies} == {"Searching", "Completed"}
+    assert all(len(items) == 1 for _, items in replies)
+    found = {values(items[0], "RecordingToken")[0] for _, items in replies}
+    assert len(found) == 2 and found <= tokens
+    soap("GetRecordingSearchResults", field("SearchToken", limited), fault="InvalidToken", status=400)
+
+    before = time.monotonic()
+    state, found = recording_page(soap, find_recordings(soap), minimum=2147483647, wait_time="P999D")
+    assert state == "Completed" and len(found) == len(tokens)
+    assert time.monotonic() - before < 3
+    state, found = recording_page(soap, find_recordings(soap), minimum=-1, wait_time="-PT1S")
+    assert state == "Completed" and len(found) == len(tokens)
+
+    started = time.monotonic()
+    renewed = find_recordings(soap, lifetime="PT10S")
+    soap("GetEventSearchResults", field("SearchToken", renewed), fault="InvalidToken", status=400)
+    time.sleep(5.5)
+    assert values(soap("GetSearchState", field("SearchToken", renewed)), "State") == ["Searching"]
+    state, first_page = recording_page(soap, renewed, maximum=1)
+    assert state == "Searching"
+    time.sleep(5.5)
+    assert time.monotonic() - started > 10
+    state, last_page = recording_page(soap, renewed)
+    assert state == "Completed"
+    assert {values(item, "RecordingToken")[0] for item in first_page + last_page} == tokens
+    assert len(first_page + last_page) == len(tokens)
+    for operation in ("GetRecordingSearchResults", "GetSearchState", "EndSearch"):
+        soap(operation, field("SearchToken", renewed), fault="InvalidToken", status=400)
+    soap("GetRecordingSearchResults", field("SearchToken", "unknown-search"), fault="InvalidToken", status=400)
+
+    ended = find_recordings(soap)
+    soap("EndSearch", field("SearchToken", ended))
+    soap("GetRecordingSearchResults", field("SearchToken", ended), fault="InvalidToken", status=400)
+    expiring = find_recordings(soap, lifetime="PT0.8S")
+    time.sleep(0.5)
+    assert recording_page(soap, expiring, maximum=1)[0] == "Searching"
+    time.sleep(1)
+    soap("GetRecordingSearchResults", field("SearchToken", expiring), fault="InvalidToken", status=400)
+    print("PASS concurrent distinct recording pages, eager results, 10-second keep-alive, expiry and terminal faults")
+
+
 def unpack(node):
     notice = node.find(f"{{{TT}}}Event")
     message = notice.find(f"{{{WSNT}}}Message/{{{TT}}}Message")
@@ -138,17 +304,149 @@ def unpack(node):
             values(node, "StartStateEvent")[0])
 
 
+def qualified(node, name):
+    prefix, local = name.split(":", 1)
+    return node.nsmap[prefix], local
+
+
+def archive_topics(soap):
+    topics = soap("GetEventProperties", service="event").find(f"{{{WSTOP}}}TopicSet/{{{TOPICS}}}RecordingHistory")
+    descriptions = {}
+    for kind in ("Track", "Recording"):
+        state = topics.find(f"{kind}/State")
+        assert state.get(f"{{{WSTOP}}}topic") in ("true", "1")
+        message = state.find(f"{{{TT}}}MessageDescription")
+        assert message.get("IsProperty") in ("true", "1")
+        source_fields = {item.attrib["Name"]: qualified(item, item.attrib["Type"])
+                         for item in message.findall(f"{{{TT}}}Source/{{{TT}}}SimpleItemDescription")}
+        data_fields = {item.attrib["Name"]: qualified(item, item.attrib["Type"])
+                       for item in message.findall(f"{{{TT}}}Data/{{{TT}}}SimpleItemDescription")}
+        expected = {"RecordingToken": (TT, "ReferenceToken")}
+        if kind == "Track":
+            expected["Track"] = TT, "ReferenceToken"
+        assert source_fields == expected
+        assert data_fields == {("IsDataPresent" if kind == "Track" else "IsRecording"): (XSD, "boolean")}
+        descriptions[f"RecordingHistory/{kind}/State"] = (source_fields.keys(), data_fields.keys())
+    return descriptions
+
+
+def check_notification(node, descriptions, token, tracks):
+    notice = node.find(f"{{{TT}}}Event")
+    topic_node = notice.find(f"{{{WSNT}}}Topic")
+    namespace, path = qualified(topic_node, topic_node.text)
+    assert namespace == TOPICS
+    expected_source, expected_data = descriptions[path]
+    message = notice.find(f"{{{WSNT}}}Message/{{{TT}}}Message")
+    source = {item.attrib["Name"]: item.attrib["Value"] for item in message.findall(f"{{{TT}}}Source/{{{TT}}}SimpleItem")}
+    data = {item.attrib["Name"]: item.attrib["Value"] for item in message.findall(f"{{{TT}}}Data/{{{TT}}}SimpleItem")}
+    assert source.keys() == expected_source and data.keys() == expected_data
+    assert source["RecordingToken"] == token
+    _, track, timestamp, _, virtual = unpack(node)
+    assert message.attrib["UtcTime"] == timestamp
+    assert message.attrib["PropertyOperation"] == ("Initialized" if virtual == "true" else "Changed")
+    if "Track" in source:
+        assert track in tracks
+
+
+def check_event_bounds(soap, descriptions):
+    recordings = soap("GetRecordings", service="recording")
+    recording, = [item for item in recordings
+                  if values(item, "SourceId") == ["urn:onvif-emulator:channel:Channel2"]]
+    token, = values(recording, "RecordingToken")
+    info = soap("GetRecordingInformation", field("RecordingToken", token))
+    begin = datetime.fromisoformat(values(info, "EarliestRecording")[0])
+    finish = datetime.fromisoformat(values(info, "LatestRecording")[0])
+    tracks = set(values(info, "TrackToken"))
+    assert tracks == set(values(recording, "TrackToken")) == {"Video"}
+    tick = timedelta(seconds=1)
+    starts = [(begin, "true")]
+    ends = [(finish, "false")]
+    for start, end, expected in (
+        (begin - tick, finish + tick, starts + ends),
+        (begin, finish, starts + ends),
+        (begin + tick, finish - tick, []),
+        (finish + tick, begin - tick, ends + starts),
+        (finish, begin, ends + starts),
+        (finish - tick, begin + tick, []),
+    ):
+        for initialize in (False, True):
+            events = page(soap, search(soap, start.isoformat(), end.isoformat(), scope=selectors(token),
+                                       filters=topic(), initialize=initialize))
+            for node in events:
+                check_notification(node, descriptions, token, tracks)
+            actual = [(datetime.fromisoformat(stamp), value, virtual)
+                      for _, _, stamp, value, virtual in map(unpack, events)]
+            expected_states = [(stamp, value, "false") for stamp, value in expected]
+            if initialize:
+                boundary = lambda stamp: (stamp, str(begin <= stamp < finish).lower(), "true")
+                expected_states.insert(0, boundary(start))
+                if end < start:
+                    position = next((i for i, event in enumerate(expected_states) if event[0] == end),
+                                    len(expected_states))
+                    expected_states.insert(position, boundary(end))
+            assert actual == expected_states, (start, end, initialize, actual, expected_states)
+    for start, end, match in ((begin, finish, starts[0]), (finish, begin, ends[0])):
+        node, = page(soap, search(soap, start.isoformat(), end.isoformat(), scope=selectors(token),
+                                  filters=topic(), matches=1))
+        check_notification(node, descriptions, token, tracks)
+        _, _, stamp, value, _ = unpack(node)
+        assert (datetime.fromisoformat(stamp), value) == match
+    print("PASS forward and reverse archive boundaries, virtual state, and first matching event")
+
+
+def check_event_renewal(soap, archive):
+    recording = archive["Channel0"]["recording"]
+    started = time.monotonic()
+    token = search(soap, utc(0), utc(25), scope=selectors(recording), filters=topic(), lifetime="PT3S")
+    created = time.monotonic()
+    time.sleep(1.5)
+    first, = page(soap, token, maximum=1, state="Searching")
+    first_fetched = time.monotonic()
+    assert first_fetched < started + 3
+    time.sleep(max(0, created + 3.25 - time.monotonic()))
+    assert time.monotonic() < first_fetched + 3
+    after_deadline, = page(soap, token, maximum=1, state="Searching")
+    assert unpack(first) != unpack(after_deadline)
+    time.sleep(3.25)
+    soap("GetEventSearchResults", field("SearchToken", token), fault="InvalidToken", status=400)
+    print("PASS partial event pages renew the session past its original deadline, then expire with matches pending")
+
+
 def coverage(soap, token, at):
     query = field("RecordingTokens", token) + field("Time", at)
     return soap("GetMediaAttributes", query)
 
 
-def check_search(soap):
+def prepare_archive(soap):
     fill(0, 1)
+    fill(2, start=1, end=42, template={"kind": "continuous"})
     initial = jobs()
-    assert set(initial) == {"Channel0", "Channel1"}
+    assert set(initial) == {"Channel0", "Channel1", "Channel2"}
+    expected = {"Channel0": [(0, 10), (15, 25)], "Channel1": [(0, 10), (15, 25)], "Channel2": [(1, 42)]}
+    recordings = {values(node, "RecordingToken")[0]: node for node in soap("GetRecordings", service="recording")}
+    assert set(recordings) == {entry["recording"] for entry in initial.values()}
+    for channel, spans in expected.items():
+        tracks = RECORDING_TRACKS[channel]
+        entry = initial[channel]
+        token = entry["recording"]
+        assert token and entry["mode"] == "Idle"
+        assert [(second(span["start"]), second(span["end"])) for span in entry["coverage"]] == spans
+        info = soap("GetRecordingInformation", field("RecordingToken", token))
+        assert values(info, "RecordingToken") == [token]
+        assert values(info, "RecordingStatus") == ["Stopped"]
+        assert track_identities(recordings[token]) == track_identities(info) == {(track, track) for track in tracks}
+        assert datetime.fromisoformat(values(info, "EarliestRecording")[0]) == datetime.fromisoformat(utc(spans[0][0]))
+        assert datetime.fromisoformat(values(info, "LatestRecording")[0]) == datetime.fromisoformat(utc(spans[-1][1]))
+    summary = soap("GetRecordingSummary")
+    assert values(summary, "NumberRecordings") == ["3"]
+    assert datetime.fromisoformat(values(summary, "DataFrom")[0]) == datetime.fromisoformat(utc(0))
+    assert datetime.fromisoformat(values(summary, "DataUntil")[0]) == datetime.fromisoformat(utc(42))
+    print("PASS three stopped recordings with known UTC bounds and Video, Audio, and Metadata tracks")
+    return initial
+
+
+def check_search(soap, initial):
     first, other = (initial[channel]["recording"] for channel in ("Channel0", "Channel1"))
-    assert [(second(span["start"]), second(span["end"])) for span in initial["Channel0"]["coverage"]] == [(0, 10), (15, 25), (30, 40)]
     union = (f'<tt:IncludedSources Type="{TT}/Profile"><tt:Token>ProfileToken0</tt:Token></tt:IncludedSources>'
              + selectors(other) + '<tt:RecordingInformationFilter>boolean(//Track[TrackType = "Video"])'
              ' and contains(//Source/Name, "Channel")</tt:RecordingInformationFilter>')
@@ -158,7 +456,10 @@ def check_search(soap):
     assert values(soap("GetSearchState", field("SearchToken", token)), "State") == ["Searching"]
     p1 = page(soap, token, 2, "Searching")
     assert {unpack(node)[0] for node in p1} == {first, other}
+    recording_snapshot = find_recordings(soap, selectors(first))
     admin({"action": "clear", "channel": "Channel0"})
+    snapshot_state, snapshot = recording_page(soap, recording_snapshot)
+    assert snapshot_state == "Completed" and values(snapshot[0], "EarliestRecording")
     p2 = page(soap, token, 2, "Searching")
     p3 = page(soap, token, 2)
     all_events = [unpack(node) for node in p1 + p2 + p3]
@@ -169,22 +470,25 @@ def check_search(soap):
     assert not page(soap, search(soap, utc(0), utc(42), scope=selectors(first), filters=topic()))
     info = soap("GetRecordingInformation", field("RecordingToken", first))
     assert not values(info, "EarliestRecording") and not values(info, "TrackToken")
-    assert values(soap("GetRecordingSummary"), "NumberRecordings") == ["2"]
+    state, cleared = recording_page(soap, find_recordings(soap, selectors(first)))
+    assert state == "Completed" and len(cleared) == 1
+    assert information_signature(cleared[0]) == information_signature(info[0])
+    assert values(soap("GetRecordingSummary"), "NumberRecordings") == ["3"]
     assert not values(coverage(soap, first, utc(2)), "TrackToken")
     fill(0)
 
     gap = search(soap, utc(12), utc(14), scope=selectors(first), filters=topic(), initialize=True)
     gap_events = [unpack(node) for node in page(soap, gap)]
-    assert {event[1] for event in gap_events} == {"Audio", "Video"}
+    assert {event[1] for event in gap_events} == {"Audio", "Video", "Metadata"}
     assert all(second(event[2]) == 12 and event[3:] == ("false", "true") for event in gap_events)
     gap = search(soap, utc(12), utc(14), scope=selectors(first), filters=topic())
     assert not page(soap, gap)
     reverse = search(soap, utc(16), utc(9), scope=selectors(first), filters=topic(), initialize=True)
     events = [unpack(node) for node in page(soap, reverse)]
-    assert [(second(e[2]), e[3], e[4]) for e in events] == sum(([(stamp, value, virtual)] * 2 for stamp, value, virtual in (
+    assert [(second(e[2]), e[3], e[4]) for e in events] == sum(([(stamp, value, virtual)] * 3 for stamp, value, virtual in (
         (16, "true", "true"), (15, "true", "false"), (10, "false", "false"), (9, "true", "true"))), [])
     actual = coverage(soap, first, utc(15))
-    assert set(values(actual, "TrackToken")) == {"Video", "Audio"} and "JPEG" in values(actual, "Encoding")
+    assert set(values(actual, "TrackToken")) == {"Video", "Audio", "Metadata"} and "JPEG" in values(actual, "Encoding")
     recordings = soap("GetRecordings", service="recording")
     matching = next(item for item in recordings if values(item, "RecordingToken") == [first])
     assert set(values(matching, "TrackToken")) == set(values(actual, "TrackToken"))
@@ -216,7 +520,7 @@ def job_mode(soap, job, mode):
     soap("SetRecordingJobMode", field("JobToken", job) + field("Mode", mode), service="recording")
 
 
-def check_mode_history(soap, first):
+def check_mode_history(soap, first, descriptions):
     token = jobs()["Channel0"]["job"]
     start = datetime.now(timezone.utc)
     job_mode(soap, token, "Active")
@@ -225,13 +529,17 @@ def check_mode_history(soap, first):
     job_mode(soap, token, "Idle")
     end = datetime.now(timezone.utc)
     result = search(soap, start.isoformat(), end.isoformat(), scope=selectors(first), filters=topic("Recording"))
-    modes = [unpack(node) for node in page(soap, result)]
+    notifications = page(soap, result)
+    for node in notifications:
+        check_notification(node, descriptions, first, set())
+    modes = [unpack(node) for node in notifications]
     assert [(event[0], event[1], event[3], event[4]) for event in modes] == [
         (first, None, "true", "false"), (first, None, "false", "false")]
     inside = datetime.fromisoformat(modes[0][2]) + timedelta(microseconds=1)
     virtual = search(soap, inside.isoformat(), inside.isoformat(), scope=selectors(first),
                      filters=topic("Recording"), initialize=True)
     event, = page(soap, virtual)
+    check_notification(event, descriptions, first, set())
     assert unpack(event)[3:] == ("true", "true")
     print("PASS recording mode transitions and virtual state")
 
@@ -246,19 +554,25 @@ def rtsp_clock(iso):
     return datetime.fromisoformat(iso).strftime("%Y%m%dT%H%M%S.%fZ")
 
 
-def play(uri, begin, end, selected=None):
+def play(uri, begin, end, selected=None, *, through=None):
     address = urlsplit(uri)
     client = Rtsp(address.hostname, address.port)
     session = None
     try:
         _, sdp = client.request("DESCRIBE", uri, "Accept: application/sdp\r\n")
         payload = jpeg_payload_type(sdp)
-        video = sdp.split(b"m=video", 1)[1].split(b"\nm=", 1)[0]
-        track = re.search(rb"(?m)^a=control:([^\r\n]+)", video)[1].decode()
-        track_uri = track if "://" in track else uri + "/" + track
-        response, _ = client.request("SETUP", track_uri,
-                                     "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nRequire: onvif-replay\r\n")
-        session = re.search(r"(?im)^Session:\s*([^;\r\n]+)", response)[1]
+        media_sections = re.split(rb"(?m)^m=", sdp)[1:]
+        video, = [index * 2 for index, media in enumerate(media_sections) if media.startswith(b"video ")]
+        for index, media in enumerate(media_sections):
+            track = re.search(rb"(?m)^a=control:([^\r\n]+)", media)[1].decode()
+            track_uri = track if "://" in track else uri + "/" + track
+            channel = index * 2
+            headers = (f"Transport: RTP/AVP/TCP;unicast;interleaved={channel}-{channel + 1}\r\n"
+                       "Require: onvif-replay\r\n")
+            if session:
+                headers += f"Session: {session}\r\n"
+            response, _ = client.request("SETUP", track_uri, headers)
+            session = re.search(r"(?im)^Session:\s*([^;\r\n]+)", response)[1]
         time_range = f"clock={rtsp_clock(begin)}-{rtsp_clock(end)}"
         client.request("PLAY", uri, f"Session: {session}\r\nRequire: onvif-replay\r\nRange: {time_range}\r\n",
                        expected=200 if selected else 457)
@@ -267,14 +581,15 @@ def play(uri, begin, end, selected=None):
             try:
                 while True:
                     channel, _ = client.interleaved()
-                    assert channel != 0, "Unexpected replay video RTP after 457"
+                    assert channel % 2, "Unexpected replay RTP after 457"
             except (socket.timeout, EOFError):
                 return
         client.socket.settimeout(5)
         deadline = time.monotonic() + 5
+        expected = datetime.fromisoformat(selected).timestamp()
         while time.monotonic() < deadline:
             channel, packet = client.interleaved()
-            if channel != 0:
+            if channel != video:
                 continue
             fragment, extension = jpeg_rtp(packet, payload, (1280, 720))
             if fragment != 0:
@@ -282,11 +597,13 @@ def play(uri, begin, end, selected=None):
             assert extension[:2] == b"\xab\xac", extension
             seconds = int.from_bytes(extension[4:8], "big") - 2208988800
             seconds += int.from_bytes(extension[8:12], "big") / 2**32
-            expected = datetime.fromisoformat(selected).timestamp()
-            assert expected - 0.02 <= seconds < expected + 1, (seconds, expected, extension)
             assert extension[13] == client.sequence & 255
-            return
-        raise AssertionError("Replay produced no JPEG frame")
+            if expected is not None:
+                assert expected - 0.02 <= seconds < expected + 1, (seconds, expected, extension)
+                expected = None
+            if through is None or seconds > through.timestamp():
+                return
+        raise AssertionError("Replay did not reach the requested JPEG timestamp")
     finally:
         try:
             if session:
@@ -320,23 +637,193 @@ def running(binary, config, log):
             yield
         except BaseException:
             output.seek(0)
-            print(output.read())
+            print("".join(output.readlines()[-160:]))
             raise
         finally:
             process.terminate()
             process.wait(timeout=10)
 
 
+def await_recording_change(read, ready):
+    deadline = time.monotonic() + 5
+    while True:
+        result = read()
+        if ready(result):
+            return result
+        assert time.monotonic() < deadline, "Expected recording coverage did not appear"
+        time.sleep(0.05)
+
+
+def check_active_coverage(soap, startup, recordings):
+    def lookup(token):
+        return soap("GetRecordingInformation", field("RecordingToken", token))[0]
+
+    def latest(info):
+        end, = values(info, "LatestRecording")
+        tracks = values(info, "DataTo")
+        assert tracks and set(tracks) == {end}
+        return datetime.fromisoformat(end)
+
+    token = recordings["Channel0"]["recording"]
+    await_recording_change(lambda: latest(lookup(token)), lambda end: end > startup)
+    for _ in range(10):
+        direct = lookup(token)
+        published = latest(direct)
+        results = [recording_page(soap, find_recordings(soap, selectors(token)), minimum=minimum)
+                   for minimum in (1, 100000)]
+        summary = soap("GetRecordingSummary")
+        media = coverage(soap, token, startup.isoformat())
+        if latest(lookup(token)) == published:
+            break
+    else:
+        raise AssertionError("Could not compare active Search responses within one publication interval")
+    assert published - startup >= timedelta(seconds=1)
+    assert (published - startup) % timedelta(seconds=1) == timedelta(0)
+    assert datetime.fromisoformat(values(summary, "DataUntil")[0]) == published
+    assert datetime.fromisoformat(values(media, "Until")[0]) == published
+    assert {datetime.fromisoformat(value) for value in values(media, "DataTo")} == {published}
+    for state, items in results:
+        assert state == "Completed" and len(items) == 1
+        assert information_signature(items[0]) == information_signature(direct)
+
+    snapshot = find_recordings(soap)
+    state, first_page = recording_page(soap, snapshot, maximum=1)
+    assert state == "Searching" and len(first_page) == 1
+    captured = latest(first_page[0])
+    await_recording_change(lambda: latest(lookup(token)), lambda end: end > captured)
+    state, rest = recording_page(soap, snapshot)
+    assert state == "Completed" and len(rest) == len(recordings) - 1
+    assert all(latest(item) == captured for item in rest)
+    assert {values(item, "RecordingToken")[0] for item in first_page + rest} == {
+        entry["recording"] for entry in recordings.values()}
+    state, fresh = recording_page(soap, find_recordings(soap, selectors(token)))
+    assert state == "Completed" and len(fresh) == 1 and latest(fresh[0]) > captured
+    print("PASS active coverage is consistent within a publication interval and stable across pages")
+
+
+def configure_recordings(config):
+    configure(config, True)
+    topology_path = config / "channels.config"
+    topology = json.loads(topology_path.read_text())
+    second_channel = topology["channels"][1]["media"]
+    profile = second_channel["MediaProfiles"][0]
+    profile["Metadata"] = second_channel["Metadata"][0]["token"]
+    profile.pop("AudioSource")
+    profile.pop("AudioEncoder")
+    topology_path.write_text(json.dumps(topology))
+    (config / "discovery.config").write_text(json.dumps({"enabled": False}))
+    (config / "recording_archive.json").unlink(missing_ok=True)
+    return topology
+
+
+def check_initial_metadata(soap, recordings, saved):
+    control = {values(item, "RecordingToken")[0]: item for item in soap("GetRecordings", service="recording")}
+    expected = {}
+    for channel, tracks in RECORDING_TRACKS.items():
+        token = recordings[channel]["recording"]
+        info = soap("GetRecordingInformation", field("RecordingToken", token))
+        assert track_identities(control[token]) == track_identities(info) == {(track, track) for track in tracks}
+        assert saved[channel]["source"]["metadata"] == str("Metadata" in tracks).lower()
+        if "Metadata" in tracks:
+            expected[token] = track_identities(info)
+    for predicate in (METADATA_FILTER, f"{VIDEO_FILTER} and {METADATA_FILTER}"):
+        state, found = recording_page(soap, find_recordings(soap, recording_filter(predicate)))
+        assert state == "Completed" and len(found) == len(expected)
+        assert {values(item, "RecordingToken")[0]: track_identities(item) for item in found} == expected
+
+
+def check_initial_archive(args, soap, directory):
+    config = directory / "initial"
+    topology = configure_recordings(config)
+    archive = config / "recording_archive.json"
+    profiles = {channel["token"]: channel["media"]["MediaProfiles"][0]["token"]
+                for channel in topology["channels"]}
+    before = datetime.now(timezone.utc)
+    with running(args.binary, config, directory / "initial.log"):
+        initial = jobs()
+        assert initial.keys() == profiles.keys()
+        assert {channel: (entry["profile"], entry["mode"]) for channel, entry in initial.items()} == {
+            channel: (profile, "Active") for channel, profile in profiles.items()}
+        job_list = soap("GetRecordingJobs", service="recording")
+        for item in job_list:
+            job, = values(item, "JobToken")
+            entry = next(entry for entry in initial.values() if entry["job"] == job)
+            assert values(item, "Mode") == ["Active"]
+            assert values(item, "Token") == [entry["profile"]]
+        assert len(job_list) == len(profiles)
+        saved = json.loads(archive.read_text())["recordings"]
+        boundary, = {int(entry["intervals"][0]["end"]) for entry in saved.values()}
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        startup = epoch + timedelta(microseconds=boundary)
+        assert before <= startup <= datetime.now(timezone.utc)
+        first_frame = startup - timedelta(days=1)
+        check_active_coverage(soap, startup, initial)
+        check_initial_metadata(soap, initial, saved)
+        for channel, entry in initial.items():
+            history, open_interval = saved[channel]["intervals"]
+            assert int(history["start"]) == boundary - 86_400_000_000
+            assert int(open_interval["start"]) == boundary and "end" not in open_interval
+            mode, = saved[channel]["modeHistory"]
+            assert int(mode["time"]) == boundary and mode["active"] == "true"
+            info = soap("GetRecordingInformation", field("RecordingToken", entry["recording"]))
+            assert datetime.fromisoformat(values(info, "EarliestRecording")[0]) == first_frame
+            assert datetime.fromisoformat(values(info, "LatestRecording")[0]) > startup
+        if not args.search_only:
+            uri = replay_uri(soap, initial["Channel0"]["recording"])
+            begin = (startup - timedelta(milliseconds=100)).isoformat()
+            play(uri, begin, (startup + timedelta(milliseconds=200)).isoformat(), begin, through=startup)
+            assert values(coverage(soap, initial["Channel0"]["recording"], startup.isoformat()), "TrackToken")
+        before_stop = datetime.now(timezone.utc)
+        for channel in ("Channel0", "Channel1"):
+            admin({"action": "stop", "channel": channel})
+        after_stop = datetime.now(timezone.utc)
+        committed = json.loads(archive.read_text())["recordings"]
+        for channel in ("Channel0", "Channel1"):
+            end = epoch + timedelta(microseconds=int(committed[channel]["intervals"][-1]["end"]))
+            assert before_stop <= end <= after_stop
+            info = soap("GetRecordingInformation", field("RecordingToken", initial[channel]["recording"]))
+            assert values(info, "RecordingStatus") == ["Stopped"]
+            assert {datetime.fromisoformat(value) for value in values(info, "LatestRecording") +
+                    values(info, "DataTo")} == {end}
+        admin({"action": "clear", "channel": "Channel1"})
+        stopped = jobs()
+    with running(args.binary, config, directory / "initial-restart.log"):
+        restored = jobs()
+        control = {values(item, "RecordingToken")[0]: item for item in soap("GetRecordings", service="recording")}
+        for channel, entry in restored.items():
+            assert track_identities(control[entry["recording"]]) == {(track, track) for track in RECORDING_TRACKS[channel]}
+        for channel in ("Channel0", "Channel1"):
+            assert restored[channel] == stopped[channel]
+        assert not restored["Channel1"]["coverage"]
+        resumed = restored["Channel2"]
+        assert resumed["mode"] == "Active" and resumed["job"] == initial["Channel2"]["job"]
+        assert resumed["coverage"][0]["start"] == initial["Channel2"]["coverage"][0]["start"]
+    print("PASS initial 24-hour coverage, saved Metadata tracks and predicates, and persisted stop and clear")
+
+
 def main(args):
     soap = Soap(args.contract)
     with tempfile.TemporaryDirectory(prefix="onvif-recording-storage-") as temporary:
         directory = Path(temporary)
+        check_initial_archive(args, soap, directory)
         config = directory / "configs"
-        configure(config, False)
-        (config / "discovery.config").write_text(json.dumps({"enabled": False}))
+        configure_recordings(config)
+        common = config / "common.config"
+        settings = json.loads(common.read_text())
+        settings["recording"]["initialize_archive"] = False
+        common.write_text(json.dumps(settings))
         with running(args.binary, config, directory / "search.log"):
-            first, other = check_search(soap)
-            check_mode_history(soap, first)
+            check_capabilities(soap)
+            check_empty_archive(soap)
+            assert not (config / "recording_archive.json").exists()
+            prepared = prepare_archive(soap)
+            check_recording_search(soap, prepared)
+            check_recording_sessions(soap, prepared)
+            descriptions = archive_topics(soap)
+            check_event_bounds(soap, descriptions)
+            check_event_renewal(soap, prepared)
+            first, other = check_search(soap, prepared)
+            check_mode_history(soap, first, descriptions)
             if args.search_only:
                 return
             check_replay(soap, first, other)
@@ -346,17 +833,18 @@ def main(args):
             time.sleep(0.1)
         restart = datetime.now(timezone.utc)
         with running(args.binary, config, directory / "restart.log"):
-            restored = jobs()
+            restored = await_recording_change(
+                jobs, lambda current: datetime.fromisoformat(current["Channel0"]["coverage"][-1]["start"]) >= restart)
             assert restored["Channel0"]["mode"] == "Active"
             assert restored["Channel0"]["recording"] == first
             assert restored["Channel0"]["job"] == before["Channel0"]["job"]
-            assert restored["Channel0"]["coverage"][:3] == before["Channel0"]["coverage"][:3]
+            assert restored["Channel0"]["coverage"][:2] == before["Channel0"]["coverage"][:2]
             assert restored["Channel1"] == before["Channel1"]
             latest = restored["Channel0"]["coverage"][-1]
             assert datetime.fromisoformat(latest["start"]) >= restart
             assert values(coverage(soap, first, latest["start"]), "TrackToken")
             history = page(soap, search(soap, utc(0), utc(42), scope=selectors(first), filters=topic()))
-            assert sorted({second(unpack(event)[2]) for event in history}) == [0, 10, 15, 25, 30, 40]
+            assert sorted({second(unpack(event)[2]) for event in history}) == [0, 10, 15, 25]
             uri = replay_uri(soap, first)
             play(uri, utc(12), utc(20), utc(15))
             admin({"action": "clear", "channel": "Channel0"})

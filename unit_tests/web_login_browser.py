@@ -122,9 +122,11 @@ def run(binary, screenshots):
     with tempfile.TemporaryDirectory(prefix="onvif-login-") as directory:
         configs = Path(directory) / "configs"
         shutil.copytree(root / "server_configs", configs)
+        (configs / "recording_archive.json").unlink(missing_ok=True)
         common = json.loads((configs / "common.config").read_text())
         common["authentication"] = "none"
         common["rtsp_metadata"]["enabled"] = False
+        common["recording"]["initialize_archive"] = False
         (configs / "common.config").write_text(json.dumps(common))
         users = json.loads((configs / "users.config").read_text())
         users["users"].extend([

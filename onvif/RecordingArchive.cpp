@@ -83,7 +83,7 @@ RecordingArchive::RecordingArchive(std::string path, Clock clock, std::mt19937_6
 	: path_(std::move(path)), clock_(std::move(clock)), monotonic_(std::move(monotonic)),
 	  phaseError_(std::move(phaseError)), random_(std::move(random))
 {
-	if (!std::filesystem::exists(path_))
+	if (!HasSavedArchive())
 		return;
 	Tree document;
 	boost::property_tree::read_json(path_, document);
@@ -168,8 +168,14 @@ std::vector<RecordingArchive::Span> RecordingArchive::View::Coverage(const Entry
 	for (const auto& interval : entry.intervals)
 	{
 		auto end = interval.end.value_or(now);
-		if (!interval.end && entry.phase)
-			end = std::min(end, entry.phase->end);
+		if (!interval.end)
+		{
+			if (entry.phase)
+				end = std::min(end, entry.phase->end);
+			// Publish only complete one-second chunks measured from the interval start.
+			const auto elapsed = Micros{Ticks(end) - Ticks(interval.start)};
+			end -= elapsed % std::chrono::seconds{1};
+		}
 		if (end > interval.start)
 			spans.push_back({interval.start, end, !interval.end && (!entry.phase || now < entry.phase->end)});
 	}
@@ -456,6 +462,32 @@ void RecordingArchive::Resume(const Available& available)
 		Save(std::move(candidate));
 		random_ = random;
 	}
+}
+
+bool RecordingArchive::HasSavedArchive() const
+{
+	return std::filesystem::exists(path_);
+}
+
+void RecordingArchive::InitializeContinuous(const std::vector<Source>& sources)
+{
+	std::lock_guard lock(mutex_);
+	if (HasSavedArchive())
+		return;
+
+	Entries candidate;
+	const auto now = std::chrono::time_point_cast<Micros>(clock_());
+	const auto steady = monotonic_();
+	auto random = random_;
+	for (const auto& source : sources)
+	{
+		auto& entry = Bind(candidate, source);
+		entry.intervals.push_back({now - std::chrono::hours(24), now});
+		ChangeMode(entry, true, now);
+		Open(entry, now, steady, random);
+	}
+	Save(std::move(candidate));
+	random_ = random;
 }
 
 void RecordingArchive::Advance(Steady::time_point steady)

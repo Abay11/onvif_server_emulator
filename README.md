@@ -63,7 +63,7 @@ simulation. [Administration WebUI guide](docs/WEB_UI.md)
 | Play a stream or send talkback audio | Open a live profile, choose TCP, UDP, or an HTTP/HTTPS tunnel, or send backchannel audio to a WAV capture. [Live delivery](docs/NVR_CHANNELS.md#live-delivery) · [RTSP tunnels](docs/RTSP_HTTP.md) · [Talkback](docs/RTSP_BACKCHANNEL.md) |
 | Reproduce an analytics event | Configure a rule in **Detectors**, select **Run detector once**, and watch for notifications in the **Event journal** or a PullPoint client. [Detector controls](docs/DETECTORS_UI.md) · [Analytics rules and modules](docs/ANALYTICS.md) · [PullPoint](docs/EVENT_DELIVERY.md#pullpoint-behavior) |
 | Consume metadata alongside video | Attach a metadata configuration to a profile to receive event notifications and, when configured, synthetic scene frames over RTSP. [Live metadata setup](docs/RTSP_METADATA.md) |
-| Search an archive and replay a time range | Start a simulated job in **Recording Storage**, search its archive, and request a replay URI for an archived interval. [Recording and replay](docs/NVR_CHANNELS.md#recording) |
+| Search an archive and replay a time range | Use **Recording Storage** to inspect footage, search the archive, and request a replay URI for an archived interval. [Recording and replay](docs/NVR_CHANNELS.md#recording) |
 
 <p align="center">
   <img src="server_configs/rs/snapshot.jpeg" width="440" alt="Bundled synthetic snapshot showing a courtyard, lawn, and walkway">
@@ -181,9 +181,10 @@ including `responses` and `rs`. After editing configuration, invoke ONVIF
 files without restarting the container.
 The environment variables in the examples override the corresponding IPv4 settings.
 
-The application must be able to write `channels.config` to persist SOAP
-profile changes. A read-only mount is suitable only when those operations are not
-needed. Without a mount, changes inside the container are lost when it is removed.
+The application needs a writable configuration directory for initial archive
+setup, recording changes, and persistent SOAP profile changes. For a read-only
+mount with an empty archive, set `recording.initialize_archive` to `false`.
+Without a mount, changes inside the container are lost when it is removed.
 See [the file streaming example](docs/WSL2.md#5-addresses-configuration-and-files)
 for an additional media mount.
 
@@ -373,8 +374,9 @@ Hello, Bye, Resolve, and IPv6 discovery are not implemented.
 
 ### Recording, search, and replay
 
-The server starts with an empty simulated archive. Use **Recording Storage** in the
-administration UI to configure a job for a selected channel and stream.
+The shipped configuration starts continuous main-stream jobs with 24 hours of
+synthetic coverage when there is no saved archive. Use **Recording Storage** in
+the administration UI to manage jobs and footage.
 Recording Control, Search, and Replay use the same persisted archive. The
 service files configure SOAP namespaces. See [recording operations and
 simulation limits](docs/NVR_CHANNELS.md#recording).

@@ -110,8 +110,16 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   `GetRecordingJobState` reports Idle transfer state for that gap.
 - `FindRecordings` takes `Scope`, optional `MaxMatches`, and
   `KeepAliveTime`. `GetRecordingSearchResults` takes a `SearchToken` and
-  optional result counts and wait time. An unknown search session produces
-  `InvalidToken`. Replay `GetReplayUri` takes `StreamSetup` and
+  optional result counts and wait time. Both result operations serve an eager
+  snapshot, return immediately when work is finished, and retire the token
+  with the final page. An unknown search session produces `InvalidToken`.
+  [Recording Search 26.06 §§5.2.3, 5.7–5.10](https://www.onvif.org/specs/srv/rsrch/ONVIF-RecordingSearch-Service-Spec.pdf)
+- Device `GetServices` lists the Search address for the request transport and
+  includes the Search capability element when `IncludeCapability` is true.
+  The payload is the same as Search `GetServiceCapabilities`.
+  [Core 26.06 §8.1.2.2](https://www.onvif.org/onvif/specs/core/ONVIF-Core-Specification.pdf)
+  [Device WSDL](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/device/wsdl/devicemgmt.wsdl)
+- Replay `GetReplayUri` takes `StreamSetup` and
   `RecordingToken`, with `NoRecording` for unknown archive identities and
   `InvalidStreamSetup` for unsupported transport selections. Search and replay
   use `READ_MEDIA` for these operations.
@@ -121,6 +129,10 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   come from the saved JPEG configuration. The validity bounds cover the
   contiguous interval, and search returns `InvalidToken` for an unknown
   recording. [Recording Search WSDL 26.06](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/search.wsdl)
+- For active synthetic recordings, Search and Replay expose complete one-second
+  chunks measured from the start of each open interval. Stopping a recording
+  commits its exact end, including any partial second. A Search session keeps
+  the coverage captured when it began.
 - `FindEvents` and `GetEventSearchResults` use `READ_MEDIA`. Search combines
   included sources and recordings, then applies the recording information
   filter. It supports the Concrete and ConcreteSet topic dialects, the
@@ -130,6 +142,8 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   session. The deprecated `GetSearchState` remains available for compatibility.
   Unknown, expired, finished, and wrong-kind result tokens return
   `InvalidToken`. Unsupported filters return `InvalidFilterFault`.
+  The generated Event topic set describes the archive's recording and track
+  state topics. These notifications are available through Search.
   [Recording Search 26.06 §§5.2, 5.9–5.10 and 5.19–5.22](https://www.onvif.org/specs/srv/rsrch/ONVIF-RecordingSearch-Service-Spec.pdf)
   [Pinned WSDL](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/search.wsdl)
 - Replay selects the next available sync point when a clock range starts

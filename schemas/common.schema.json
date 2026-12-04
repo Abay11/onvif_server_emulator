@@ -137,6 +137,17 @@
       "additionalProperties": false,
       "description": "Live RTSP event metadata and Media/Media2 metadata configuration, enabled by default. Individual profiles require a metadata configuration association."
     },
+    "recording": {
+      "type": "object",
+      "properties": {
+        "initialize_archive": {
+          "type": "boolean",
+          "default": false,
+          "description": "On startup without a saved archive, seed 24 hours of coverage and start continuous recording on each channel."
+        }
+      },
+      "additionalProperties": false
+    },
     "authenticationMethods": {
       "type": "array",
       "items": {

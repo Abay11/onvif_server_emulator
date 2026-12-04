@@ -17,3 +17,4 @@ docker/.devcontainer/
 .env
 .env.*
 output/
+server_configs/recording_archive.json

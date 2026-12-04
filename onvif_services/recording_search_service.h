@@ -4,6 +4,9 @@
 
 namespace osrv
 {
+inline constexpr auto RecordingSearchNamespace = "http://www.onvif.org/ver10/search/wsdl";
+boost::property_tree::ptree RecordingSearchCapabilities();
+
 class RecordingSearchService : public IOnvifService
 {
 public:

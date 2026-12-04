@@ -87,6 +87,11 @@ def main(binary):
         directory = Path(temporary)
         config = directory / "configs"
         configure(config, False)
+        (config / "recording_archive.json").unlink(missing_ok=True)
+        common = config / "common.config"
+        settings = json.loads(common.read_text())
+        settings["recording"]["initialize_archive"] = False
+        common.write_text(json.dumps(settings))
         discovery = config / "discovery.config"
         discovery.write_text(json.dumps({"enabled": False}))
         with (directory / "server.log").open("w+") as log:

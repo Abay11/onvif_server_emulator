@@ -3,6 +3,7 @@
 #include "../utility/MediaProfilesManager.h"
 #include "analytics_service.h"
 #include "deviceio_service.h"
+#include "recording_search_service.h"
 
 #include "../onvif/OnvifRequest.h"
 
@@ -294,6 +295,11 @@ struct GetServicesHandler : public OnvifRequestBase
 			const auto& caps = node.get_child("Capabilities", def);
 			if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver20/analytics/wsdl")
 				xml_service_node.add_child("tds:Capabilities.tan:Capabilities", analytics::serviceCapabilities(caps));
+			else if (isNeedIncludeCaps && ns == RecordingSearchNamespace)
+			{
+				envelope_tree.put("<xmlattr>.xmlns:tse", RecordingSearchNamespace);
+				xml_service_node.add_child("tds:Capabilities.tse:Capabilities", RecordingSearchCapabilities());
+			}
 			else if (isNeedIncludeCaps && !caps.empty())
 			{
 				const auto& ns_tag = maps.at(ns);

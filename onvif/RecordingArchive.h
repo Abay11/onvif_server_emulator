@@ -96,6 +96,8 @@ public:
 	void SetJobMode(std::string_view token, bool active, const Available& available);
 	void Suspend();
 	void Resume(const Available& available);
+	void InitializeContinuous(const std::vector<Source>& sources);
+	bool HasSavedArchive() const;
 	void Run(std::stop_token stop);
 	Time Now() const
 	{

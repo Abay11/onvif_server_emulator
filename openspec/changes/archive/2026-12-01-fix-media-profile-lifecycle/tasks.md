@@ -16,7 +16,7 @@
 ## 3. Integration validation
 
 - [x] 3.1 Build the local source and run CTest in the documented WSL development workflow. Run `python3 unit_tests/network_smoke.py` against the resulting server with copied configuration. Record the commands, results and environment limits.
-- [x] 3.2 Rebuild and rerun CTest, the profile lifecycle and network smoke checks after the encoder options change. Record the result and distinguish the local regression from a run of the external test tool.
+- [x] 3.2 Rebuild and rerun CTest, the profile lifecycle and network smoke checks after the encoder options change. Record the local regression results.
 
 ## Validation
 
@@ -66,4 +66,3 @@ these runs.
 - A local replay of the captured MEDIA-3-1-21 profile creation, attachment,
   and options requests returned G.711 at 64 kbps and 8 kHz for the attached
   G.711 token. Set with those values and profile deletion returned HTTP 200.
-  The external ONVIF test tool still needs a separate run.

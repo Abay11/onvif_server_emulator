@@ -20,12 +20,21 @@
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
 
 namespace osrv
 {
+boost::property_tree::ptree RecordingSearchCapabilities()
+{
+	boost::property_tree::ptree capabilities;
+	capabilities.put("<xmlattr>.MetadataSearch", false);
+	capabilities.put("<xmlattr>.GeneralStartEvents", false);
+	return capabilities;
+}
+
 namespace
 {
 using Tree = RecordingArchive::Tree;
@@ -37,7 +46,6 @@ using Span = RecordingArchive::Span;
 using Namespaces = std::map<std::string, std::string>;
 constexpr auto TopicNamespace = "http://www.onvif.org/ver10/topics";
 constexpr auto NotificationNamespace = "http://docs.oasis-open.org/wsn/b-2";
-constexpr auto SearchNamespace = "http://www.onvif.org/ver10/search/wsdl";
 
 Tree TrackInformation(const std::string& type, const std::string& begin, const std::string& end)
 {
@@ -345,7 +353,7 @@ struct Scope
 	bool hasSourceSelectors = false;
 	Filter filter = [](const Tree&) { return true; };
 
-	Scope(const Tree& request, const View& view, bool legacy)
+	Scope(const Tree& request, const View& view, const utility::media::MediaProfilesManager* profiles)
 	{
 		for (const auto& [field, item] : request)
 		{
@@ -361,7 +369,7 @@ struct Scope
 				const auto type = item.get<std::string>("<xmlattr>.Type", "");
 				if (type == "http://www.onvif.org/ver10/schema/Profile")
 					sources.insert(token->second.data());
-				else if (legacy && type.empty())
+				else if (profiles && type.empty())
 					legacySources.insert(token->second.data());
 			}
 			else if (name == "RecordingInformationFilter")
@@ -370,6 +378,23 @@ struct Scope
 		for (const auto& token : recordings)
 			if (std::ranges::none_of(view.entries, [&](const auto& entry) { return entry.token == token; }))
 				throw metadata::Fault("InvalidToken", "The recording does not exist");
+		if (profiles && !sources.empty())
+		{
+			const auto lock = profiles->Lock();
+			for (const auto& token : sources)
+			{
+				if (std::ranges::any_of(view.entries, [&](const auto& entry) { return entry.source.profile == token; }))
+					continue;
+				try
+				{
+					profiles->GetProfileByToken(token);
+				}
+				catch (const no_such_profile&)
+				{
+					throw metadata::Fault("InvalidSource", "The recording source does not exist");
+				}
+			}
+		}
 	}
 
 	bool Selects(const Entry& entry) const
@@ -488,15 +513,21 @@ struct Session
 	Time endpoint;
 	Steady::time_point expires;
 	Steady::duration lifetime;
+
+	std::size_t Size() const { return kind == Kind::Events ? events.size() : recordings.size(); }
 };
 
 class Search
 {
 public:
-	explicit Search(RecordingArchive& archive) : archive_(archive) {}
+	explicit Search(RecordingArchive& archive, const utility::media::MediaProfilesManager& profiles)
+		: archive_(archive), profiles_(profiles)
+	{
+	}
 
 	Tree Execute(const std::string& operation, const Tree& request, const Namespaces& namespaces)
 	{
+		std::lock_guard lock(mutex_);
 		const auto now = Steady::now();
 		std::erase_if(sessions_, [&](const auto& item) { return item.second.expires <= now; });
 		auto arg = [&](const char* key) {
@@ -505,10 +536,7 @@ public:
 		};
 		Tree result;
 		if (operation == "GetServiceCapabilities")
-		{
-			result.put("tse:Capabilities.<xmlattr>.MetadataSearch", false);
-			result.put("tse:Capabilities.<xmlattr>.GeneralStartEvents", false);
-		}
+			result.put_child("tse:Capabilities", RecordingSearchCapabilities());
 		else if (operation == "GetRecordingSummary")
 		{
 			const auto view = archive_.Read();
@@ -551,7 +579,7 @@ public:
 			Session session;
 			session.lifetime = KeepAlive(arg("KeepAliveTime"));
 			const auto view = archive_.Read();
-			const Scope selector(scope->second, view, !events);
+			const Scope selector(scope->second, view, events ? nullptr : &profiles_);
 			const auto limit = Limit(arg("MaxMatches"), std::numeric_limits<std::size_t>::max());
 			if (events)
 			{
@@ -594,39 +622,43 @@ public:
 			const bool events = session.kind == Session::Kind::Events;
 			if ((operation == "GetEventSearchResults" && !events) || (operation == "GetRecordingSearchResults" && events))
 				throw metadata::Fault("InvalidToken", "This search token belongs to a different search operation");
-			if (operation == "GetEventSearchResults")
-			{
-				Fields(request, namespaces, {"SearchToken", "MinResults", "MaxResults", "WaitTime"});
-				// An immutable search has already collected its matches, so it can return immediately.
-				if (const auto wait = arg("WaitTime"); !wait.empty())
-					KeepAlive(wait);
-				if (const auto minimum = arg("MinResults"); !minimum.empty())
-					ParseInteger(minimum);
-			}
-			session.expires = now + session.lifetime;
 			if (operation == "EndSearch")
 			{
 				result.put("tse:Endpoint", RecordingUtc(session.endpoint));
 				sessions_.erase(found);
 			}
 			else if (operation == "GetSearchState")
-				result.put("tse:State", events && session.index < session.events.size() ? "Searching" : "Completed");
+			{
+				result.put("tse:State", "Searching");
+				session.expires = Steady::now() + session.lifetime;
+			}
 			else
 			{
-				const auto size = events ? session.events.size() : session.recordings.size();
+				Fields(request, namespaces, {"SearchToken", "MinResults", "MaxResults", "WaitTime"});
+				// Both search kinds have already collected their matches. A minimum or
+				// wait time cannot make more results available to an eager search.
+				if (exns::find("MinResults", request) != request.not_found())
+					ParseInteger(arg("MinResults"));
+				if (exns::find("WaitTime", request) != request.not_found())
+					DurationSeconds(arg("WaitTime"));
+				const auto size = session.Size();
 				const auto limit = Limit(arg("MaxResults"), size);
 				const auto end = session.index + std::min(limit, size - session.index);
 				Tree list;
-				list.put("tt:SearchState", events && end < size ? "Searching" : "Completed");
+				list.put("tt:SearchState", end == size ? "Completed" : "Searching");
 				for (auto index = session.index; index < end; ++index)
 					if (events)
 						list.add_child("tt:Result", session.events[index].Xml());
 					else
 						list.add_child("tt:RecordingInformation", session.recordings[index]);
-				session.index = end;
 				result.put_child("tse:ResultList", list);
-				if (events && end == size)
+				if (end == size)
 					sessions_.erase(found);
+				else
+				{
+					session.index = end;
+					session.expires = Steady::now() + session.lifetime;
+				}
 			}
 		}
 		return result;
@@ -643,7 +675,7 @@ private:
 			auto namespaces = bindings;
 			BindNamespaces(node, namespaces);
 			next = std::find(next, order.end(), exns::get_element_without_ns(key));
-			if (next == order.end() || NamespaceOf(key, namespaces) != SearchNamespace)
+			if (next == order.end() || NamespaceOf(key, namespaces) != RecordingSearchNamespace)
 				throw well_formed();
 			++next;
 		}
@@ -712,19 +744,58 @@ private:
 		return static_cast<std::size_t>(limit);
 	}
 
-	static Steady::duration KeepAlive(std::string value)
+	static double DurationSeconds(std::string value)
 	{
 		boost::trim(value);
-		static const std::regex duration(
-				R"(^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$)");
-		std::smatch parts;
-		if (value.size() > 128 || !std::regex_match(value, parts, duration) || value == "P" || value.ends_with('T'))
+		const bool negative = value.starts_with('-');
+		std::string_view remaining(value);
+		remaining.remove_prefix(negative ? 1 : 0);
+		if (!remaining.starts_with('P'))
 			throw well_formed();
-		auto read = [&](std::size_t index) {
-			return parts[index].matched ? g_ascii_strtod(parts[index].str().c_str(), nullptr) : 0.;
-		};
-		const auto seconds = std::clamp(read(1) * 31536000 + read(2) * 2592000 + read(3) * 86400 +
-										 read(4) * 3600 + read(5) * 60 + read(6), 0.1, 3600.);
+		remaining.remove_prefix(1);
+		if (remaining.empty() || remaining.ends_with('T'))
+			throw well_formed();
+
+		constexpr std::string_view units = "YMDHMS";
+		constexpr double scale[] = {31536000, 2592000, 86400, 3600, 60, 1};
+		std::size_t next = 0;
+		bool time = false;
+		double seconds = 0;
+		while (!remaining.empty())
+		{
+			if (!time && remaining.starts_with('T'))
+			{
+				time = true;
+				next = 3;
+				remaining.remove_prefix(1);
+			}
+			const auto whole = remaining.find_first_not_of("0123456789");
+			if (whole == 0 || whole == std::string_view::npos)
+				throw well_formed();
+			auto length = whole;
+			if (remaining[length] == '.')
+			{
+				const auto digits = remaining.substr(length + 1).find_first_not_of("0123456789");
+				if (digits == 0 || digits == std::string_view::npos)
+					throw well_formed();
+				length += 1 + digits;
+			}
+			const auto unit = units.find(remaining[length], next);
+			if (unit == std::string_view::npos || (unit >= 3) != time || (length != whole && unit != 5))
+				throw well_formed();
+			seconds += g_ascii_strtod(remaining.data(), nullptr) * scale[unit];
+			next = unit + 1;
+			remaining.remove_prefix(length + 1);
+		}
+		return negative ? -seconds : seconds;
+	}
+
+	static Steady::duration KeepAlive(const std::string& value)
+	{
+		const auto duration = DurationSeconds(value);
+		if (duration < 0)
+			throw well_formed();
+		const auto seconds = std::clamp(duration, 0.1, 3600.);
 		return std::chrono::duration_cast<Steady::duration>(std::chrono::duration<double>(seconds));
 	}
 
@@ -817,6 +888,8 @@ private:
 	}
 
 	RecordingArchive& archive_;
+	const utility::media::MediaProfilesManager& profiles_;
+	std::mutex mutex_;
 	std::map<std::string, Session> sessions_;
 };
 
@@ -842,7 +915,7 @@ struct Handler : OnvifRequestBase
 		for (const Tree* node : {&requestEnvelope, &body, &operation})
 			BindNamespaces(*node, namespaces);
 		if ((name() == "FindEvents" || name() == "GetEventSearchResults") &&
-			NamespaceOf(exns::find(name(), body)->first, namespaces) != SearchNamespace)
+			NamespaceOf(exns::find(name(), body)->first, namespaces) != RecordingSearchNamespace)
 			throw well_formed();
 		bool resourceError = false;
 		try
@@ -877,7 +950,7 @@ RecordingSearchService::RecordingSearchService(const std::string& uri, const std
 																							 std::shared_ptr<IOnvifServer> server)
 	: IOnvifService(uri, name, server)
 {
-	auto search = std::make_shared<Search>(*server->GetServerConfigs()->archive);
+	auto search = std::make_shared<Search>(*server->GetServerConfigs()->archive, *server->MediaProfilesManager());
 	for (const auto* operation : {"GetServiceCapabilities", "GetRecordingSummary", "GetRecordingInformation", "GetMediaAttributes",
 								 "FindRecordings", "GetRecordingSearchResults", "FindEvents", "GetEventSearchResults",
 								 "GetSearchState", "EndSearch"})

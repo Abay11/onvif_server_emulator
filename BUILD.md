@@ -184,13 +184,14 @@ To customize configuration, mount the complete directory:
 docker run --rm --init --network host \
     -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
     -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
-    -v "$(pwd)/server_configs:/app/server_configs:ro" \
+    -v "$(pwd)/server_configs:/app/server_configs" \
     --name onvif-server-emul osrv-image:latest
 ```
 
-This read-only example is for scenarios without SOAP profile changes. Remove
-`:ro` and ensure write access when profile changes must persist to
-`channels.config`; see [custom configuration](README.md#custom-configuration-and-persistence).
+The shipped initial archive setup writes to the configuration directory.
+For a read-only mount with an empty archive, set `recording.initialize_archive`
+to `false` before adding `:ro` to the mount. See
+[custom configuration](README.md#custom-configuration-and-persistence).
 
 For a local-only TCP test with manual device registration:
 

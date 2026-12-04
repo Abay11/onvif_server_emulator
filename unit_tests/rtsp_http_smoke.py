@@ -240,9 +240,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix='osrv-tunnel-') as directory:
             config = Path(directory) / 'configs'
             shutil.copytree(ROOT / 'server_configs', config)
+            (config / 'recording_archive.json').unlink(missing_ok=True)
             common = json.loads((config / 'common.config').read_text())
             common.update(authentication='none', rtsp_metadata={'enabled': metadata}, http={'enabled': http},
-                          https={'enabled': https, 'certificate': '', 'private_key': ''})
+                          https={'enabled': https, 'certificate': '', 'private_key': ''},
+                          recording={'initialize_archive': False})
             common['advertised']['ipv4'] = '127.0.0.1'
             (config / 'common.config').write_text(json.dumps(common))
             discovery = json.loads((config / 'discovery.config').read_text())

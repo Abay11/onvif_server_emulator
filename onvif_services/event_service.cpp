@@ -506,6 +506,11 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	}
 	for (const auto& registration : generators)
 		additional_event_topics.push_back(registration.description);
+	additional_event_topics.push_back({"tns1:RecordingHistory/Recording/State",
+		{{"RecordingToken", "tt:ReferenceToken"}}, {{"IsRecording", "xsd:boolean"}}, true, {}});
+	additional_event_topics.push_back({"tns1:RecordingHistory/Track/State",
+		{{"RecordingToken", "tt:ReferenceToken"}, {"Track", "tt:ReferenceToken"}},
+		{{"IsDataPresent", "xsd:boolean"}}, true, {}});
 
 	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection",
 		"tt:MotionRegionDetector", "tt:LineDetector", "tt:LineCounting", "tt:FieldDetector",

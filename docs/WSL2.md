@@ -196,8 +196,9 @@ HTTP endpoint. IPv6 discovery, WS-Discovery Hello/Bye/Resolve, and multicast RTP
 are not added by this deployment; discovery currently answers IPv4 Probes.
 
 Use `server_configs` from your checkout. Mount the **complete** directory to
-`/app/server_configs` when customizing it. Use a writable mount to persist SOAP
-profile changes, or add `:ro` when those operations are not needed. Changes made
+`/app/server_configs` when customizing it. Use a writable mount for initial
+archive setup and persistent recording or profile changes. For a read-only mount
+with an empty archive, set `recording.initialize_archive` to `false`. Changes made
 by editing files can be applied through ONVIF
 [`SystemReboot`](SYSTEM_REBOOT.md), which restarts the application inside the same
 container. Do not edit only the ProbeMatch
@@ -212,7 +213,7 @@ For file streaming, mount media separately:
 docker run --rm --init --network host \
   -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
   -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
-  -v "$(pwd)/server_configs:/app/server_configs:ro" \
+  -v "$(pwd)/server_configs:/app/server_configs" \
   -v /mnt/c/Videos:/media:ro \
   osrv-image:latest
 ```

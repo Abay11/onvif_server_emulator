@@ -40,6 +40,64 @@ RecordingArchive::Source Source(const std::string& channel)
 }
 } // namespace
 
+BOOST_AUTO_TEST_CASE(recording_archive_seeds_one_shared_boundary_and_preserves_a_saved_empty_archive)
+{
+	ArchiveFile fixture;
+	auto now = RecordingArchive::Time{48h};
+	const auto startup = now;
+	RecordingArchive archive(fixture.path.string(), [&] { return now; });
+	archive.InitializeContinuous({Source("one"), Source("two")});
+	now += 1s;
+	const auto view = archive.Read();
+	BOOST_REQUIRE_EQUAL(view.entries.size(), 2);
+	for (const auto& entry : view.entries)
+	{
+		BOOST_CHECK(entry.active);
+		BOOST_REQUIRE_EQUAL(entry.modeHistory.size(), 1);
+		BOOST_CHECK(entry.modeHistory.front().time == startup);
+		const auto coverage = view.Coverage(entry);
+		BOOST_REQUIRE_EQUAL(coverage.size(), 1);
+		BOOST_CHECK(coverage.front().start == startup - 24h);
+		BOOST_CHECK(coverage.front().Contains(startup));
+		BOOST_CHECK(coverage.front().end == now);
+	}
+
+	ArchiveFile emptyFile;
+	RecordingArchive empty(emptyFile.path.string());
+	empty.InitializeContinuous({});
+	RecordingArchive reloaded(emptyFile.path.string());
+	reloaded.InitializeContinuous({Source("one")});
+	BOOST_CHECK(reloaded.Snapshot().empty());
+}
+
+BOOST_AUTO_TEST_CASE(recording_archive_publishes_completed_chunks_and_exact_stopped_bounds)
+{
+	ArchiveFile fixture;
+	const auto start = RecordingArchive::Time{1250ms};
+	auto now = start;
+	RecordingArchive archive(fixture.path.string(), [&] { return now; });
+	archive.Start(Source("one"));
+	const auto coverage = [&] {
+		const auto view = archive.Read();
+		return view.Coverage(view.entries.front());
+	};
+
+	now += 999ms;
+	BOOST_CHECK(coverage().empty());
+	now += 1ms;
+	BOOST_REQUIRE_EQUAL(coverage().size(), 1);
+	BOOST_CHECK(coverage().front().end == start + 1s);
+	now += 999ms;
+	BOOST_CHECK(coverage().front().end == start + 1s);
+	now += 1ms;
+	BOOST_CHECK(coverage().front().end == start + 2s);
+
+	now += 125ms;
+	archive.Stop("one");
+	BOOST_CHECK(coverage().front().end == start + 2125ms);
+	BOOST_CHECK(!coverage().front().open);
+}
+
 BOOST_AUTO_TEST_CASE(recording_archive_serializes_starts_and_preserves_gaps)
 {
 	ArchiveFile fixture;
