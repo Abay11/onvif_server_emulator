@@ -562,7 +562,7 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 		metadata_ = std::make_unique<MetadataStreams>(event_source_, *logger_, context_, std::move(scenes));
 
 	/* create a server instance */
-	server_ = GST_RTSP_SERVER(gst_rtsp_onvif_server_new());
+	server_ = server_configs_->archive ? NewArchiveReplayServer() : gst_rtsp_onvif_server_new();
 	profiles_ = std::make_shared<Profiles>();
 	g_signal_connect_data(server_, "client-connected", G_CALLBACK(Profiles::Connect),
 			new std::shared_ptr<Profiles>(profiles_), +[](gpointer value, GClosure*) {

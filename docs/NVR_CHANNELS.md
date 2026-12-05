@@ -246,6 +246,32 @@ timestamp extension carries the synthesized archive time. Gap and termination
 flags, accelerated delivery, and frame-type selection are outside the
 simulation.
 
+To reposition during forward synthetic archive replay, send an aggregate PLAY
+on the existing RTSP session with the desired UTC range. For example, after
+starting playback at 00:00:00 UTC and receiving footage past 00:00:05 UTC,
+send the following request using the recording URI and session from SETUP.
+
+```rtsp
+PLAY rtsp://127.0.0.1:8554/onvif/replay/RECORDING_TOKEN RTSP/1.0
+CSeq: 4
+Session: SESSION_ID
+Require: onvif-replay
+Range: clock=20200101T000005.000000Z-
+Immediate: yes
+```
+
+The server replaces the running segment on the negotiated UDP or interleaved TCP
+transports. It returns `200 OK` with the matching CSeq, the same Session, and
+RTP-Info for the tracks set up in that session. The first RTP packet on each
+track has an ONVIF extension (`0xABAC`) with the selected archive timestamp, the
+low byte of the new PLAY CSeq, and the discontinuity bit (`D=1`). Later packets
+carry the new sequence byte and follow the replacement segment's archive time.
+If the range contains no footage, `457 Invalid Range` leaves the previous
+segment playing with its original sequence byte. The exchange follows
+[ONVIF Streaming 26.06 §§6.3–6.5 and 6.10](https://www.onvif.org/onvif/specs/stream/ONVIF-Streaming-Spec.pdf#page=34)
+and uses the existing [Replay Control 21.12 §5.1](https://www.onvif.org/specs/2112/ONVIF-Replay-Service-Spec-v2112.pdf)
+`GetReplayUri` entry point and [pinned WSDL and schemas](NVR_PROTOCOL.md).
+
 Search `GetMediaAttributes` reports the saved JPEG encoding, resolution and frame
 rate for the requested interval. A query in a gap yields no media attributes
 for that recording. Cleared recordings retain their identities and omit data
@@ -326,8 +352,10 @@ The recording storage scenario checks the shipped profile and live RTP, the
 startup archive and metadata replay, and the upgrade of a saved Video and Audio
 archive. It also uses disposable three-channel catalogs to check the empty
 opt-out, track filters, event searches, RTSP ranges, Active job restart, and
-persistent clear. The test validates SOAP messages against the pinned ONVIF
-schemas.
+persistent clear. Immediate PLAY checks cover video-only UDP, all three tracks
+over interleaved TCP, repeat requests, concurrent sessions, bounded gap
+handling, and playback after a rejected range. The test validates SOAP messages
+against the pinned ONVIF schemas.
 
 ```bash
 python3 unit_tests/recording_storage_smoke.py --binary build/main --contract /contract

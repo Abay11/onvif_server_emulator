@@ -43,7 +43,7 @@ class Rtsp:
         self.buffer = b""
         self.sequence = 0
 
-    def request(self, method, url, headers="", expected=200):
+    def request(self, method, url, headers="", expected=200, *, on_interleaved=None):
         self.sequence += 1
         self.socket.sendall((f"{method} {url} RTSP/1.0\r\nCSeq: {self.sequence}\r\n"
                              f"{headers}\r\n").encode())
@@ -51,7 +51,9 @@ class Rtsp:
             self.read_until(1)
             if self.buffer[0] != ord("$"):
                 break
-            self.interleaved()
+            channel, packet = self.interleaved()
+            if on_interleaved:
+                on_interleaved(channel, packet)
         while b"\r\n\r\n" not in self.buffer:
             self.read_until(len(self.buffer) + 1)
         raw, self.buffer = self.buffer.split(b"\r\n\r\n", 1)
