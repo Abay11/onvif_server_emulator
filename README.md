@@ -346,15 +346,16 @@ ports; see [transport selection and client examples](docs/RTSP_HTTP.md).
 ### RTSP metadata (`common.config`)
 
 ONVIF event metadata configuration and streaming are enabled by default
-(`rtsp_metadata.enabled=true`, including when the setting is omitted). Set it to
-`false` to disable this feature. List/configure metadata through Media or
-Media2, attach a metadata configuration to a profile, then use that profile's
-`GetStreamUri` result. Clients can select metadata alone or with video/audio;
-PullPoint subscriptions receive notifications independently. Normal Docker
-runtime builds include the required GStreamer payloader.
+(`rtsp_metadata.enabled=true`, including when the setting is omitted). The
+shipped main profile `ProfileToken0` uses `MetadataToken0`. Use the profile's
+`GetStreamUri` result to select metadata alone or with video and audio. To
+disable metadata streaming, detach its configuration from all profiles through
+Media or Media2 before setting `rtsp_metadata.enabled=false`. PullPoint
+subscriptions receive notifications independently. Normal Docker runtime builds
+include the required GStreamer payloader.
 
-The example metadata catalog has two configurations with events enabled and no
-profile associations. Supported controls include event enable/disable, topic and
+The example metadata catalog has two configurations with events enabled.
+Supported controls include event enable/disable, topic and
 ItemFilter content filters, and media synchronization points. See
 [live RTSP metadata](docs/RTSP_METADATA.md) for SOAP operations, filter examples,
 persistence/session behavior and validation commands. Synthetic analytics scene

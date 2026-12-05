@@ -88,6 +88,8 @@ def main():
     request = lambda operation, body="", media2=False, expected=200: soap(
         args.host, args.http_port, operation, body, media2, expected, validate)
     originals = []
+    original_attachment = None
+    main_attached = False
     profile = None
     subscription = None
     try:
@@ -108,7 +110,10 @@ def main():
                                                  ("VideoSource", "VideoSrcConfigToken0")))
         profile_root = request("CreateProfile", "<m:Name>Stage4 filtered profile</m:Name>" + references, True)
         profile = profile_root.find(f".//{{{M2}}}Token").text
+        main_profile = request("GetProfile", "<m:ProfileToken>ProfileToken0</m:ProfileToken>")
+        original_attachment = main_profile.find(f".//{{{T}}}MetadataConfiguration")
         attach(args.host, args.http_port, "ProfileToken0")
+        main_attached = True
         attach(args.host, args.http_port, profile, "MetadataToken1", True)
         configuration = deepcopy(originals[1])
         configuration.tag = f"{{{M2}}}Configuration"
@@ -173,7 +178,11 @@ def main():
             call(subscription, "Unsubscribe")
         if profile:
             request("DeleteProfile", f"<m:Token>{profile}</m:Token>", True)
-        request("RemoveMetadataConfiguration", "<m:ProfileToken>ProfileToken0</m:ProfileToken>")
+        if main_attached:
+            if original_attachment is None:
+                request("RemoveMetadataConfiguration", "<m:ProfileToken>ProfileToken0</m:ProfileToken>")
+            else:
+                attach(args.host, args.http_port, "ProfileToken0", original_attachment.get("token"))
         for configuration in originals:
             request("SetMetadataConfiguration", ET.tostring(configuration, encoding="unicode") + "<m:ForcePersistence>true</m:ForcePersistence>")
 

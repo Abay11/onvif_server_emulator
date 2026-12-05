@@ -126,6 +126,10 @@ def run(binary, screenshots):
         common = json.loads((configs / "common.config").read_text())
         common["authentication"] = "none"
         common["rtsp_metadata"]["enabled"] = False
+        channels = configs / "channels.config"
+        topology = json.loads(channels.read_text())
+        topology["channels"][0]["media"]["MediaProfiles"][0]["Metadata"] = ""
+        channels.write_text(json.dumps(topology))
         common["recording"]["initialize_archive"] = False
         (configs / "common.config").write_text(json.dumps(common))
         users = json.loads((configs / "users.config").read_text())

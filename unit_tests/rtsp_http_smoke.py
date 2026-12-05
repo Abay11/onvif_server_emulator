@@ -247,6 +247,11 @@ def main():
                           recording={'initialize_archive': False})
             common['advertised']['ipv4'] = '127.0.0.1'
             (config / 'common.config').write_text(json.dumps(common))
+            if not metadata:
+                channels = config / 'channels.config'
+                topology = json.loads(channels.read_text())
+                topology['channels'][0]['media']['MediaProfiles'][0]['Metadata'] = ''
+                channels.write_text(json.dumps(topology))
             discovery = json.loads((config / 'discovery.config').read_text())
             discovery['interface_ipv4'] = '127.0.0.1'
             (config / 'discovery.config').write_text(json.dumps(discovery))

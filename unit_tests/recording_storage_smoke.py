@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -23,16 +24,24 @@ from config_validation_smoke import request as admin_request, wait
 from https_smoke import SOAP, request, values
 from network_smoke import Rtsp, jpeg_payload_type, jpeg_rtp
 from rtsp_forward_audio_smoke import configure
+from rtsp_metadata_smoke import Receiver
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = {
     "device": "http://www.onvif.org/ver10/device/wsdl",
     "event": "http://www.onvif.org/ver10/events/wsdl",
+    "media": "http://www.onvif.org/ver10/media/wsdl",
+    "media2": "http://www.onvif.org/ver20/media/wsdl",
     "search": "http://www.onvif.org/ver10/search/wsdl",
     "recording": "http://www.onvif.org/ver10/recording/wsdl",
     "replay": "http://www.onvif.org/ver10/replay/wsdl",
 }
-WSDL = {"device": "device/wsdl/devicemgmt", "event": "events/wsdl/event"}
+WSDL = {
+    "device": "ver10/device/wsdl/devicemgmt",
+    "event": "ver10/events/wsdl/event",
+    "media": "ver10/media/wsdl/media",
+    "media2": "ver20/media/wsdl/media",
+}
 TT = "http://www.onvif.org/ver10/schema"
 WSNT = "http://docs.oasis-open.org/wsn/b-2"
 WSTOP = "http://docs.oasis-open.org/wsn/t-1"
@@ -41,6 +50,7 @@ TOPICS = "http://www.onvif.org/ver10/topics"
 ROUTE = "/admin/api/recordings"
 KIND = {"kind": "randomized", "recordingMin": 10, "recordingMax": 10, "gapMin": 5, "gapMax": 5}
 VIDEO_FILTER = 'boolean(//Track[TrackType = "Video"])'
+AUDIO_FILTER = 'boolean(//Track[TrackType = "Audio"])'
 METADATA_FILTER = 'boolean(//Track[TrackType = "Metadata"])'
 RECORDING_TRACKS = {
     "Channel0": {"Video", "Audio", "Metadata"},
@@ -79,7 +89,7 @@ class Soap:
     def __init__(self, path):
         sys.path.insert(0, str(ROOT / "experiments/rtsp_metadata"))
         from contract import load_schema, load_service_schema
-        self.service = {name: load_service_schema(path, f"wsdl/ver10/{WSDL.get(name, name)}.wsdl", "26.06")
+        self.service = {name: load_service_schema(path, f"wsdl/{WSDL.get(name, 'ver10/' + name)}.wsdl", "26.06")
                         for name in SERVICE}
         self.fault = load_schema(path, resource_faults=True, release="26.06")
         wsdl = etree.parse(str(path / "specs/wsdl/ver10/search.wsdl"))
@@ -217,7 +227,7 @@ def check_recording_search(soap, archive):
     first, second_token, third = [archive[f"Channel{channel}"]["recording"] for channel in range(3)]
     all_tokens = {first, second_token, third}
     info = {token: soap("GetRecordingInformation", field("RecordingToken", token))[0] for token in all_tokens}
-    video, audio, metadata = VIDEO_FILTER, 'boolean(//Track[TrackType = "Audio"])', METADATA_FILTER
+    video, audio, metadata = VIDEO_FILTER, AUDIO_FILTER, METADATA_FILTER
     for expression, expected in (("", all_tokens), (video, all_tokens), (audio, {first}),
                                  (metadata, {first, second_token}), (f"{video} and {audio}", {first}),
                                  (f"{video} and {metadata}", {first, second_token}),
@@ -354,8 +364,13 @@ def check_event_bounds(soap, descriptions):
                   if values(item, "SourceId") == ["urn:onvif-emulator:channel:Channel2"]]
     token, = values(recording, "RecordingToken")
     info = soap("GetRecordingInformation", field("RecordingToken", token))
+    assert values(info, "RecordingToken") == [token]
+    assert values(info, "RecordingStatus") == ["Stopped"]
     begin = datetime.fromisoformat(values(info, "EarliestRecording")[0])
     finish = datetime.fromisoformat(values(info, "LatestRecording")[0])
+    interval = coverage(soap, token, (begin + (finish - begin) / 2).isoformat())
+    assert datetime.fromisoformat(values(interval, "From")[0]) == begin
+    assert datetime.fromisoformat(values(interval, "Until")[0]) == finish
     tracks = set(values(info, "TrackToken"))
     assert tracks == set(values(recording, "TrackToken")) == {"Video"}
     tick = timedelta(seconds=1)
@@ -554,7 +569,7 @@ def rtsp_clock(iso):
     return datetime.fromisoformat(iso).strftime("%Y%m%dT%H%M%S.%fZ")
 
 
-def play(uri, begin, end, selected=None, *, through=None):
+def play(uri, begin, end, selected=None, *, through=None, metadata=False):
     address = urlsplit(uri)
     client = Rtsp(address.hostname, address.port)
     session = None
@@ -563,6 +578,13 @@ def play(uri, begin, end, selected=None, *, through=None):
         payload = jpeg_payload_type(sdp)
         media_sections = re.split(rb"(?m)^m=", sdp)[1:]
         video, = [index * 2 for index, media in enumerate(media_sections) if media.startswith(b"video ")]
+        if metadata:
+            metadata_channel, = [index * 2 for index, media in enumerate(media_sections)
+                                 if media.startswith(b"application ")]
+            metadata_payload = int(re.search(rb"(?im)^a=rtpmap:(\d+) VND\.ONVIF\.METADATA/90000\r?$",
+                                             media_sections[metadata_channel // 2])[1])
+        metadata_sides = set()
+        video_ready = False
         for index, media in enumerate(media_sections):
             track = re.search(rb"(?m)^a=control:([^\r\n]+)", media)[1].decode()
             track_uri = track if "://" in track else uri + "/" + track
@@ -589,21 +611,28 @@ def play(uri, begin, end, selected=None, *, through=None):
         expected = datetime.fromisoformat(selected).timestamp()
         while time.monotonic() < deadline:
             channel, packet = client.interleaved()
+            if metadata and channel == metadata_channel:
+                # The synthetic empty XML document fits in one RTP packet.
+                assert packet[0] == 0x90 and packet[1] == (0x80 | metadata_payload)
+                extension_size = (1 + int.from_bytes(packet[14:16], "big")) * 4
+                assert etree.fromstring(packet[12 + extension_size:]).tag == f"{{{TT}}}MetadataStream"
+                stamp = replay_timestamp(packet[12:12 + extension_size], client.sequence)
+                if stamp != through.timestamp():
+                    metadata_sides.add(stamp > through.timestamp())
             if channel != video:
                 continue
             fragment, extension = jpeg_rtp(packet, payload, (1280, 720))
             if fragment != 0:
                 continue
-            assert extension[:2] == b"\xab\xac", extension
-            seconds = int.from_bytes(extension[4:8], "big") - 2208988800
-            seconds += int.from_bytes(extension[8:12], "big") / 2**32
-            assert extension[13] == client.sequence & 255
+            seconds = replay_timestamp(extension, client.sequence)
             if expected is not None:
                 assert expected - 0.02 <= seconds < expected + 1, (seconds, expected, extension)
                 expected = None
             if through is None or seconds > through.timestamp():
+                video_ready = True
+            if video_ready and (not metadata or metadata_sides == {False, True}):
                 return
-        raise AssertionError("Replay did not reach the requested JPEG timestamp")
+        raise AssertionError("Replay did not deliver the requested coverage")
     finally:
         try:
             if session:
@@ -613,6 +642,13 @@ def play(uri, begin, end, selected=None, *, through=None):
             pass
         finally:
             client.socket.close()
+
+
+def replay_timestamp(extension, sequence):
+    assert extension[:2] == b"\xab\xac", extension
+    assert extension[13] == sequence & 255
+    seconds = int.from_bytes(extension[4:8], "big") - 2208988800
+    return seconds + int.from_bytes(extension[8:12], "big") / 2**32
 
 
 def check_replay(soap, first, other):
@@ -710,6 +746,7 @@ def configure_recordings(config):
     profile["Metadata"] = second_channel["Metadata"][0]["token"]
     profile.pop("AudioSource")
     profile.pop("AudioEncoder")
+    topology["channels"][2]["media"]["MediaProfiles"][0]["Metadata"] = ""
     topology_path.write_text(json.dumps(topology))
     (config / "discovery.config").write_text(json.dumps({"enabled": False}))
     (config / "recording_archive.json").unlink(missing_ok=True)
@@ -730,6 +767,107 @@ def check_initial_metadata(soap, recordings, saved):
         state, found = recording_page(soap, find_recordings(soap, recording_filter(predicate)))
         assert state == "Completed" and len(found) == len(expected)
         assert {values(item, "RecordingToken")[0]: track_identities(item) for item in found} == expected
+
+
+def check_shipped_profile(soap):
+    profile, = soap("GetProfile", field("ProfileToken", "ProfileToken0"), service="media")
+    assert profile.find(f"{{{TT}}}MetadataConfiguration").get("token") == "MetadataToken0"
+    profile, = soap("GetProfiles", field("Token", "ProfileToken0") + field("Type", "Metadata"), service="media2")
+    assert profile.find(f".//{{{SERVICE['media2']}}}Metadata").get("token") == "MetadataToken0"
+
+
+def check_shipped_archive(args, soap, directory):
+    config = directory / "shipped"
+    shutil.copytree(ROOT / "server_configs", config, ignore=shutil.ignore_patterns("recording_archive.json"))
+    common = config / "common.config"
+    settings = json.loads(common.read_text())
+    settings["authentication"] = "none"
+    common.write_text(json.dumps(settings))
+    archive = config / "recording_archive.json"
+    before = datetime.now(timezone.utc)
+    with running(args.binary, config, directory / "shipped.log"):
+        check_shipped_profile(soap)
+        if not args.search_only:
+            response = soap("GetStreamUri", field("Protocol", "RTSP") + field("ProfileToken", "ProfileToken0"),
+                            service="media2")
+            address = urlsplit(values(response, "Uri")[0])
+            receiver = Receiver(address.hostname, address.port, address.path.lstrip("/"), "tcp", mode="all")
+            try:
+                deadline = time.monotonic() + 10
+                while receiver.seen_media != {"video", "audio", "application"} and time.monotonic() < deadline:
+                    receiver.packet()
+                assert receiver.seen_media == {"video", "audio", "application"}
+            finally:
+                receiver.close()
+            print("PASS shipped Media and Media2 Metadata association, live SDP, and Video, Audio and Metadata RTP")
+
+        recordings = jobs()
+        assert set(recordings) == {"Channel0"}
+        entry = recordings["Channel0"]
+        assert entry["profile"] == "ProfileToken0" and entry["mode"] == "Active"
+        saved = json.loads(archive.read_text())["recordings"]
+        history, current = saved["Channel0"]["intervals"]
+        assert history["end"] == current["start"]
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        startup = epoch + timedelta(microseconds=int(history["end"]))
+        assert before <= startup <= datetime.now(timezone.utc)
+        initial = startup - timedelta(days=1)
+        assert epoch + timedelta(microseconds=int(history["start"])) == initial
+
+        token = entry["recording"]
+        def lookup():
+            return soap("GetRecordingInformation", field("RecordingToken", token))[0]
+
+        through = startup + timedelta(seconds=2)
+        info = await_recording_change(
+            lookup, lambda item: datetime.fromisoformat(values(item, "LatestRecording")[0]) >= through)
+        control, = soap("GetRecordings", service="recording")
+        assert values(control, "RecordingToken") == [token]
+        assert track_identities(control) == track_identities(info) == {
+            (track, track) for track in RECORDING_TRACKS["Channel0"]}
+        assert datetime.fromisoformat(values(info, "EarliestRecording")[0]) == initial
+        if not args.search_only:
+            begin = (startup - timedelta(milliseconds=250)).isoformat()
+            play(replay_uri(soap, token), begin, through.isoformat(), begin, through=startup, metadata=True)
+            print("PASS shipped archive has 24 hours of initial coverage and replays Metadata across startup")
+
+
+def check_saved_audio_video_archive(args, soap, directory):
+    config = directory / "saved-audio-video"
+    configure_recordings(config)
+    path = config / "channels.config"
+    topology = json.loads(path.read_text())
+    profiles = topology["channels"][0]["media"]["MediaProfiles"]
+    metadata = profiles[0]["Metadata"]
+    profiles[0]["Metadata"] = ""
+    topology["channels"] = topology["channels"][:1]
+    path.write_text(json.dumps(topology))
+    archive = config / "recording_archive.json"
+    with running(args.binary, config, directory / "saved-audio-video.log"):
+        admin({"action": "stop", "channel": "Channel0"})
+        entry = jobs()["Channel0"]
+        saved = json.loads(archive.read_text())["recordings"]
+
+    profiles[0]["Metadata"] = metadata
+    path.write_text(json.dumps(topology))
+    with running(args.binary, config, directory / "saved-audio-video-restart.log"):
+        check_shipped_profile(soap)
+        assert jobs() == {"Channel0": entry}
+        assert json.loads(archive.read_text())["recordings"] == saved
+        token = entry["recording"]
+        control, = soap("GetRecordings", service="recording")
+        assert values(control, "RecordingToken") == [token]
+        assert track_identities(control) == {("Audio", "Audio"), ("Video", "Video")}
+        job, = soap("GetRecordingJobs", service="recording")
+        assert values(job, "JobToken") == [entry["job"]]
+        for expression in (METADATA_FILTER, f"{VIDEO_FILTER} and {METADATA_FILTER}"):
+            assert recording_page(soap, find_recordings(soap, recording_filter(expression))) == ("Completed", [])
+        for expression in (VIDEO_FILTER, AUDIO_FILTER, f"{VIDEO_FILTER} and {AUDIO_FILTER}"):
+            state, hits = recording_page(soap, find_recordings(soap, recording_filter(expression)))
+            assert state == "Completed" and len(hits) == 1
+            assert values(hits[0], "RecordingToken") == [token]
+            assert track_identities(hits[0]) == track_identities(control)
+        print("PASS upgrade preserves saved Video and Audio descriptors, coverage and tokens, and track filtering")
 
 
 def check_initial_archive(args, soap, directory):
@@ -805,6 +943,8 @@ def main(args):
     soap = Soap(args.contract)
     with tempfile.TemporaryDirectory(prefix="onvif-recording-storage-") as temporary:
         directory = Path(temporary)
+        check_shipped_archive(args, soap, directory)
+        check_saved_audio_video_archive(args, soap, directory)
         check_initial_archive(args, soap, directory)
         config = directory / "configs"
         configure_recordings(config)

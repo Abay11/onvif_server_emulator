@@ -177,11 +177,25 @@ Active continuous job on each channel's first video-capable profile in
 `channels.config`. All channels share a UTC boundary. The server seeds the
 preceding 24 hours of synthetic footage and continues recording from that
 boundary. Each channel needs a video-capable profile, and the configuration
-directory must be writable.
+directory must be writable. The shipped main profile `ProfileToken0` uses
+`MetadataToken0`. With the shipped metadata transport setting enabled, its live
+stream and fresh archive both contain Video, Audio, and Metadata.
 
 Set `recording.initialize_archive` to `false` for a fresh empty archive and
 explicit job setup. Older configuration files that omit this setting also start
 empty. An existing archive takes precedence, including after a stop or clear.
+
+Adding Metadata to a live profile preserves the recording and job tokens,
+saved track descriptors, and historical intervals of an existing archive.
+Recordings saved with Video and Audio still match filters for those tracks.
+To create a Metadata-enabled recording on an unused channel, enable
+`rtsp_metadata.enabled`, associate a Metadata configuration with the desired
+profile, and select that profile when starting or filling the recording in
+**Recording Storage**. If the only channel already has a saved recording,
+copy the configuration files and resources to a separate writable directory
+without `recording_archive.json`. Check the profile association and start the
+server with that directory. With `recording.initialize_archive=true`, startup
+creates a fresh recording from the first video-capable profile.
 
 For a channel without a recording, select a stream and start simulation in
 **Recording Storage**. This creates the channel's recording and job. The job
@@ -259,23 +273,28 @@ advertised RTSP or tunnel endpoint. See the
 3. Use Recording Control `GetRecordings` to find the channel by its source
    name and copy the returned `RecordingToken`. Call Search
    `GetRecordingInformation` with that token and confirm its tracks and UTC
-   bounds. For an event search, choose a completed interval from the channel's
-   coverage and use `GetMediaAttributes` inside it to confirm that footage is
-   available. `EarliestRecording` and `LatestRecording` can span gaps.
+   bounds. An empty or unknown token returns `ter:InvalidArgVal` with subcode
+   `ter:InvalidToken`. For an event search, choose a known completed interval
+   from the channel's coverage and call `GetMediaAttributes` with the same
+   token and a time inside the interval. Use its `From` and `Until` to confirm
+   the contiguous bounds. `EarliestRecording` and `LatestRecording` can span
+   gaps.
 4. Send `FindEvents` with the recording token in `Scope.IncludedRecordings`
-   and the confirmed UTC interval. Use `RecordingHistory/Recording/State` or
-   `RecordingHistory/Track/State` in the ONVIF topics namespace for archive
-   event filters. To query mode transitions, start and stop the job and select
-   a range that includes those transitions. Historical
-   fills produce track-availability transitions.
+   and the confirmed UTC bounds as `StartPoint` and `EndPoint`. Reverse those
+   bounds to search newest first. Discover the archive topics with
+   `GetEventProperties` and select `RecordingHistory/Recording/State` or
+   `RecordingHistory/Track/State` in the ONVIF topics namespace. To query mode
+   transitions, start and stop the job and select a range that includes those
+   transitions. Historical fills produce track-availability transitions.
 
 ## Validation in WSL
 
-The recording storage scenario uses disposable three-channel catalogs. It
-checks the startup archive and empty opt-out, verifies three explicit track
-combinations and validates Search against the pinned schemas,
-checks RTSP range and RTP timestamps, restarts an Active job, and verifies
-that a clear persists on the selected channel.
+The recording storage scenario checks the shipped profile and live RTP, the
+startup archive and metadata replay, and the upgrade of a saved Video and Audio
+archive. It also uses disposable three-channel catalogs to check the empty
+opt-out, track filters, event searches, RTSP ranges, Active job restart, and
+persistent clear. The test validates SOAP messages against the pinned ONVIF
+schemas.
 
 ```bash
 python3 unit_tests/recording_storage_smoke.py --binary build/main --contract /contract

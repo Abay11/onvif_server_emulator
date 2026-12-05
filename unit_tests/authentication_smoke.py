@@ -125,6 +125,10 @@ def run(binary):
         shutil.copytree(root / "server_configs", configs)
         common = json.loads((configs / "common.config").read_text())
         common["rtsp_metadata"]["enabled"] = False
+        channels = configs / "channels.config"
+        topology = json.loads(channels.read_text())
+        topology["channels"][0]["media"]["MediaProfiles"][0]["Metadata"] = ""
+        channels.write_text(json.dumps(topology))
         common["networkDelaySimulation"]["milliseconds"] = 0
         users = json.loads((configs / "users.config").read_text())
         users["users"].append({"login": "disabled", "password": "disabled", "type": "administrator", "enabled": False})

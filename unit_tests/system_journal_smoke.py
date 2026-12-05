@@ -55,6 +55,10 @@ def main():
         common_file = configs / "common.config"
         common = json.loads(common_file.read_text())
         common["rtsp_metadata"]["enabled"] = False
+        channels = configs / "channels.config"
+        topology = json.loads(channels.read_text())
+        topology["channels"][0]["media"]["MediaProfiles"][0]["Metadata"] = ""
+        channels.write_text(json.dumps(topology))
         users_file = configs / "users.config"
         users = json.loads(users_file.read_text())
         users["users"][0]["password"] = "journal-secret-must-not-leak"

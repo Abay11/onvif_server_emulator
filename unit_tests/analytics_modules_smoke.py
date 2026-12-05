@@ -229,6 +229,7 @@ def main():
         topology = configs / "channels.config"
         data = json.loads(topology.read_text())
         media = data["channels"][0]["media"]
+        media["MediaProfiles"][0]["Metadata"] = ""
         media["Analytics"].append({"token": "EmptyModules", "Name": "Empty", "rules": [],
                                    "supportedSceneModules": [], "sceneModules": []})
         media["VideoSource"][0]["CompatibleAnalyticsConfigurations"].append("EmptyModules")

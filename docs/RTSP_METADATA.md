@@ -33,8 +33,10 @@ setting without configuration changes.
 
 With the transport enabled, Media and Media2 expose metadata configuration APIs.
 The bundled channel in `channels.config` has two reusable configurations,
-`MetadataToken0` and `MetadataToken1`, initially enabling all events. Profiles are
-initially unattached: enabling the transport alone does not add a metadata track.
+`MetadataToken0` and `MetadataToken1`, initially enabling all events. The shipped
+main profile `ProfileToken0` uses `MetadataToken0`. Enabling the transport for a
+custom catalog requires a metadata association on each profile that should
+expose an application track.
 Older configuration directories need the `Metadata` catalog from the example.
 Detach metadata from all profiles before disabling the transport. Startup rejects
 persisted metadata associations when the switch is false, and Media2 rejects
