@@ -682,15 +682,20 @@ def rtsp_header(response, name):
     return re.search(rf"(?im)^{name}:[ \t]*([^\r\n]+)", response)[1]
 
 
-def replay_play(client, uri, session, start, stop=None, *, immediate=False, expected=200, on_interleaved=None):
+def replay_play(client, uri, session, start, stop=None, *, immediate=False, rate_control=True,
+                expected=200, on_interleaved=None):
     clock = f"{rtsp_clock(start)}-{rtsp_clock(stop) if stop else ''}"
     headers = f"Session: {session}\r\nRequire: onvif-replay\r\nRange: clock={clock}\r\n"
     if immediate:
         headers += "Immediate: yes\r\n"
+    if not rate_control:
+        headers += "Rate-Control: no\r\n"
     response, _ = client.request("PLAY", uri, headers, expected, on_interleaved=on_interleaved)
     assert int(rtsp_header(response, "CSeq")) == client.sequence
     if expected == 200:
         assert rtsp_header(response, "Session").split(";")[0] == session
+        if not rate_control:
+            assert rtsp_header(response, "Rate-Control") == "no"
         return {url: (int(seq), int(timestamp)) for url, seq, timestamp in
                 re.findall(r"url=([^;,]+);seq=(\d+);rtptime=(\d+)", rtsp_header(response, "RTP-Info"))}
 
@@ -704,7 +709,7 @@ def check_replay_start(packet, extension, play_sequence, selected, info):
     return stamp
 
 
-def check_immediate_udp(soap, recording):
+def check_immediate_udp(soap, recording, *, rate_control=True):
     uri = replay_uri(soap, recording, "UDP")
     address = urlsplit(uri)
     receivers, port = udp_pair()
@@ -720,28 +725,38 @@ def check_immediate_udp(soap, recording):
             response, _ = client.request("SETUP", track, "Require: onvif-replay\r\n"
                                          f"Transport: RTP/AVP;unicast;client_port={port}-{port + 1}\r\n")
             session = rtsp_header(response, "Session").split(";")[0]
-            assert f"client_port={port}-{port + 1}" in rtsp_header(response, "Transport")
+            transport = rtsp_header(response, "Transport")
+            assert f"client_port={port}-{port + 1}" in transport
+            server_port = int(re.search(r"server_port=(\d+)-\d+", transport)[1])
+            receivers[0].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
             receivers[0].settimeout(3)
 
             def receive():
-                packet = receivers[0].recv(65536)
+                packet, source = receivers[0].recvfrom(65536)
+                assert source[1] == server_port, source
                 fragment, extension = jpeg_rtp(packet, payload, (1280, 720))
                 assert extension[:2] == b"\xab\xac", extension
                 return packet, fragment, extension
 
-            info = replay_play(client, uri, session, utc(0))
+            info = replay_play(client, uri, session, utc(0), rate_control=rate_control)
             assert set(info) == {track}
             old_sequence = client.sequence
             packet, fragment, extension = receive()
             assert fragment == 0
             initial = check_replay_start(packet, extension, old_sequence, utc(0), info[track])
-            while True:
+            started = time.monotonic()
+            deadline = started + 10
+            while time.monotonic() < deadline:
                 packet, fragment, extension = receive()
                 if fragment == 0 and replay_timestamp(extension, old_sequence) > initial + 5.2:
                     break
+            else:
+                raise TimeoutError("UDP replay did not pass the seek target")
+            elapsed = time.monotonic() - started
+            assert (elapsed >= 4.5) == rate_control, (rate_control, elapsed)
 
             deadline = time.monotonic() + 3
-            info = replay_play(client, uri, session, utc(5), immediate=True)
+            info = replay_play(client, uri, session, utc(5), immediate=True, rate_control=rate_control)
             assert set(info) == {track}
             while True:
                 assert time.monotonic() < deadline, "UDP replay did not switch before the initial range ended"
@@ -765,17 +780,21 @@ def check_immediate_udp(soap, recording):
     finally:
         for receiver in receivers:
             receiver.close()
-    print("PASS same-session immediate PLAY on the original video-only UDP transport")
+    mode = "default pacing" if rate_control else "Rate-Control: no"
+    print(f"PASS same-session immediate PLAY on the original video-only UDP transport with {mode}")
 
 
 class InterleavedReplay:
-    def __init__(self, client, uri):
+    def __init__(self, client, uri, rate_control):
         self.client = client
         self.uri = uri
         self.session = None
         self.pending = deque()
         self.tracks = {}
+        self.clock_rates = {}
         self.sequence = None
+        self.rate_control = rate_control
+        self.sender_reports = 0
         client.socket.settimeout(4)
         _, sdp = client.request("DESCRIBE", uri, "Accept: application/sdp\r\n")
         for index, media in enumerate(re.split(rb"(?m)^m=", sdp)[1:]):
@@ -788,25 +807,47 @@ class InterleavedReplay:
             if self.session:
                 headers += f"Session: {self.session}\r\n"
             response, _ = client.request("SETUP", track, headers)
+            assert f"interleaved={channel}-{channel + 1}" in rtsp_header(response, "Transport")
             session = rtsp_header(response, "Session").split(";")[0]
             assert self.session is None or session == self.session
             self.session = session
             self.tracks[channel] = (track, kind, int(payload))
+            mapping = re.search(rb"(?m)^a=rtpmap:" + payload + rb" [^/]+/(\d+)", media)
+            self.clock_rates[channel] = int(mapping[1]) if mapping else {0: 8000, 8: 8000}[int(payload)]
         assert {kind for _, kind, _ in self.tracks.values()} == {b"video", b"audio", b"application"}
+
+    def check_rtcp(self, channel, packet):
+        assert channel - 1 in self.tracks, channel
+        if self.rate_control:
+            return
+        while packet:
+            assert len(packet) >= 4 and packet[0] >> 6 == 2, packet
+            length = 4 * (1 + int.from_bytes(packet[2:4], "big"))
+            assert length <= len(packet), packet
+            if packet[1] == 200:
+                assert length >= 28 and packet[8:20] == bytes(12), packet[:length]
+                self.sender_reports += 1
+            packet = packet[length:]
+
+    def queue_interleaved(self, channel, packet):
+        if channel in self.tracks:
+            self.pending.append((channel, packet))
+        else:
+            self.check_rtcp(channel, packet)
 
     def read(self, deadline):
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for replay RTP")
             if self.pending:
                 channel, packet = self.pending.popleft()
             else:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for replay RTP")
                 self.client.socket.settimeout(remaining)
                 channel, packet = self.client.interleaved()
             if channel in self.tracks:
                 break
-            assert channel % 2, channel
+            self.check_rtcp(channel, packet)
         _, kind, payload = self.tracks[channel]
         assert packet[0] >> 6 == 2 and packet[0] & 16 and packet[1] & 127 == payload
         offset = 12 + 4 * (packet[0] & 15)
@@ -817,11 +858,15 @@ class InterleavedReplay:
             assert etree.fromstring(packet[extension_end:]).tag == f"{{{TT}}}MetadataStream"
         return channel, packet, extension
 
-    def play(self, start, stop=None, *, selected=None, immediate=False):
+    def request_play(self, start, stop=None, *, immediate=False, expected=200):
         self.client.socket.settimeout(4)
-        info = replay_play(self.client, self.uri, self.session, start, stop, immediate=immediate,
-                           on_interleaved=lambda channel, packet: self.pending.append((channel, packet)))
+        return replay_play(self.client, self.uri, self.session, start, stop, immediate=immediate,
+                           rate_control=self.rate_control, expected=expected, on_interleaved=self.queue_interleaved)
+
+    def play(self, start, stop=None, *, selected=None, immediate=False):
+        info = self.request_play(start, stop, immediate=immediate)
         assert set(info) == {track for track, _, _ in self.tracks.values()}
+        self.rtp_info = info
         previous, self.sequence = self.sequence, self.client.sequence
         first = {}
         deadline = time.monotonic() + 4
@@ -842,15 +887,16 @@ class InterleavedReplay:
 
     def teardown(self):
         self.client.socket.settimeout(4)
-        self.client.request("TEARDOWN", self.uri, f"Session: {self.session}\r\n")
+        self.client.request("TEARDOWN", self.uri, f"Session: {self.session}\r\n",
+                            on_interleaved=self.queue_interleaved)
 
 
 @contextmanager
-def interleaved_replay(uri):
+def interleaved_replay(uri, *, rate_control=True):
     address = urlsplit(uri)
     client = Rtsp(address.hostname, address.port)
     try:
-        yield InterleavedReplay(client, uri)
+        yield InterleavedReplay(client, uri, rate_control)
     finally:
         client.socket.close()
 
@@ -883,8 +929,8 @@ def check_immediate_ranges(soap, recording):
     uri = replay_uri(soap, recording)
     with interleaved_replay(uri) as replay:
         initial = replay.play(utc(1))
-        replay.client.socket.settimeout(4)
-        replay_play(replay.client, uri, replay.session, utc(11), utc(14), immediate=True, expected=457)
+        replay.request_play(utc(11), utc(14), immediate=True, expected=457)
+        replay.pending.clear()  # Observe packets sent after the error reply.
         continued = set()
         deadline = time.monotonic() + 4
         while len(continued) < len(replay.tracks):
@@ -913,10 +959,51 @@ def check_immediate_ranges(soap, recording):
     print("PASS immediate 457 preserves replay, and bounded gap switch stops at the requested end")
 
 
+def check_unpaced_tcp(soap, recording):
+    uri = replay_uri(soap, recording)
+    with interleaved_replay(uri, rate_control=False) as replay:
+        initial = replay.play(utc(1))
+        replay.request_play(utc(11), utc(14), immediate=True, expected=457)
+        replay.pending.clear()
+        deadline = time.monotonic() + 4
+        while True:
+            channel, _, extension = replay.read(deadline)
+            stamp = replay_timestamp(extension, replay.sequence)
+            assert initial[channel] <= stamp < datetime.fromisoformat(utc(10)).timestamp()
+            assert not extension[12] & 0x20, extension
+            if replay.tracks[channel][1] == b"video" and stamp >= initial[channel] + 0.1:
+                break
+
+        started = time.monotonic()
+        initial = replay.play(utc(5), immediate=True)
+        deadline = started + 4
+        sampled = set()
+        while sampled != replay.tracks.keys():
+            channel, packet, extension = replay.read(deadline)
+            stamp = replay_timestamp(extension, replay.sequence)
+            assert not extension[12] & 0x20, extension
+            track, kind, _ = replay.tracks[channel]
+            elapsed = stamp - initial[channel]
+            assert elapsed >= 0
+            rtp_start = replay.rtp_info[track][1]
+            ticks = (int.from_bytes(packet[4:8], "big") - rtp_start) % 2**32
+            assert abs(ticks - elapsed * replay.clock_rates[channel]) <= 2, (track, ticks, elapsed)
+            if kind == b"video" and channel not in sampled and elapsed >= 3:
+                assert time.monotonic() - started < 2.75, "Interleaved replay is still paced"
+                sampled.add(channel)
+            elif kind != b"video" and elapsed >= 1:
+                sampled.add(channel)
+        replay.teardown()
+        print(f"PASS unpaced interleaved seek, per-track RTP clocks, and 457 continuity "
+              f"({replay.sender_reports} RTCP Sender Reports checked)")
+
+
 def check_replay(soap, first, other):
+    check_immediate_udp(soap, first, rate_control=False)
     check_immediate_udp(soap, first)
     check_immediate_tcp(soap, first)
     check_immediate_ranges(soap, first)
+    check_unpaced_tcp(soap, first)
     uri = replay_uri(soap, first)
     play(uri, utc(2), utc(8), utc(2))
     play(uri, utc(12), utc(20), utc(15))

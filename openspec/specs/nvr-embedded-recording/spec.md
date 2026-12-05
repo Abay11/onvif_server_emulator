@@ -388,7 +388,7 @@ Device `GetServices` SHALL return the same Replay capabilities as the direct ope
 
 ### Requirement: Immediate repositioning during archive replay
 
-During forward archive replay, an aggregate RTSP PLAY with `Require: onvif-replay`, `Immediate: yes`, and a valid absolute `Range: clock=...` SHALL replace the current PLAY on the same established RTSP session and negotiated transports. The server SHALL select the start using the archive coverage rules and return RTSP `200 OK` with the request's CSeq, the existing Session, and RTP-Info for the new playback.
+During forward archive replay, an aggregate RTSP PLAY with `Require: onvif-replay`, `Immediate: yes`, and a valid absolute `Range: clock=...` SHALL replace the current PLAY on the same established RTSP session and negotiated transports. The server SHALL select the start using the archive coverage rules and return RTSP `200 OK` with the request's CSeq, the existing Session, and RTP-Info for the new playback. The replacement SHALL honor `Rate-Control: no`.
 
 #### Scenario: Jump during UDP video playback
 
@@ -396,6 +396,13 @@ During forward archive replay, an aggregate RTSP PLAY with `Require: onvif-repla
 - **WHEN** the client sends a second PLAY with `Immediate: yes` and an open UTC range beginning five seconds after the original start, after playback has already passed that point
 - **THEN** the server returns `200 OK` and replaces the running playback without waiting for the original range to end or requiring another SETUP or a PAUSE
 - **AND** video resumes at the synchronization point for the new UTC start using the same session and UDP ports
+
+#### Scenario: Jump during UDP video playback with rate control disabled
+
+- **GIVEN** a recording advertises Video, Audio, and Metadata, and a client has set up only Video over UDP and started a forward PLAY with `Rate-Control: no`
+- **WHEN** the client has received footage past the target and sends a second PLAY on the same session with `Rate-Control: no`, `Immediate: yes`, and an open clock range starting at the target
+- **THEN** the server returns `200 OK` with `Rate-Control: no`, the existing Session, the matching CSeq, and RTP-Info for Video
+- **AND** video starts at the selected synchronization point on the negotiated UDP ports without waiting for the first range to end or requiring another SETUP or a PAUSE
 
 #### Scenario: Jump into a gap with footage later in the range
 
@@ -421,3 +428,10 @@ For each RTP track set up in the replay session, the first packet of the replace
 
 - **WHEN** the client sends another valid immediate PLAY with the same range and a different CSeq
 - **THEN** each track delivers a fresh segment with a new first-packet discontinuity and the latest PLAY's sequence byte
+
+#### Scenario: Observe RTP timing after a jump with rate control disabled
+
+- **WHEN** a forward replacement PLAY uses `Rate-Control: no`
+- **THEN** the sequence number and RTP timestamp in each RTP-Info entry identify the first packet of the replacement segment on that track
+- **AND** the first packet carries `D=1`, the selected archive time, and the low byte of the replacement PLAY's CSeq
+- **AND** RTP timestamps reflect synthetic archive sampling times at each track's RTP clock rate, independently of delivery speed

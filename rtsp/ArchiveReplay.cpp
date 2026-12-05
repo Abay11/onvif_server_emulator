@@ -237,6 +237,37 @@ void GateUnnegotiatedTracks(GstRTSPMedia* media, ReplayState& state)
 	}
 }
 
+void ConfigureUdpPacing(GstRTSPMedia* media, gboolean rateControl)
+{
+	// GStreamer applies Rate-Control to TCP appsinks and RTCP reports. Its
+	// UDP RTP sinks still synchronize to the clock unless configured here.
+	for (guint index = 0; index < gst_rtsp_media_n_streams(media); ++index)
+	{
+		auto* stream = gst_rtsp_media_get_stream(media, index);
+		g_autoptr(GSocket) rtp4 = gst_rtsp_stream_get_rtp_socket(stream, G_SOCKET_FAMILY_IPV4);
+		g_autoptr(GSocket) rtp6 = gst_rtsp_stream_get_rtp_socket(stream, G_SOCKET_FAMILY_IPV6);
+		if (!rtp4 && !rtp6)
+			continue;
+		g_autoptr(GstBin) bin = gst_rtsp_stream_get_joined_bin(stream);
+		g_autoptr(GstIterator) sinks = gst_bin_iterate_sinks(bin);
+		GValue item = G_VALUE_INIT;
+		while (gst_iterator_next(sinks, &item) == GST_ITERATOR_OK)
+		{
+			auto* sink = GST_ELEMENT(g_value_get_object(&item));
+			auto* factory = gst_element_get_factory(sink);
+			if (factory && g_str_equal(GST_OBJECT_NAME(factory), "multiudpsink"))
+			{
+				g_autoptr(GSocket) socket4 = nullptr;
+				g_autoptr(GSocket) socket6 = nullptr;
+				g_object_get(sink, "socket", &socket4, "socket-v6", &socket6, nullptr);
+				if ((rtp4 && rtp4 == socket4) || (rtp6 && rtp6 == socket6))
+					g_object_set(sink, "sync", rateControl, nullptr);
+			}
+			g_value_unset(&item);
+		}
+	}
+}
+
 struct ArchiveClient
 {
 	GstRTSPOnvifClient parent;
@@ -262,7 +293,7 @@ GstRTSPStatusCode AdjustPlay(GstRTSPClient* client, GstRTSPContext* context, Gst
 	GateUnnegotiatedTracks(context->media, **state);
 	if ((*state)->immediate)
 	{
-		if (*rate != 1.0 || !*rateControl)
+		if (*rate != 1.0)
 			return GST_RTSP_STS_OPTION_NOT_SUPPORTED;
 
 		// Hold delivery until the new seek prerolls and the PLAY response is sent.
@@ -271,6 +302,7 @@ GstRTSPStatusCode AdjustPlay(GstRTSPClient* client, GstRTSPContext* context, Gst
 			return GST_RTSP_STS_SERVICE_UNAVAILABLE;
 		*flags = static_cast<GstSeekFlags>(*flags | GST_SEEK_FLAG_FLUSH);
 	}
+	ConfigureUdpPacing(context->media, *rateControl);
 	return GST_RTSP_STS_OK;
 }
 
