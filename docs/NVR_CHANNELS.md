@@ -255,6 +255,39 @@ its required time fields. Replay SDP signals the saved format. The recording pat
 advertised RTSP or tunnel endpoint. See the
 [GStreamer RTSP range API](https://gstreamer.freedesktop.org/documentation/rtsplib/gstrtsptransport.html#gst_rtsp_range_get_times).
 
+### Query Replay Control capabilities
+
+POST an empty SOAP 1.2 `GetServiceCapabilities` operation to the Replay XAddr
+returned by Device `GetServices`. The shipped path is `/onvif/replay_service`.
+The operation uses `PRE_AUTH` and returns the same capabilities on an empty
+archive. Use the content type
+`application/soap+xml; action="http://www.onvif.org/ver10/replay/wsdl/GetServiceCapabilities"`.
+
+```xml
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <GetServiceCapabilities xmlns="http://www.onvif.org/ver10/replay/wsdl"/>
+  </s:Body>
+</s:Envelope>
+```
+
+The SOAP body contains this response.
+
+```xml
+<trp:GetServiceCapabilitiesResponse xmlns:trp="http://www.onvif.org/ver10/replay/wsdl">
+  <trp:Capabilities ReversePlayback="false" RTP_RTSP_TCP="true"/>
+</trp:GetServiceCapabilitiesResponse>
+```
+
+`RTP_RTSP_TCP="true"` advertises interleaved RTP over RTSP/TCP. The omitted
+`SessionTimeoutRange` means clients use the RTSP default session timeout.
+The emulator has no Replay WebSocket transport, so it omits
+`RTSPWebSocketUri`. Device `GetServices` includes the same Replay capabilities
+for an enabled Replay entry when `IncludeCapability` is true.
+[Replay Control 21.12 §5.5](https://www.onvif.org/specs/2112/ONVIF-Replay-Service-Spec-v2112.pdf)
+· [Replay WSDL in the pinned 26.06 bundle](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/replay.wsdl)
+· [Core 26.06 §8.1.2.2](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf)
+
 ### Query a prepared recording archive
 
 1. Start the emulator with a disposable copy of `server_configs`, an empty

@@ -19,6 +19,7 @@ from xml.sax.saxutils import escape
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
 DEVICE = "http://www.onvif.org/ver10/device/wsdl"
 EVENT = "http://www.onvif.org/ver10/events/wsdl"
+REPLAY = "http://www.onvif.org/ver10/replay/wsdl"
 WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
 WSU = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
 PASSWORD = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#"
@@ -168,6 +169,12 @@ def run(binary):
                     security = caps.find(f'.//{{{DEVICE}}}Security')
                     assert security.attrib["UsernameToken"] == str(mode != "digest").lower()
                     assert security.attrib["HttpDigest"] == str(mode != "ws-security").lower()
+                    status, headers, body = call(envelope("<d:GetServiceCapabilities/>", REPLAY), "/onvif/replay_service")
+                    assert status == 200, (mode, status, body)
+                    assert not any(key.lower() == "www-authenticate" for key, _ in headers), (mode, headers)
+                    replay, = ET.fromstring(body).find(f"{{{SOAP}}}Body/{{{REPLAY}}}GetServiceCapabilitiesResponse")
+                    assert replay.tag == f"{{{REPLAY}}}Capabilities"
+                    assert replay.attrib == {"ReversePlayback": "false", "RTP_RTSP_TCP": "true"}, (mode, body)
                     if mode != "digest":
                         for text in (False, True):
                             signed = envelope("<d:GetDeviceInformation/>", security=token(text=text))
@@ -206,7 +213,8 @@ def run(binary):
                     else:
                         result = call(envelope("<d:Unsubscribe/>", "http://docs.oasis-open.org/wsn/b-2", addressing + token()), subscription)
                     assert result[0] == 200, result
-                    print(f"PASS {mode}: credentials, disabled accounts, replay, roles, capabilities, Events/PullPoint")
+                    print(f"PASS {mode}: credentials, disabled accounts, replay protection, roles, "
+                          "Device and Replay capabilities, Events/PullPoint")
                 except BaseException:
                     log.flush(); log.seek(0); print(log.read())
                     raise

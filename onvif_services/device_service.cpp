@@ -4,6 +4,7 @@
 #include "analytics_service.h"
 #include "deviceio_service.h"
 #include "recording_search_service.h"
+#include "replay_control_service.h"
 
 #include "../onvif/OnvifRequest.h"
 
@@ -299,6 +300,11 @@ struct GetServicesHandler : public OnvifRequestBase
 			{
 				envelope_tree.put("<xmlattr>.xmlns:tse", RecordingSearchNamespace);
 				xml_service_node.add_child("tds:Capabilities.tse:Capabilities", RecordingSearchCapabilities());
+			}
+			else if (isNeedIncludeCaps && ns == SERVICE_URI::REPLAY)
+			{
+				envelope_tree.put("<xmlattr>.xmlns:trp", SERVICE_URI::REPLAY);
+				xml_service_node.add_child("tds:Capabilities.trp:Capabilities", ReplayCapabilities());
 			}
 			else if (isNeedIncludeCaps && !caps.empty())
 			{

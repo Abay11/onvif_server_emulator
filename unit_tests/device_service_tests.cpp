@@ -57,13 +57,15 @@ struct DeviceEndpoint
 	std::thread worker;
 	std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client;
 	DeviceEndpoint(std::function<void()> reboot = {}, osrv::AUTH_SCHEME scheme = osrv::AUTH_SCHEME::NONE,
-								 bool mediaServices = false)
+								 bool mediaServices = false, bool replayService = false)
 			: server(std::make_shared<DeviceTestServer>(path, reboot))
 	{
 		server->GetServerConfigs()->auth_scheme_ = scheme;
 		server->GetServerConfigs()->digest_session_ = std::make_shared<utility::digest::DigestSessionImpl>();
 		server->GetServerConfigs()->digest_session_->set_users_list(server->GetServerConfigs()->system_users_);
 		server->DeviceService()->Run();
+		if (replayService)
+			server->ReplayControlService()->Run();
 		if (mediaServices)
 		{
 			server->MediaService()->Run();
@@ -94,6 +96,70 @@ struct DeviceEndpoint
 	}
 };
 } // namespace
+
+BOOST_AUTO_TEST_CASE(replay_service_capabilities_at_configured_route)
+{
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, false, true);
+	pt::ptree config;
+	pt::read_json(endpoint.path + "/device.config", config);
+	const auto& services = config.get_child("GetServices");
+	const auto replay = std::ranges::find_if(services, [](const auto& entry) {
+		return entry.second.template get<std::string>("namespace") == osrv::SERVICE_URI::REPLAY;
+	});
+	BOOST_REQUIRE(replay != services.end());
+	const auto route = "/" + replay->second.get<std::string>("XAddr");
+	const auto& handlers = endpoint.server->ReplayControlService()->Handlers();
+	const auto handler = std::ranges::find_if(handlers, [](const auto& entry) {
+		return entry->name() == "GetServiceCapabilities";
+	});
+	BOOST_REQUIRE(handler != handlers.end());
+	BOOST_CHECK((*handler)->security_level() == osrv::auth::SECURITY_LEVELS::PRE_AUTH);
+
+	const auto call = [&](const std::string& operation) {
+		return endpoint.client->request("POST", route,
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
+				"xmlns:r='http://www.onvif.org/ver10/replay/wsdl'><s:Body>" + operation + "</s:Body></s:Envelope>",
+				{{"Connection", "close"}, {"Content-Type", "application/soap+xml"}});
+	};
+	const auto parse = [](const auto& response) {
+		pt::ptree xml;
+		pt::read_xml(response->content, xml);
+		auto envelope = xml.get_child("s:Envelope");
+		BOOST_CHECK_EQUAL(envelope.template get<std::string>("<xmlattr>.xmlns:s"),
+											"http://www.w3.org/2003/05/soap-envelope");
+		return envelope;
+	};
+	for (const auto* operation : {"<GetServiceCapabilities xmlns='http://www.onvif.org/ver10/replay/wsdl'/>",
+																"<r:GetServiceCapabilities> \n </r:GetServiceCapabilities>"})
+	{
+		const auto response = call(operation);
+		BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+		const auto envelope = parse(response);
+		BOOST_CHECK_EQUAL(envelope.get<std::string>("<xmlattr>.xmlns:trp"), osrv::SERVICE_URI::REPLAY);
+		const auto& result = envelope.get_child("s:Body.trp:GetServiceCapabilitiesResponse");
+		BOOST_REQUIRE_EQUAL(result.size(), 1u);
+		const auto& attributes = result.get_child("trp:Capabilities.<xmlattr>");
+		BOOST_CHECK_EQUAL(attributes.size(), 2u);
+		BOOST_CHECK_EQUAL(attributes.get<std::string>("ReversePlayback"), "false");
+		BOOST_CHECK_EQUAL(attributes.get<std::string>("RTP_RTSP_TCP"), "true");
+	}
+
+	for (const auto& [operation, subcode] : {
+			 std::pair{"<GetServiceCapabilities xmlns='http://www.onvif.org/ver10/device/wsdl'/>", "ter:TagMismatch"},
+			 std::pair{"<r:GetServiceCapabilities xmlns:r='urn:wrong'/>", "ter:TagMismatch"},
+			 std::pair{"<r:GetServiceCapabilities><r:Unexpected/></r:GetServiceCapabilities>", "ter:InvalidArgs"},
+			 std::pair{"<r:GetServiceCapabilities Unexpected='true'/>", "ter:InvalidArgs"},
+			 std::pair{"<r:GetServiceCapabilities>unexpected</r:GetServiceCapabilities>", "ter:InvalidArgs"}})
+	{
+		const auto response = call(operation);
+		BOOST_REQUIRE(response->status_code.starts_with("400 "));
+		const auto envelope = parse(response);
+		BOOST_CHECK_EQUAL(envelope.get<std::string>("<xmlattr>.xmlns:ter"), "http://www.onvif.org/ver10/error");
+		const auto& code = envelope.get_child("s:Body.s:Fault.s:Code");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Value"), "s:Sender");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Value"), subcode);
+	}
+}
 
 BOOST_AUTO_TEST_CASE(audio_output_inventory_and_capabilities_agree)
 {

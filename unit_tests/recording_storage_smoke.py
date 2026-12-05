@@ -92,11 +92,14 @@ class Soap:
         self.service = {name: load_service_schema(path, f"wsdl/{WSDL.get(name, 'ver10/' + name)}.wsdl", "26.06")
                         for name in SERVICE}
         self.fault = load_schema(path, resource_faults=True, release="26.06")
-        wsdl = etree.parse(str(path / "specs/wsdl/ver10/search.wsdl"))
         namespaces = {"w": "http://schemas.xmlsoap.org/wsdl/", "s": "http://schemas.xmlsoap.org/wsdl/soap12/"}
-        for name in ("FindEvents", "GetEventSearchResults"):
-            action, = wsdl.xpath(f"//w:binding/w:operation[@name='{name}']/s:operation/@soapAction", namespaces=namespaces)
-            assert action == f"{SERVICE['search']}/{name}", (name, action)
+        for service, operations in (("search", ("FindEvents", "GetEventSearchResults")),
+                                    ("replay", ("GetServiceCapabilities",))):
+            wsdl = etree.parse(str(path / f"specs/wsdl/ver10/{service}.wsdl"))
+            for name in operations:
+                action, = wsdl.xpath("//w:binding/w:operation[@name=$name]/s:operation/@soapAction",
+                                     namespaces=namespaces, name=name)
+                assert action == f"{SERVICE[service]}/{name}", (name, action)
 
     def __call__(self, operation, body="", *, service="search", fault=None, status=200, scheme="http"):
         uri = SERVICE[service]
@@ -124,23 +127,46 @@ class Soap:
 
 
 def check_capabilities(soap):
-    device, search_ns = (SERVICE[name] for name in ("device", "search"))
+    device = SERVICE["device"]
+    expected = {
+        "search": {"MetadataSearch": "false", "GeneralStartEvents": "false"},
+        "replay": {"ReversePlayback": "false", "RTP_RTSP_TCP": "true"},
+    }
     for scheme, port in (("http", 8080), ("https", 8443)):
-        direct, = soap("GetServiceCapabilities", scheme=scheme)
-        assert direct.tag == f"{{{search_ns}}}Capabilities"
-        assert direct.attrib == {"MetadataSearch": "false", "GeneralStartEvents": "false"}
+        direct = {}
+        for service, attributes in expected.items():
+            caps, = soap("GetServiceCapabilities", service=service, scheme=scheme)
+            assert caps.tag == f"{{{SERVICE[service]}}}Capabilities"
+            assert caps.attrib == attributes
+            direct[service] = caps
         for literal in ("true", "1", "false", "0"):
             listing = soap("GetServices", field("IncludeCapability", literal), service="device", scheme=scheme)
-            entry, = [item for item in listing if values(item, "Namespace") == [search_ns]]
-            assert values(entry, "XAddr") == [f"{scheme}://127.0.0.1:{port}/onvif/search_service"]
-            wrapper = entry.find(f"{{{device}}}Capabilities")
-            if literal in ("true", "1"):
-                nested, = wrapper
-                assert nested.tag == direct.tag and nested.attrib == direct.attrib
-                soap.service["search"].validate(etree.tostring(nested))
-            else:
-                assert wrapper is None
-    print("PASS Device and Search capabilities over HTTP and HTTPS with all four boolean literals")
+            for service, caps in direct.items():
+                entry, = [item for item in listing if values(item, "Namespace") == [SERVICE[service]]]
+                assert values(entry, "XAddr") == [f"{scheme}://127.0.0.1:{port}/onvif/{service}_service"]
+                assert entry.find(f"{{{device}}}Version") is not None
+                wrapper = entry.find(f"{{{device}}}Capabilities")
+                if literal in ("true", "1"):
+                    nested, = wrapper
+                    assert nested.tag == caps.tag and nested.attrib == caps.attrib
+                    soap.service[service].validate(etree.tostring(nested))
+                else:
+                    assert wrapper is None
+    print("PASS Device, Search and Replay capabilities over HTTP and HTTPS with all four boolean literals")
+
+
+def check_disabled_replay(binary, soap, config, directory):
+    disabled = directory / "replay-disabled"
+    shutil.copytree(config, disabled)
+    device = disabled / "device.config"
+    settings = json.loads(device.read_text())
+    replay, = [entry for entry in settings["GetServices"] if entry["namespace"] == SERVICE["replay"]]
+    replay["Enabled"] = False
+    device.write_text(json.dumps(settings))
+    with running(binary, disabled, directory / "replay-disabled.log"):
+        listing = soap("GetServices", field("IncludeCapability", "true"), service="device")
+        assert SERVICE["replay"] not in values(listing, "Namespace")
+    print("PASS Device omits Replay when its advertisement is disabled")
 
 
 def topic(name="Track", dialect="ConcreteSet"):
@@ -952,10 +978,11 @@ def main(args):
         settings = json.loads(common.read_text())
         settings["recording"]["initialize_archive"] = False
         common.write_text(json.dumps(settings))
+        check_disabled_replay(args.binary, soap, config, directory)
         with running(args.binary, config, directory / "search.log"):
-            check_capabilities(soap)
             check_empty_archive(soap)
             assert not (config / "recording_archive.json").exists()
+            check_capabilities(soap)
             prepared = prepare_archive(soap)
             check_recording_search(soap, prepared)
             check_recording_sessions(soap, prepared)

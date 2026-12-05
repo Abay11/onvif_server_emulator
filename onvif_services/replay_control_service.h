@@ -6,6 +6,8 @@ class ILogger;
 
 namespace osrv
 {
+boost::property_tree::ptree ReplayCapabilities();
+
 class ReplayControlService : public IOnvifService
 {
 public:
