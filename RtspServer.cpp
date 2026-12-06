@@ -469,6 +469,35 @@ struct Server::Profiles
 	}
 };
 
+static void MarkReplayMedia(GstRTSPMediaFactory* factory)
+{
+	g_signal_connect(factory, "media-configure",
+			G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer) {
+				g_object_set_data(G_OBJECT(media), "osrv-replay-media", GINT_TO_POINTER(TRUE));
+			})), nullptr);
+}
+
+static void SelectSessionTimeout(GstRTSPClient*, GstRTSPContext* ctx, GstRTSPMessage* message, gpointer data)
+{
+	GstRTSPStatusCode code;
+	if (ctx->method != GST_RTSP_SETUP || !ctx->session || !ctx->media ||
+			gst_rtsp_message_parse_response(message, &code, nullptr, nullptr) != GST_RTSP_OK ||
+			code != GST_RTSP_STS_OK || g_object_get_data(G_OBJECT(ctx->session), "osrv-initial-setup"))
+		return;
+
+	g_object_set_data(G_OBJECT(ctx->session), "osrv-initial-setup", GINT_TO_POINTER(TRUE));
+	if (!g_object_get_data(G_OBJECT(ctx->media), "osrv-replay-media"))
+		return;
+
+	const auto& timeout = *static_cast<const std::atomic<unsigned>*>(data);
+	gst_rtsp_session_set_timeout(ctx->session, timeout.load());
+	g_object_set(ctx->session, "extra-timeout", 0u, nullptr);
+	gst_rtsp_session_touch(ctx->session);
+	// GStreamer builds this header before emitting send-message.
+	gst_rtsp_message_remove_header(message, GST_RTSP_HDR_SESSION, -1);
+	gst_rtsp_message_take_header(message, GST_RTSP_HDR_SESSION, gst_rtsp_session_get_header(ctx->session));
+}
+
 static std::string metadata_branch(int index)
 {
 	return " appsrc name=metadata_src is-live=true format=time block=false max-bytes=262144 "
@@ -568,6 +597,9 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 			new std::shared_ptr<Profiles>(profiles_), +[](gpointer value, GClosure*) {
 				delete static_cast<std::shared_ptr<Profiles>*>(value);
 			}, G_CONNECT_DEFAULT);
+	g_signal_connect(server_, "client-connected", G_CALLBACK((+[](GstRTSPServer*, GstRTSPClient* client, gpointer data) {
+		g_signal_connect(client, "send-message", G_CALLBACK(SelectSessionTimeout), data);
+	})), &server_configs_->replay_session_timeout);
 	backchannels_ = std::make_unique<AudioBackchannels>(*logger_, context_);
 	backchannels_->AttachServer(server_);
 	g_object_set(server_, "service", "8554", NULL);
@@ -601,6 +633,7 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 	gst_rtsp_media_factory_set_shared(factoryLowStream_, TRUE);
 
 	replayFactory_ = onvif_factory_new();
+	MarkReplayMedia(replayFactory_);
 	gst_rtsp_media_factory_set_media_gtype(replayFactory_, GST_TYPE_RTSP_ONVIF_MEDIA);
 
 	auto pool = gst_rtsp_address_pool_new();
@@ -927,6 +960,7 @@ void Server::ConfigureRecording(const std::string& token)
 	if (!entry)
 		throw std::invalid_argument("The recording does not exist");
 	auto* factory = ArchiveFactory(*entry);
+	MarkReplayMedia(factory);
 	auto* pool = gst_rtsp_media_factory_get_address_pool(factoryHighStream_);
 	gst_rtsp_media_factory_set_address_pool(factory, pool);
 	g_object_unref(pool);

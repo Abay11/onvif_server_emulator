@@ -162,6 +162,7 @@ add_library(onvif_server STATIC
 	utility/TlsContext.h
 	utility/StreamTransport.h
 	utility/StreamTransport.cpp
+	utility/ReplayConfiguration.cpp
 	utility/RtspHttpTunnel.h
 	utility/RtspHttpTunnel.cpp
 	utility/TlsContext.cpp

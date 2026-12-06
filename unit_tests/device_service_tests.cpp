@@ -94,8 +94,156 @@ struct DeviceEndpoint
 															 "'><s:Body>" + operation + "</s:Body></s:Envelope>",
 													 {{"Connection", "close"}});
 	}
+	auto Replay(const std::string& action, const std::string& operation, const std::string& header = {})
+	{
+		return client->request("POST", "/onvif/replay_service",
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
+				"xmlns:r='http://www.onvif.org/ver10/replay/wsdl' xmlns:tt='http://www.onvif.org/ver10/schema'>"
+				+ header + "<s:Body>" + operation + "</s:Body></s:Envelope>",
+				{{"Connection", "close"}, {"Content-Type", "application/soap+xml; action=\"" +
+						osrv::SERVICE_URI::REPLAY + "/" + action + "\""}});
+	}
 };
+
+const std::string getReplay = "GetReplayConfiguration";
+const std::string setReplay = "SetReplayConfiguration";
+
+std::string ReplayConfiguration(const std::string& duration)
+{
+	return "<r:SetReplayConfiguration><r:Configuration><tt:SessionTimeout>" + duration +
+			"</tt:SessionTimeout></r:Configuration></r:SetReplayConfiguration>";
+}
+
+pt::ptree ParseReplayBody(const auto& response, const std::string& status)
+{
+	BOOST_REQUIRE(response->status_code.starts_with(status + " "));
+	pt::ptree xml;
+	pt::read_xml(response->content, xml);
+	const auto& envelope = xml.get_child("s:Envelope");
+	BOOST_CHECK_EQUAL(envelope.template get<std::string>("<xmlattr>.xmlns:s"),
+			"http://www.w3.org/2003/05/soap-envelope");
+	BOOST_CHECK_EQUAL(envelope.template get<std::string>("<xmlattr>.xmlns:trp"), osrv::SERVICE_URI::REPLAY);
+	BOOST_CHECK_EQUAL(envelope.template get<std::string>("<xmlattr>.xmlns:tt"), "http://www.onvif.org/ver10/schema");
+	return envelope.get_child("s:Body");
+}
+
+std::string UsernameToken(const std::string& login, const std::string& password, char nonce)
+{
+	const auto created =
+			boost::posix_time::to_iso_extended_string(boost::posix_time::microsec_clock::universal_time()) + "Z";
+	return "<s:Header><Security xmlns='http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd'>"
+			"<UsernameToken><Username>" + login + "</Username><Password>" + password +
+			"</Password><Nonce>AAAAAAAAAAA" + nonce + "</Nonce><Created "
+			"xmlns='http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd'>" +
+			created + "</Created></UsernameToken></Security></s:Header>";
+}
+
 } // namespace
+
+BOOST_AUTO_TEST_CASE(replay_session_timeout_duration)
+{
+	using namespace osrv::replay;
+	for (const auto& [duration, seconds] : {
+			 std::pair{"PT1M30S", 90u}, std::pair{"\tPT90.000S\r\n", 90u}, std::pair{"P0Y0M0DT90S", 90u},
+			 std::pair{"PT10S", 10u}, std::pair{"PT3600S", 3600u}, std::pair{"PT1H", 3600u}})
+	{
+		BOOST_TEST_CONTEXT(duration)
+		{
+			const auto result = ParseSessionTimeout(duration);
+			BOOST_CHECK(result.status == DurationStatus::Valid);
+			BOOST_CHECK_EQUAL(result.seconds, seconds);
+		}
+	}
+	for (const auto* duration : {"PT9S", "PT3601S", "-PT90S", "PT90.0001S", "P1MT90S", "P1D",
+															 "PT184467440737095516160S", "P999999999999999999999999D"})
+		BOOST_CHECK_MESSAGE(ParseSessionTimeout(duration).status == DurationStatus::Unsupported, duration);
+	for (const auto* duration : {"", "P", "PT", "P0DT", "+PT90S", "PT90.S", "P1.5D", "PT1S1M",
+															 "PT1M 30S", "PT90S0S", "PT184467440737095516160Q"})
+		BOOST_CHECK_MESSAGE(ParseSessionTimeout(duration).status == DurationStatus::Malformed, duration);
+	BOOST_CHECK_EQUAL(osrv::ServerConfigs{}.replay_session_timeout.load(), DefaultSessionTimeout);
+}
+
+BOOST_AUTO_TEST_CASE(replay_configuration_at_configured_route)
+{
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, false, true);
+	const auto read = [&](const std::string& request) {
+		const auto body = ParseReplayBody(endpoint.Replay(getReplay, request), "200");
+		BOOST_REQUIRE_EQUAL(body.size(), 1u);
+		const auto& response = body.get_child("trp:GetReplayConfigurationResponse");
+		BOOST_REQUIRE_EQUAL(response.size(), 1u);
+		const auto& config = response.get_child("trp:Configuration");
+		BOOST_REQUIRE_EQUAL(config.size(), 1u);
+		return config.get<std::string>("tt:SessionTimeout");
+	};
+	BOOST_CHECK_EQUAL(read("<GetReplayConfiguration xmlns='http://www.onvif.org/ver10/replay/wsdl'/>"), "PT60S");
+	for (const auto& [input, output] : {std::pair{"PT10S", "PT10S"}, std::pair{"PT3600S", "PT3600S"},
+			std::pair{"PT1M30S", "PT90S"}})
+	{
+		const auto body = ParseReplayBody(endpoint.Replay(setReplay, ReplayConfiguration(input)), "200");
+		BOOST_REQUIRE_EQUAL(body.size(), 1u);
+		const auto& result = body.get_child("trp:SetReplayConfigurationResponse");
+		BOOST_CHECK(result.empty());
+		BOOST_CHECK(result.data().empty());
+		BOOST_CHECK_EQUAL(read("<r:GetReplayConfiguration/>"), output);
+	}
+	const auto fault = [&](const std::string& action, const std::string& operation, const std::string& code,
+												 const std::string& detail = "") {
+		BOOST_TEST_CONTEXT(operation)
+		{
+			const auto body = ParseReplayBody(endpoint.Replay(action, operation), "400");
+			const auto& fault = body.get_child("s:Fault.s:Code");
+			BOOST_CHECK_EQUAL(fault.get<std::string>("s:Value"), "s:Sender");
+			BOOST_CHECK_EQUAL(fault.get<std::string>("s:Subcode.s:Value"), code);
+			BOOST_CHECK_EQUAL(fault.get("s:Subcode.s:Subcode.s:Value", std::string{}), detail);
+			BOOST_CHECK_EQUAL(read("<r:GetReplayConfiguration/>"), "PT90S");
+		}
+	};
+	fault(getReplay, "<GetReplayConfiguration xmlns='urn:wrong'/>", "ter:TagMismatch");
+	fault(getReplay, "<r:GetReplayConfiguration><r:Configuration/></r:GetReplayConfiguration>", "ter:InvalidArgs");
+	fault(setReplay, "<r:SetReplayConfiguration xmlns:r='urn:wrong'/>", "ter:TagMismatch");
+	const auto rejectConfiguration = [&](const std::string& configuration, const std::string& code,
+																			 const std::string& detail = "") {
+		fault(setReplay, "<r:SetReplayConfiguration>" + configuration + "</r:SetReplayConfiguration>", code, detail);
+	};
+	rejectConfiguration("", "ter:InvalidArgs");
+	rejectConfiguration("<r:Configuration/><r:Configuration/>", "ter:InvalidArgs");
+	rejectConfiguration("<Configuration/>", "ter:TagMismatch");
+	rejectConfiguration("<r:Configuration/>", "ter:InvalidArgs");
+	rejectConfiguration("<r:Configuration><r:SessionTimeout>PT15S</r:SessionTimeout></r:Configuration>",
+			"ter:TagMismatch");
+	rejectConfiguration("<r:Configuration><tt:SessionTimeout>PT15S</tt:SessionTimeout>"
+			"<tt:SessionTimeout>PT20S</tt:SessionTimeout></r:Configuration>", "ter:InvalidArgs");
+	rejectConfiguration("<r:Configuration><tt:SessionTimeout>PT15S</tt:SessionTimeout>"
+			"<v:Extra xmlns:v='urn:vendor'/></r:Configuration>", "ter:InvalidArgVal", "ter:ConfigModify");
+	fault(setReplay, ReplayConfiguration("PT5.5M"), "ter:InvalidArgs");
+	for (const auto* duration : {"PT9S", "PT3601S", "PT90.5S", "P1MT90S"})
+		fault(setReplay, ReplayConfiguration(duration), "ter:InvalidArgVal", "ter:ConfigModify");
+}
+
+BOOST_AUTO_TEST_CASE(replay_configuration_requires_media_read_and_actuate_access)
+{
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, true);
+	const std::string request = "<r:GetReplayConfiguration/>";
+	const auto read = [&](const std::string& header) {
+		const auto body = ParseReplayBody(endpoint.Replay(getReplay, request, header), "200");
+		return body.get<std::string>("trp:GetReplayConfigurationResponse.trp:Configuration.tt:SessionTimeout");
+	};
+	const auto denied = [](const auto& response) {
+		BOOST_REQUIRE_EQUAL(response->status_code, "400 Bad Request");
+		pt::ptree fault;
+		pt::read_xml(response->content, fault);
+		const auto& code = fault.get_child("s:Envelope.s:Body.s:Fault.s:Code");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Value"), "s:Sender");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Value"), "ter:NotAuthorized");
+	};
+	denied(endpoint.Replay(getReplay, request));
+	BOOST_CHECK_EQUAL(read(UsernameToken("u", "u1", 'A')), "PT60S");
+	BOOST_REQUIRE_EQUAL(endpoint.Replay(setReplay, ReplayConfiguration("PT90S"),
+			UsernameToken("o", "o1", 'B'))->status_code, "200 OK");
+	denied(endpoint.Replay(setReplay, ReplayConfiguration("PT10S"), UsernameToken("u", "u1", 'C')));
+	denied(endpoint.Replay(setReplay, ReplayConfiguration("PT20S")));
+	BOOST_CHECK_EQUAL(read(UsernameToken("u", "u1", 'D')), "PT90S");
+}
 
 BOOST_AUTO_TEST_CASE(replay_service_capabilities_at_configured_route)
 {
@@ -129,6 +277,20 @@ BOOST_AUTO_TEST_CASE(replay_service_capabilities_at_configured_route)
 											"http://www.w3.org/2003/05/soap-envelope");
 		return envelope;
 	};
+	const auto checkAdvertisedRange = [&] {
+		const auto response = endpoint.Call("<d:GetServices><d:IncludeCapability>true</d:IncludeCapability></d:GetServices>");
+		BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+		pt::ptree xml;
+		pt::read_xml(response->content, xml);
+		const auto& services = xml.get_child("s:Envelope.s:Body.tds:GetServicesResponse");
+		const auto replay = std::ranges::find_if(services, [](const auto& entry) {
+			return entry.second.template get<std::string>("tds:Namespace") == osrv::SERVICE_URI::REPLAY;
+		});
+		BOOST_REQUIRE(replay != services.end());
+		BOOST_CHECK_EQUAL(replay->second.get<std::string>(
+				"tds:Capabilities.trp:Capabilities.<xmlattr>.SessionTimeoutRange"), "10 3600");
+	};
+	checkAdvertisedRange();
 	for (const auto* operation : {"<GetServiceCapabilities xmlns='http://www.onvif.org/ver10/replay/wsdl'/>",
 																"<r:GetServiceCapabilities> \n </r:GetServiceCapabilities>"})
 	{
@@ -139,9 +301,12 @@ BOOST_AUTO_TEST_CASE(replay_service_capabilities_at_configured_route)
 		const auto& result = envelope.get_child("s:Body.trp:GetServiceCapabilitiesResponse");
 		BOOST_REQUIRE_EQUAL(result.size(), 1u);
 		const auto& attributes = result.get_child("trp:Capabilities.<xmlattr>");
-		BOOST_CHECK_EQUAL(attributes.size(), 2u);
+		BOOST_CHECK_EQUAL(attributes.size(), 3u);
 		BOOST_CHECK_EQUAL(attributes.get<std::string>("ReversePlayback"), "false");
 		BOOST_CHECK_EQUAL(attributes.get<std::string>("RTP_RTSP_TCP"), "true");
+		BOOST_CHECK_EQUAL(attributes.get<std::string>("SessionTimeoutRange"), "10 3600");
+		BOOST_REQUIRE_EQUAL(endpoint.Replay(setReplay, ReplayConfiguration("PT90S"))->status_code, "200 OK");
+		checkAdvertisedRange();
 	}
 
 	for (const auto& [operation, subcode] : {
@@ -344,19 +509,11 @@ BOOST_AUTO_TEST_CASE(authorization_prevents_reboot_side_effects_before_handler_e
 	std::atomic_uint reboots{0};
 	DeviceEndpoint endpoint([&] { ++reboots; }, osrv::AUTH_SCHEME::WSS);
 	auto call = [&](const std::string& login, const std::string& password, char nonce, const std::string& operation) {
-		const auto created =
-				boost::posix_time::to_iso_extended_string(boost::posix_time::microsec_clock::universal_time()) + "Z";
 		return endpoint.client->request(
 				"POST", "/onvif/device_service",
 				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
-				"xmlns:d='http://www.onvif.org/ver10/device/wsdl'>"
-				"<s:Header><Security xmlns='http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd'>"
-				"<UsernameToken><Username>" +
-						login + "</Username><Password>" + password + "</Password><Nonce>AAAAAAAAAAA" + nonce +
-						"</Nonce><Created "
-						"xmlns='http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd'>" +
-						created + "</Created></UsernameToken></Security></s:Header><s:Body><d:" + operation +
-						"/></s:Body></s:Envelope>",
+				"xmlns:d='http://www.onvif.org/ver10/device/wsdl'>" + UsernameToken(login, password, nonce) +
+						"<s:Body><d:" + operation + "/></s:Body></s:Envelope>",
 				{{"Connection", "close"}});
 	};
 	char nonce = 'A';

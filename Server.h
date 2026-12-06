@@ -5,6 +5,7 @@
 #include "Logger.h"
 #include "utility/SystemJournal.h"
 #include "utility/DetectorControls.h"
+#include "utility/ReplayConfiguration.h"
 #include "RtspServer.h"
 
 #include "utility/HttpDigestHelper.h"
@@ -36,6 +37,7 @@ struct ServerConfigs
 {
 	std::weak_ptr<event::EventSource> event_source;
 	std::shared_ptr<RecordingArchive> archive;
+	std::atomic<unsigned> replay_session_timeout{replay::DefaultSessionTimeout};
 	std::function<void(const std::string&)> prepare_replay;
 	std::shared_ptr<DetectorControls> detectors = std::make_shared<DetectorControls>();
 	std::shared_ptr<SystemJournal> journal = std::make_shared<SystemJournal>();

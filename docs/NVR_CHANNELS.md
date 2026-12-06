@@ -308,12 +308,13 @@ The SOAP body contains this response.
 
 ```xml
 <trp:GetServiceCapabilitiesResponse xmlns:trp="http://www.onvif.org/ver10/replay/wsdl">
-  <trp:Capabilities ReversePlayback="false" RTP_RTSP_TCP="true"/>
+  <trp:Capabilities ReversePlayback="false" RTP_RTSP_TCP="true" SessionTimeoutRange="10 3600"/>
 </trp:GetServiceCapabilitiesResponse>
 ```
 
-`RTP_RTSP_TCP="true"` advertises interleaved RTP over RTSP/TCP. The omitted
-`SessionTimeoutRange` means clients use the RTSP default session timeout.
+`RTP_RTSP_TCP="true"` advertises interleaved RTP over RTSP/TCP.
+`SessionTimeoutRange="10 3600"` gives the supported bounds in seconds.
+The starting timeout is 60 seconds. See [Replay session configuration](architecture.md#replay-session-configuration).
 The emulator has no Replay WebSocket transport, so it omits
 `RTSPWebSocketUri`. Device `GetServices` includes the same Replay capabilities
 for an enabled Replay entry when `IncludeCapability` is true.

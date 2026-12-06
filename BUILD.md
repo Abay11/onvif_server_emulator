@@ -317,6 +317,18 @@ HTTPS is enabled by default on TCP 8443 alongside HTTP 8080. See
 [HTTPS](docs/HTTPS.md) for certificate settings and
 `python3 unit_tests/https_smoke.py --binary build/main` for the transport matrix.
 
+For Replay Configuration, start the source-built emulator on loopback with a
+fresh configuration copy, `authentication=none` and
+`recording.initialize_archive=true`. Pass the same configuration directory to
+the replay smoke test.
+
+```bash
+python3 unit_tests/replay_configuration_smoke.py --config /tmp/osrv-replay-config
+```
+
+Pass `--contract` with the [pinned ONVIF 26.06 cache](docs/NVR_PROTOCOL.md) to
+validate Replay SOAP messages against the WSDL and schema imports.
+
 For RTSP/RTP over the HTTP/HTTPS listeners, run
 `python3 unit_tests/rtsp_http_smoke.py --binary build/main --network-smoke` in the
 dev container. See [RTSP tunnel validation](docs/RTSP_HTTP.md).

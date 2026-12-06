@@ -4,6 +4,7 @@
 #include "../utility/StreamTransport.h"
 #include "../utility/XmlParser.h"
 #include <algorithm>
+#include <ranges>
 #include <set>
 
 #include "../onvif/OnvifRequest.h"
@@ -29,6 +30,8 @@ pt::ptree ReplayCapabilities()
 	pt::ptree capabilities;
 	capabilities.put("<xmlattr>.ReversePlayback", "false");
 	capabilities.put("<xmlattr>.RTP_RTSP_TCP", "true");
+	capabilities.put("<xmlattr>.SessionTimeoutRange",
+			std::to_string(replay::MinSessionTimeout) + " " + std::to_string(replay::MaxSessionTimeout));
 	return capabilities;
 }
 
@@ -52,21 +55,97 @@ bool Matches(const pt::ptree::value_type& element, std::string_view local, std::
 	return false;
 }
 
-bool HasArguments(const pt::ptree& operation)
+constexpr auto TypesNamespace = "http://www.onvif.org/ver10/schema";
+
+auto Elements(const pt::ptree& node)
 {
-	if (operation.data().find_first_not_of(" \t\r\n") != std::string::npos)
-		return true;
-	return std::ranges::any_of(operation, [](const auto& child) {
-		return child.first != "<xmlattr>" || std::ranges::any_of(child.second, [](const auto& attribute) {
-			return attribute.first != "xmlns" && !attribute.first.starts_with("xmlns:");
-		});
+	return node | std::views::filter([](const auto& child) { return child.first != "<xmlattr>"; });
+}
+
+bool HasText(const pt::ptree& node)
+{
+	return node.data().find_first_not_of(" \t\r\n") != std::string::npos;
+}
+
+bool HasAttributes(const pt::ptree& node)
+{
+	const auto attributes = node.get_child_optional("<xmlattr>");
+	return attributes && std::ranges::any_of(*attributes, [](const auto& attribute) {
+		return attribute.first != "xmlns" && !attribute.first.starts_with("xmlns:");
 	});
 }
 
-struct GetReplayCapabilitiesHandler : OnvifRequestBase
+enum class RequestFault { TagMismatch, InvalidArgs };
+
+struct ReplayRequest
 {
-	GetReplayCapabilitiesHandler(const std::map<std::string, std::string>& ns, const std::shared_ptr<pt::ptree>& configs)
-			: OnvifRequestBase("GetServiceCapabilities", auth::SECURITY_LEVELS::PRE_AUTH, ns, configs)
+	const pt::ptree* envelope;
+	const pt::ptree* body;
+	const pt::ptree* operation;
+};
+
+ReplayRequest ReadOperation(const pt::ptree& document, const std::string& name)
+{
+	const auto& envelope = document.front();
+	const auto body = exns::find("Body", envelope.second);
+	if (!Matches(envelope, "Envelope", SoapNamespace, {&envelope.second}) || body == envelope.second.not_found() ||
+			!Matches(*body, "Body", SoapNamespace, {&body->second, &envelope.second}))
+		throw RequestFault::TagMismatch;
+
+	auto operations = Elements(body->second);
+	const auto operation = operations.begin();
+	if (operation == operations.end() ||
+			!Matches(*operation, name, SERVICE_URI::REPLAY, {&operation->second, &body->second, &envelope.second}))
+		throw RequestFault::TagMismatch;
+	if (std::next(operation) != operations.end() || HasText(body->second) ||
+			HasText(operation->second) || HasAttributes(operation->second))
+		throw RequestFault::InvalidArgs;
+	return {&envelope.second, &body->second, &operation->second};
+}
+
+unsigned ReadSessionTimeout(const ReplayRequest& request)
+{
+	auto arguments = Elements(*request.operation);
+	const auto configuration = arguments.begin();
+	if (configuration == arguments.end() || std::next(configuration) != arguments.end())
+		throw RequestFault::InvalidArgs;
+	const auto& config = configuration->second;
+	if (!Matches(*configuration, "Configuration", SERVICE_URI::REPLAY,
+				 {&config, request.operation, request.body, request.envelope}))
+		throw RequestFault::TagMismatch;
+
+	auto parameters = Elements(config);
+	const auto timeout = parameters.begin();
+	if (timeout == parameters.end() || HasText(config))
+		throw RequestFault::InvalidArgs;
+	const auto& value = timeout->second;
+	const auto isSessionTimeout = [&](const auto& element) {
+		return Matches(element, "SessionTimeout", TypesNamespace,
+				{&element.second, &config, request.operation, request.body, request.envelope});
+	};
+	if (!isSessionTimeout(*timeout))
+		throw RequestFault::TagMismatch;
+	const auto extensions = std::ranges::subrange(std::next(timeout), parameters.end());
+	if (std::ranges::any_of(extensions, isSessionTimeout) || HasAttributes(value) || !Elements(value).empty())
+		throw RequestFault::InvalidArgs;
+
+	const auto parsed = replay::ParseSessionTimeout(value.data());
+	if (parsed.status == replay::DurationStatus::Malformed)
+		throw RequestFault::InvalidArgs;
+	if (parsed.status == replay::DurationStatus::Unsupported || !extensions.empty() || HasAttributes(config))
+		throw metadata::Fault("ConfigModify", "Unsupported replay configuration");
+	return parsed.seconds;
+}
+
+enum class Operation { Capabilities, GetConfiguration, SetConfiguration };
+
+class ReplayControlHandler : public OnvifRequestBase
+{
+public:
+	ReplayControlHandler(const std::string& name, auth::SECURITY_LEVELS security,
+						 const std::map<std::string, std::string>& ns, const std::shared_ptr<pt::ptree>& configs,
+						 const std::shared_ptr<ServerConfigs>& server, Operation operation)
+			: OnvifRequestBase(name, security, ns, configs), server_(server), operation_(operation)
 	{
 	}
 
@@ -76,43 +155,50 @@ struct GetReplayCapabilitiesHandler : OnvifRequestBase
 		std::istringstream input(request->content.string());
 		pt::read_xml(input, document, pt::xml_parser::no_comments);
 
-		const auto& envelope = document.front();
-		const auto body = exns::find("Body", envelope.second);
-		auto fault = !Matches(envelope, "Envelope", SoapNamespace, {&envelope.second}) || body == envelope.second.not_found()
-										 ? "ter:TagMismatch" : nullptr;
-		if (!fault)
-		{
-			const auto operations = exns::find_hierarchy_elements("GetServiceCapabilities", body->second);
-			if (!Matches(*body, "Body", SoapNamespace, {&body->second, &envelope.second}) || operations.empty() ||
-					!Matches(*operations.front(), name(), SERVICE_URI::REPLAY,
-									 {&operations.front()->second, &body->second, &envelope.second}))
-				fault = "ter:TagMismatch";
-			else if (body->second.size() - body->second.count("<xmlattr>") != 1 || HasArguments(operations.front()->second))
-				fault = "ter:InvalidArgs";
-		}
-
 		auto namespaces = ns_;
 		namespaces["s"] = SoapNamespace;
 		namespaces["trp"] = SERVICE_URI::REPLAY;
-		auto envelope_tree = utility::soap::getEnvelopeTree(namespaces);
-		if (fault)
+		namespaces["tt"] = TypesNamespace;
+		namespaces["ter"] = "http://www.onvif.org/ver10/error";
+		auto envelope = utility::soap::getEnvelopeTree(namespaces);
+		auto& body = envelope.add_child("s:Body", {});
+		bool failed = false;
+		try
 		{
-			envelope_tree.put("s:Body.s:Fault.s:Code.s:Value", "s:Sender");
-			envelope_tree.put("s:Body.s:Fault.s:Code.s:Subcode.s:Value", fault);
-			envelope_tree.put("s:Body.s:Fault.s:Reason.s:Text",
-												std::string_view(fault) == "ter:TagMismatch" ? "Tag Mismatch" : "Invalid Args");
-			envelope_tree.put("s:Body.s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
+			const auto replayRequest = ReadOperation(document, name());
+			if (operation_ == Operation::SetConfiguration)
+				server_->replay_session_timeout.store(ReadSessionTimeout(replayRequest));
+			else if (!Elements(*replayRequest.operation).empty())
+				throw RequestFault::InvalidArgs;
+
+			auto& result = body.add_child("trp:" + name() + "Response", {});
+			if (operation_ == Operation::Capabilities)
+				result.add_child("trp:Capabilities", ReplayCapabilities());
+			else if (operation_ == Operation::GetConfiguration)
+				result.put("trp:Configuration.tt:SessionTimeout",
+						"PT" + std::to_string(server_->replay_session_timeout.load()) + "S");
 		}
-		else
-			envelope_tree.add_child("s:Body.trp:GetServiceCapabilitiesResponse.trp:Capabilities", ReplayCapabilities());
+		catch (RequestFault fault)
+		{
+			failed = true;
+			const bool tagMismatch = fault == RequestFault::TagMismatch;
+			body.put("s:Fault.s:Code.s:Value", "s:Sender");
+			body.put("s:Fault.s:Code.s:Subcode.s:Value", tagMismatch ? "ter:TagMismatch" : "ter:InvalidArgs");
+			body.put("s:Fault.s:Reason.s:Text", tagMismatch ? "Tag Mismatch" : "Invalid Args");
+			body.put("s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
+		}
 
 		pt::ptree root;
-		root.add_child("s:Envelope", envelope_tree);
+		root.add_child("s:Envelope", envelope);
 		std::ostringstream xml;
 		pt::write_xml(xml, root);
 		utility::http::fillResponseWithHeaders(*response, xml.str(),
-				fault ? utility::http::ClientErrorDefaultWriter : utility::http::NoErrorDefaultWriter);
+				failed ? utility::http::ClientErrorDefaultWriter : utility::http::NoErrorDefaultWriter);
 	}
+
+private:
+	const std::shared_ptr<ServerConfigs> server_;
+	const Operation operation_;
 };
 } // namespace
 
@@ -172,7 +258,13 @@ ReplayControlService::ReplayControlService(const std::string& service_uri, const
 		: IOnvifService(service_uri, service_name, srv)
 
 {
-	requestHandlers_.push_back(std::make_shared<GetReplayCapabilitiesHandler>(xml_namespaces_, configs_ptree_));
+	const auto server = srv->GetServerConfigs();
+	requestHandlers_.push_back(std::make_shared<ReplayControlHandler>("GetServiceCapabilities",
+			auth::SECURITY_LEVELS::PRE_AUTH, xml_namespaces_, configs_ptree_, server, Operation::Capabilities));
+	requestHandlers_.push_back(std::make_shared<ReplayControlHandler>("GetReplayConfiguration",
+			auth::SECURITY_LEVELS::READ_MEDIA, xml_namespaces_, configs_ptree_, server, Operation::GetConfiguration));
+	requestHandlers_.push_back(std::make_shared<ReplayControlHandler>("SetReplayConfiguration",
+			auth::SECURITY_LEVELS::ACTUATE, xml_namespaces_, configs_ptree_, server, Operation::SetConfiguration));
 	requestHandlers_.push_back(std::make_shared<GetReplayHandler>(
 			xml_namespaces_, srv->GetServerConfigs(), configs_ptree_, srv->ConfigsPath()));
 }

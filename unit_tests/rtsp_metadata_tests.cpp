@@ -32,12 +32,13 @@ public:
 	}
 };
 
-std::string Describe(boost::asio::ip::tcp::iostream& client, unsigned short port)
+std::string Describe(boost::asio::ip::tcp::iostream& client, unsigned short port,
+										 const std::string& path = "/Live&LowStream")
 {
 	client.expires_after(std::chrono::seconds(8));
 	client.connect("127.0.0.1", std::to_string(port));
 	client << "DESCRIBE rtsp://127.0.0.1:" << port
-				 << "/Live&LowStream RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
+				 << path << " RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
 				 << std::flush;
 	std::string line;
 	std::getline(client, line);
@@ -130,4 +131,34 @@ BOOST_AUTO_TEST_CASE(rtsp_listener_and_active_metadata_prepare_stop_and_restart)
 		osrv::rtsp::Server restarted(&logger, configs, osrv::rtsp::AudioInfo{"PCMU", 64000, 8000}, source);
 		restarted.run();
 	}
+}
+
+BOOST_AUTO_TEST_CASE(legacy_replay_mount_signals_the_configured_timeout)
+{
+	gst_init(nullptr, nullptr);
+	Logger logger;
+	osrv::ServerConfigs configs;
+	configs.ipv4_address_ = "127.0.0.1";
+	configs.rtsp_port_ = "0";
+	configs.rtsp_metadata_enabled_ = false;
+	configs.replay_session_timeout.store(25);
+	osrv::rtsp::Server server(&logger, configs, std::nullopt);
+	server.run();
+
+	boost::asio::ip::tcp::iostream client;
+	const auto sdp = Describe(client, server.Port(), "/Recording0");
+	const std::string control = "a=control:stream=";
+	const auto start = sdp.find(control);
+	BOOST_REQUIRE_NE(start, std::string::npos);
+	const auto track = sdp.substr(start + 10, sdp.find('\r', start) - start - 10);
+	client << "SETUP rtsp://127.0.0.1:" << server.Port() << "/Recording0/" << track
+				 << " RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+				 << std::flush;
+	std::string line, session;
+	std::getline(client, line);
+	BOOST_REQUIRE_EQUAL(line, "RTSP/1.0 200 OK\r");
+	while (std::getline(client, line) && line != "\r")
+		if (line.starts_with("Session:"))
+			session = line;
+	BOOST_CHECK(session.ends_with(";timeout=25\r"));
 }

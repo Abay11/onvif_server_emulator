@@ -131,7 +131,7 @@ def check_capabilities(soap):
     device = SERVICE["device"]
     expected = {
         "search": {"MetadataSearch": "false", "GeneralStartEvents": "false"},
-        "replay": {"ReversePlayback": "false", "RTP_RTSP_TCP": "true"},
+        "replay": {"ReversePlayback": "false", "RTP_RTSP_TCP": "true", "SessionTimeoutRange": "10 3600"},
     }
     for scheme, port in (("http", 8080), ("https", 8443)):
         direct = {}

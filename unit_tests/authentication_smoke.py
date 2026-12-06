@@ -20,6 +20,7 @@ SOAP = "http://www.w3.org/2003/05/soap-envelope"
 DEVICE = "http://www.onvif.org/ver10/device/wsdl"
 EVENT = "http://www.onvif.org/ver10/events/wsdl"
 REPLAY = "http://www.onvif.org/ver10/replay/wsdl"
+TYPES = "http://www.onvif.org/ver10/schema"
 WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
 WSU = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
 PASSWORD = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#"
@@ -88,9 +89,27 @@ def check_role_permissions(configs, mechanism):
         return call(payload, path, authorize(challenge, "SHA-256", login, password, path))
 
     device_path = "/onvif/device_service"
+    replay_path = "/onvif/replay_service"
+
+    def replay_timeout(login, password):
+        response = invoke("<d:GetReplayConfiguration/>", REPLAY, replay_path, login, password)
+        assert response[0] == 200, response
+        return ET.fromstring(response[2]).findtext(f".//{{{REPLAY}}}Configuration/{{{TYPES}}}SessionTimeout")
+
     profile_file = configs / "channels.config"
     for login, password in (("u", "u1"), ("o", "o1"), ("a", "a1")):
         assert invoke("<d:GetDeviceInformation/>", DEVICE, device_path, login, password)[0] == 200
+        before = replay_timeout(login, password)
+        duration = "PT120S" if before == "PT90S" else "PT90S"
+        setter = (f'<d:SetReplayConfiguration xmlns:tt="{TYPES}"><d:Configuration>'
+                  f'<tt:SessionTimeout>{duration}</tt:SessionTimeout></d:Configuration></d:SetReplayConfiguration>')
+        result = invoke(setter, REPLAY, replay_path, login, password)
+        if login == "u":
+            check_not_authorized(result)
+            assert replay_timeout(login, password) == before
+        else:
+            assert result[0] == 200, result
+            assert replay_timeout(login, password) == duration
         for service, version in (("media", "10"), ("media2", "20")):
             media_path = f"/onvif/{service}_service"
             media_ns = f"http://www.onvif.org/ver{version}/media/wsdl"
@@ -174,7 +193,9 @@ def run(binary):
                     assert not any(key.lower() == "www-authenticate" for key, _ in headers), (mode, headers)
                     replay, = ET.fromstring(body).find(f"{{{SOAP}}}Body/{{{REPLAY}}}GetServiceCapabilitiesResponse")
                     assert replay.tag == f"{{{REPLAY}}}Capabilities"
-                    assert replay.attrib == {"ReversePlayback": "false", "RTP_RTSP_TCP": "true"}, (mode, body)
+                    assert replay.attrib == {
+                        "ReversePlayback": "false", "RTP_RTSP_TCP": "true", "SessionTimeoutRange": "10 3600"
+                    }, (mode, body)
                     if mode != "digest":
                         for text in (False, True):
                             signed = envelope("<d:GetDeviceInformation/>", security=token(text=text))

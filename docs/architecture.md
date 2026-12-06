@@ -311,6 +311,35 @@ Recording Search uses each saved source
 snapshot and contiguous interval to answer `GetMediaAttributes`. For configuration and playback scope,
 see [NVR channels](NVR_CHANNELS.md#recording).
 
+### Replay session configuration
+
+Replay Control implements SOAP 1.2 `GetReplayConfiguration` (`READ_MEDIA`) and
+`SetReplayConfiguration` (`ACTUATE`). The getter reports the replay session
+timeout as an XML Schema duration such as `PT60S`. The setter accepts fixed
+durations that resolve to whole seconds from 10 through 3600, inclusive. For
+example, `PT1M30S` reads back as `PT90S`. An accepted setting takes effect
+in the running server, and restarting restores 60 seconds. Both Replay
+`GetServiceCapabilities` and Device `GetServices` report
+`SessionTimeoutRange="10 3600"` in seconds.
+
+Archive and legacy replay sessions select the current timeout on their first
+successful RTSP SETUP, including SETUP through HTTP and HTTPS tunnels. The RTSP
+`Session` header signals the selected value, with an omitted timeout indicating
+the RTSP default of 60 seconds. Additional tracks and later SOAP writes preserve
+the established session's timeout. Live sessions keep their own timeout policy.
+Session-bound RTSP requests and unicast RTCP receiver reports renew replay
+sessions. The session pool checks for expiration every five seconds, and a
+request using a removed session ID receives RTSP 454.
+
+The emulator supports the deprecated SOAP timeout field for clients that still
+use these operations. The supported bounds and runtime lifetime are emulator
+policy. The protocol references are [Replay Control 21.12, §§5.2–5.5](https://www.onvif.org/specs/2112/ONVIF-Replay-Service-Spec-v2112.pdf),
+the [Replay WSDL, schema version 21.06](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/replay.wsdl),
+the [ONVIF types XSD from the June 2026 set](https://github.com/onvif/specs/blob/26.06/wsdl/ver10/schema/onvif.xsd),
+[ONVIF Streaming 26.06, §5.2.2.2](https://www.onvif.org/specs/2606/ONVIF-Streaming-Spec-v2606.pdf),
+and [RFC 2326, §12.37](https://www.rfc-editor.org/rfc/rfc2326#section-12.37).
+The implementation applies the timeout with the [GStreamer RTSP session API](https://gstreamer.freedesktop.org/documentation/gst-rtsp-server/rtsp-session.html#gst_rtsp_session_set_timeout).
+
 ## Analytics Rules
 
 The Analytics service implements the Rules interface for
