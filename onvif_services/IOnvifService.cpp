@@ -66,7 +66,7 @@ public:
 		try
 		{
 			std::istringstream is(request->content.string());
-			pt::xml_parser::read_xml(is, static_cast<pt::ptree&>(tree));
+			pt::xml_parser::read_xml(is, static_cast<pt::ptree&>(tree), pt::xml_parser::no_comments);
 			method = tree.___getMethod();
 		}
 		catch (const pt::xml_parser_error& e)

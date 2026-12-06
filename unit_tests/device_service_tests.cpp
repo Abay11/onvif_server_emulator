@@ -3,9 +3,12 @@
 #include "../include/LoggerFactories.h"
 #include "../onvif/OnvifRequest.h"
 #include "../onvif_services/IOnvifService.h"
+#include "../onvif_services/recording_control_service.h"
+#include "../utility/ChannelTopology.h"
 #include "../utility/MediaProfilesManager.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <future>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <set>
@@ -16,7 +19,10 @@
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/xml_parser.hpp>
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 
+#include <filesystem>
 #include <fstream>
 
 namespace pt = boost::property_tree;
@@ -57,13 +63,19 @@ struct DeviceEndpoint
 	std::thread worker;
 	std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client;
 	DeviceEndpoint(std::function<void()> reboot = {}, osrv::AUTH_SCHEME scheme = osrv::AUTH_SCHEME::NONE,
-								 bool mediaServices = false, bool replayService = false)
+								 bool mediaServices = false, bool replayService = false,
+								 std::function<void(DeviceTestServer&)> configureRecording = {})
 			: server(std::make_shared<DeviceTestServer>(path, reboot))
 	{
 		server->GetServerConfigs()->auth_scheme_ = scheme;
 		server->GetServerConfigs()->digest_session_ = std::make_shared<utility::digest::DigestSessionImpl>();
 		server->GetServerConfigs()->digest_session_->set_users_list(server->GetServerConfigs()->system_users_);
 		server->DeviceService()->Run();
+		if (configureRecording)
+		{
+			configureRecording(*server);
+			server->RecordingControlService()->Run();
+		}
 		if (replayService)
 			server->ReplayControlService()->Run();
 		if (mediaServices)
@@ -103,6 +115,15 @@ struct DeviceEndpoint
 				{{"Connection", "close"}, {"Content-Type", "application/soap+xml; action=\"" +
 						osrv::SERVICE_URI::REPLAY + "/" + action + "\""}});
 	}
+	auto Recording(const std::string& action, const std::string& operation, const std::string& header = {})
+	{
+		const auto& ns = osrv::SERVICE_URI::RECORDING;
+		return client->request("POST", "/onvif/recording_service",
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:r='" + ns + "'>"
+				+ header + "<s:Body>" + operation + "</s:Body></s:Envelope>",
+				{{"Connection", "close"}, {"Content-Type", "application/soap+xml; action=\"" + ns + "/" + action + "\""}});
+	}
+
 };
 
 const std::string getReplay = "GetReplayConfiguration";
@@ -138,7 +159,212 @@ std::string UsernameToken(const std::string& login, const std::string& password,
 			created + "</Created></UsernameToken></Security></s:Header>";
 }
 
+struct RecordingFixture
+{
+	const std::filesystem::path archivePath = std::filesystem::temp_directory_path() /
+			("onvif-recording-endpoint-" + boost::uuids::to_string(boost::uuids::random_generator()()));
+
+	const std::string topologyPath = archivePath.string() + ".config";
+
+	~RecordingFixture()
+	{
+		std::error_code ignored;
+		std::filesystem::remove(archivePath, ignored);
+		std::filesystem::remove(topologyPath, ignored);
+	}
+
+	void Configure(DeviceTestServer& server, bool audio = true)
+	{
+		auto& manager = *server.MediaProfilesManager();
+		auto path = server.ConfigsPath() + "/channels.config";
+		if (!audio)
+		{
+			pt::ptree topology;
+			pt::read_json(path, topology);
+			for (auto& [_, channel] : topology.get_child("channels"))
+			{
+				channel.put("audioOutput.mode", "disabled");
+				auto& media = channel.get_child("media");
+				for (const auto* key : {"AudioSources", "AudioSource", "AudioEncoder"})
+					media.put_child(key, {});
+				media.erase("AudioOutput");
+				media.erase("AudioDecoder");
+				for (auto& [unused, profile] : media.get_child("MediaProfiles"))
+					for (const auto* key : {"AudioSource", "AudioEncoder", "AudioOutput", "AudioDecoder"})
+						profile.erase(key);
+			}
+			std::ofstream output(topologyPath);
+			output << utility::media::ChannelConfigJson(topology);
+			BOOST_REQUIRE(output.good());
+			path = topologyPath;
+		}
+		manager.ActivateTopology(path);
+		auto config = server.GetServerConfigs();
+		config->archive = std::make_shared<osrv::RecordingArchive>(archivePath.string());
+		config->recording_capabilities = std::make_shared<const pt::ptree>(
+				osrv::RecordingControlCapabilities(*manager.Topology(), config->archive->Snapshot()));
+	}
+
+};
+
+pt::ptree RecordingBody(const auto& response, const std::string& status)
+{
+	BOOST_REQUIRE(response->status_code.starts_with(status + " "));
+	pt::ptree xml;
+	pt::read_xml(response->content, xml);
+	return xml.get_child("s:Envelope.s:Body");
+}
+
 } // namespace
+
+BOOST_AUTO_TEST_CASE(recording_options_at_configured_route)
+{
+	RecordingFixture fixture;
+	osrv::RecordingArchive::Entry entry;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false, [&](auto& server) {
+		fixture.Configure(server);
+		const auto source = server.RecordingSource("Channel0", "ProfileToken0");
+		BOOST_REQUIRE(source);
+		entry = server.GetServerConfigs()->archive->Start(*source);
+	});
+	const std::string action = "GetRecordingOptions";
+	const auto operation = [](const std::string& arguments) {
+		return "<r:GetRecordingOptions>" + arguments + "</r:GetRecordingOptions>";
+	};
+	const auto token = [](const std::string& value) {
+		return "<r:RecordingToken>" + value + "</r:RecordingToken>";
+	};
+	char nonce = 'A';
+	const auto call = [&](const std::string& request) {
+		return endpoint.Recording(action, request, UsernameToken("u", "u1", nonce++));
+	};
+	const auto valid = operation(token(entry.token));
+	const auto denied = RecordingBody(endpoint.Recording(action, valid), "400");
+	BOOST_CHECK_EQUAL(denied.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:NotAuthorized");
+
+	const auto checkOptions = [&](const std::string& request, const std::string& profile) {
+		const auto body = RecordingBody(call(request), "200");
+		const auto& options = body.get_child("trc:GetRecordingOptionsResponse.trc:Options");
+		BOOST_REQUIRE_EQUAL(options.size(), 2);
+		BOOST_CHECK_EQUAL(options.front().first, "trc:Job");
+		BOOST_CHECK_EQUAL(options.back().first, "trc:Track");
+		BOOST_CHECK_EQUAL(options.get<int>("trc:Job.<xmlattr>.Spare"), 0);
+		BOOST_CHECK_EQUAL(options.get<std::string>("trc:Job.<xmlattr>.CompatibleSources"), profile);
+		for (const auto* attribute : {"SpareTotal", "SpareVideo", "SpareAudio", "SpareMetadata"})
+			BOOST_CHECK_EQUAL(options.get<int>(std::string("trc:Track.<xmlattr>.") + attribute), 0);
+	};
+	checkOptions(valid, entry.source.profile);
+	endpoint.server->GetServerConfigs()->archive->Clear(entry.source.channel);
+	checkOptions("<!-- recording options --><GetRecordingOptions xmlns='" + osrv::SERVICE_URI::RECORDING + "'><RecordingToken>" + entry.token +
+			"</RecordingToken></GetRecordingOptions>", entry.source.profile);
+	{
+		auto& manager = *endpoint.server->MediaProfilesManager();
+		const auto lock = manager.Lock();
+		manager.GetProfileByToken(entry.source.profile).erase("VideoEncoder");
+	}
+	checkOptions(valid, "");
+
+	const auto faultCode = [&](const std::string& request) {
+		return RecordingBody(call(request), "400").get_child("s:Fault.s:Code");
+	};
+	for (const auto& unknown : {entry.jobToken, std::string("unknown"), std::string{}, " " + entry.token})
+	{
+		const auto code = faultCode(operation(token(unknown)));
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Value"), "s:Sender");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Value"), "ter:InvalidArgVal");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Subcode.s:Value"), "ter:NoRecording");
+	}
+	for (const auto& args : {std::string{}, token(entry.token) + token(entry.token),
+			std::string("<r:RecordingToken><r:Other/></r:RecordingToken>"),
+			std::string("<r:RecordingToken invalid='1'/>"), token(std::string(65, 'x'))})
+	{
+		const auto code = faultCode(operation(args));
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Value"), "s:Sender");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Value"), "ter:InvalidArgs");
+	}
+	const auto unqualified = faultCode(operation("<RecordingToken>" + entry.token + "</RecordingToken>"));
+	BOOST_CHECK_EQUAL(unqualified.get<std::string>("s:Subcode.s:Value"), "ter:TagMismatch");
+
+	std::string unicode;
+	for (int i = 0; i < 64; ++i)
+		unicode += "&#xE9;";
+	BOOST_CHECK_EQUAL(faultCode(operation(token(unicode))).get<std::string>("s:Subcode.s:Subcode.s:Value"),
+			"ter:NoRecording");
+	BOOST_CHECK_EQUAL(faultCode(operation(token(unicode + "x"))).get<std::string>("s:Subcode.s:Value"),
+			"ter:InvalidArgs");
+}
+
+BOOST_AUTO_TEST_CASE(recording_service_capabilities_are_fixed_at_startup)
+{
+	RecordingFixture fixture;
+	const auto capabilities = [](DeviceEndpoint& endpoint) {
+		const auto body = RecordingBody(endpoint.Recording("GetServiceCapabilities", "<r:GetServiceCapabilities/>"), "200");
+		return body.get_child("trc:GetServiceCapabilitiesResponse.trc:Capabilities.<xmlattr>");
+	};
+	const auto check = [](const pt::ptree& caps, int capacity, const std::string& encodings) {
+		BOOST_CHECK_EQUAL(caps.get<std::string>("Options"), "true");
+		BOOST_CHECK_EQUAL(caps.get<std::string>("DynamicRecordings"), "false");
+		BOOST_CHECK_EQUAL(caps.get<std::string>("DynamicTracks"), "false");
+		BOOST_CHECK_EQUAL(caps.get<std::string>("MetadataRecording"), "true");
+		BOOST_CHECK_EQUAL(caps.get<std::string>("Encoding"), encodings);
+		const auto rate = caps.get<float>("MaxRate");
+		const auto total = caps.get<float>("MaxTotalRate");
+		BOOST_CHECK(std::isfinite(rate));
+		BOOST_CHECK(std::isfinite(total));
+		BOOST_CHECK_GT(rate, 0);
+		BOOST_CHECK_GE(total, rate);
+		BOOST_CHECK_EQUAL(caps.get<int>("MaxRecordings"), capacity);
+		BOOST_CHECK_EQUAL(caps.get<int>("MaxRecordingJobs"), capacity);
+	};
+	float audioRate = 0;
+	{
+		DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false,
+				[&](auto& server) { fixture.Configure(server); });
+		const auto initial = capabilities(endpoint);
+		const auto slots = endpoint.server->MediaProfilesManager()->Topology()->Channels().size();
+		BOOST_REQUIRE_EQUAL(slots, 1);
+		check(initial, 1, "JPEG G711 G726");
+		audioRate = initial.get<float>("MaxRate");
+		const auto invalid = RecordingBody(endpoint.Recording("GetServiceCapabilities",
+				"<r:GetServiceCapabilities><r:Unexpected/></r:GetServiceCapabilities>"), "400");
+		BOOST_CHECK_EQUAL(invalid.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgs");
+
+		auto& archive = *endpoint.server->GetServerConfigs()->archive;
+		BOOST_CHECK(archive.Snapshot().empty());
+		const auto source = endpoint.server->RecordingSource("Channel0", "ProfileToken0");
+		BOOST_REQUIRE(source && source->audio);
+		archive.Start(*source);
+		BOOST_CHECK(capabilities(endpoint) == initial);
+		auto retained = *source;
+		retained.channel = "RemovedChannel";
+		archive.Start(retained);
+		archive.Stop(retained.channel);
+		BOOST_CHECK(capabilities(endpoint) == initial);
+	}
+	{
+		DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false,
+				[&](auto& server) { fixture.Configure(server); });
+		// The configured channel also has an archive entry, so it only contributes one slot.
+		const auto caps = capabilities(endpoint);
+		check(caps, 2, "JPEG G711 G726");
+		BOOST_CHECK_EQUAL(caps.get<float>("MaxRate"), audioRate);
+		BOOST_CHECK_EQUAL(caps.get<float>("MaxTotalRate"), 2 * audioRate);
+	}
+	{
+		DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false,
+				[&](auto& server) { fixture.Configure(server, false); });
+		// Saved playable audio remains represented after removing the live audio inputs.
+		check(capabilities(endpoint), 2, "JPEG G711");
+	}
+	{
+		RecordingFixture videoOnly;
+		DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false,
+				[&](auto& server) { videoOnly.Configure(server, false); });
+		const auto caps = capabilities(endpoint);
+		check(caps, 1, "JPEG");
+		BOOST_CHECK_EQUAL(audioRate - caps.get<float>("MaxRate"), 64);
+	}
+}
 
 BOOST_AUTO_TEST_CASE(replay_session_timeout_duration)
 {

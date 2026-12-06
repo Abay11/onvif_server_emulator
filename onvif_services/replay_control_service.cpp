@@ -4,7 +4,6 @@
 #include "../utility/StreamTransport.h"
 #include "../utility/XmlParser.h"
 #include <algorithm>
-#include <ranges>
 #include <set>
 
 #include "../onvif/OnvifRequest.h"
@@ -37,73 +36,10 @@ pt::ptree ReplayCapabilities()
 
 namespace
 {
-constexpr auto SoapNamespace = "http://www.w3.org/2003/05/soap-envelope";
-
-bool Matches(const pt::ptree::value_type& element, std::string_view local, std::string_view uri,
-						 std::initializer_list<const pt::ptree*> scope)
-{
-	if (exns::get_element_without_ns(element.first) != local)
-		return false;
-	const auto colon = element.first.find(':');
-	auto declaration = std::string("<xmlattr>/xmlns");
-	if (colon != std::string::npos)
-		declaration += ":" + element.first.substr(0, colon);
-	const pt::ptree::path_type path(declaration, '/');
-	for (const auto* node : scope)
-		if (const auto value = node->get_optional<std::string>(path))
-			return *value == uri;
-	return false;
-}
-
+using namespace utility::soap;
 constexpr auto TypesNamespace = "http://www.onvif.org/ver10/schema";
 
-auto Elements(const pt::ptree& node)
-{
-	return node | std::views::filter([](const auto& child) { return child.first != "<xmlattr>"; });
-}
-
-bool HasText(const pt::ptree& node)
-{
-	return node.data().find_first_not_of(" \t\r\n") != std::string::npos;
-}
-
-bool HasAttributes(const pt::ptree& node)
-{
-	const auto attributes = node.get_child_optional("<xmlattr>");
-	return attributes && std::ranges::any_of(*attributes, [](const auto& attribute) {
-		return attribute.first != "xmlns" && !attribute.first.starts_with("xmlns:");
-	});
-}
-
-enum class RequestFault { TagMismatch, InvalidArgs };
-
-struct ReplayRequest
-{
-	const pt::ptree* envelope;
-	const pt::ptree* body;
-	const pt::ptree* operation;
-};
-
-ReplayRequest ReadOperation(const pt::ptree& document, const std::string& name)
-{
-	const auto& envelope = document.front();
-	const auto body = exns::find("Body", envelope.second);
-	if (!Matches(envelope, "Envelope", SoapNamespace, {&envelope.second}) || body == envelope.second.not_found() ||
-			!Matches(*body, "Body", SoapNamespace, {&body->second, &envelope.second}))
-		throw RequestFault::TagMismatch;
-
-	auto operations = Elements(body->second);
-	const auto operation = operations.begin();
-	if (operation == operations.end() ||
-			!Matches(*operation, name, SERVICE_URI::REPLAY, {&operation->second, &body->second, &envelope.second}))
-		throw RequestFault::TagMismatch;
-	if (std::next(operation) != operations.end() || HasText(body->second) ||
-			HasText(operation->second) || HasAttributes(operation->second))
-		throw RequestFault::InvalidArgs;
-	return {&envelope.second, &body->second, &operation->second};
-}
-
-unsigned ReadSessionTimeout(const ReplayRequest& request)
+unsigned ReadSessionTimeout(const OperationRequest& request)
 {
 	auto arguments = Elements(*request.operation);
 	const auto configuration = arguments.begin();
@@ -165,7 +101,7 @@ public:
 		bool failed = false;
 		try
 		{
-			const auto replayRequest = ReadOperation(document, name());
+			const auto replayRequest = ReadOperation(document, name(), SERVICE_URI::REPLAY);
 			if (operation_ == Operation::SetConfiguration)
 				server_->replay_session_timeout.store(ReadSessionTimeout(replayRequest));
 			else if (!Elements(*replayRequest.operation).empty())
@@ -181,11 +117,7 @@ public:
 		catch (RequestFault fault)
 		{
 			failed = true;
-			const bool tagMismatch = fault == RequestFault::TagMismatch;
-			body.put("s:Fault.s:Code.s:Value", "s:Sender");
-			body.put("s:Fault.s:Code.s:Subcode.s:Value", tagMismatch ? "ter:TagMismatch" : "ter:InvalidArgs");
-			body.put("s:Fault.s:Reason.s:Text", tagMismatch ? "Tag Mismatch" : "Invalid Args");
-			body.put("s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
+			AddRequestFault(body, fault);
 		}
 
 		pt::ptree root;

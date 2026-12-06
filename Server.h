@@ -37,6 +37,7 @@ struct ServerConfigs
 {
 	std::weak_ptr<event::EventSource> event_source;
 	std::shared_ptr<RecordingArchive> archive;
+	std::shared_ptr<const RecordingArchive::Tree> recording_capabilities;
 	std::atomic<unsigned> replay_session_timeout{replay::DefaultSessionTimeout};
 	std::function<void(const std::string&)> prepare_replay;
 	std::shared_ptr<DetectorControls> detectors = std::make_shared<DetectorControls>();

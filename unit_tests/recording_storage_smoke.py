@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -95,7 +96,8 @@ class Soap:
         self.fault = load_schema(path, resource_faults=True, release="26.06")
         namespaces = {"w": "http://schemas.xmlsoap.org/wsdl/", "s": "http://schemas.xmlsoap.org/wsdl/soap12/"}
         for service, operations in (("search", ("FindEvents", "GetEventSearchResults")),
-                                    ("replay", ("GetServiceCapabilities",))):
+                                    ("replay", ("GetServiceCapabilities",)),
+                                    ("recording", ("GetRecordingOptions", "GetServiceCapabilities"))):
             wsdl = etree.parse(str(path / f"specs/wsdl/ver10/{service}.wsdl"))
             for name in operations:
                 action, = wsdl.xpath("//w:binding/w:operation[@name=$name]/s:operation/@soapAction",
@@ -133,41 +135,59 @@ def check_capabilities(soap):
         "search": {"MetadataSearch": "false", "GeneralStartEvents": "false"},
         "replay": {"ReversePlayback": "false", "RTP_RTSP_TCP": "true", "SessionTimeoutRange": "10 3600"},
     }
+    by_transport = {}
     for scheme, port in (("http", 8080), ("https", 8443)):
         direct = {}
-        for service, attributes in expected.items():
+        for service in (*expected, "recording"):
             caps, = soap("GetServiceCapabilities", service=service, scheme=scheme)
             assert caps.tag == f"{{{SERVICE[service]}}}Capabilities"
-            assert caps.attrib == attributes
+            if service in expected:
+                assert caps.attrib == expected[service]
             direct[service] = caps
-        for literal in ("true", "1", "false", "0"):
+
+        recording = direct["recording"].attrib
+        assert recording["Options"] == recording["MetadataRecording"] == "true"
+        assert recording["DynamicRecordings"] == recording["DynamicTracks"] == "false"
+        assert sorted(recording["Encoding"].split()) == ["G711", "G726", "JPEG"]
+        assert float(recording["MaxRecordings"]) == int(recording["MaxRecordingJobs"]) == 3
+        rate, total = float(recording["MaxRate"]), float(recording["MaxTotalRate"])
+        assert math.isfinite(rate) and math.isfinite(total) and 0 < rate <= total
+        assert total == rate * 3
+
+        for literal in ("true", "1", "false", "0", " true\n"):
             listing = soap("GetServices", field("IncludeCapability", literal), service="device", scheme=scheme)
             for service, caps in direct.items():
                 entry, = [item for item in listing if values(item, "Namespace") == [SERVICE[service]]]
                 assert values(entry, "XAddr") == [f"{scheme}://127.0.0.1:{port}/onvif/{service}_service"]
                 assert entry.find(f"{{{device}}}Version") is not None
                 wrapper = entry.find(f"{{{device}}}Capabilities")
-                if literal in ("true", "1"):
+                if literal.strip() in ("true", "1"):
                     nested, = wrapper
                     assert nested.tag == caps.tag and nested.attrib == caps.attrib
                     soap.service[service].validate(etree.tostring(nested))
                 else:
                     assert wrapper is None
-    print("PASS Device, Search and Replay capabilities over HTTP and HTTPS with all four boolean literals")
+        by_transport[scheme] = {service: dict(caps.attrib) for service, caps in direct.items()}
+    assert by_transport["http"] == by_transport["https"]
+    print("PASS Device, Recording Control, Search and Replay capabilities over HTTP and HTTPS with all four boolean literals")
 
 
-def check_disabled_replay(binary, soap, config, directory):
-    disabled = directory / "replay-disabled"
+def check_disabled_services(binary, soap, config, directory):
+    disabled = directory / "services-disabled"
     shutil.copytree(config, disabled)
     device = disabled / "device.config"
     settings = json.loads(device.read_text())
-    replay, = [entry for entry in settings["GetServices"] if entry["namespace"] == SERVICE["replay"]]
-    replay["Enabled"] = False
+    hidden = {SERVICE["recording"], SERVICE["replay"]}
+    for entry in settings["GetServices"]:
+        if entry["namespace"] in hidden:
+            entry["Enabled"] = False
     device.write_text(json.dumps(settings))
-    with running(binary, disabled, directory / "replay-disabled.log"):
-        listing = soap("GetServices", field("IncludeCapability", "true"), service="device")
-        assert SERVICE["replay"] not in values(listing, "Namespace")
-    print("PASS Device omits Replay when its advertisement is disabled")
+    with running(binary, disabled, directory / "services-disabled.log"):
+        for scheme in ("http", "https"):
+            for literal in ("true", "1", "false", "0"):
+                listing = soap("GetServices", field("IncludeCapability", literal), service="device", scheme=scheme)
+                assert hidden.isdisjoint(values(listing, "Namespace"))
+    print("PASS Device omits disabled Recording Control and Replay advertisements")
 
 
 def topic(name="Track", dialect="ConcreteSet"):
@@ -487,6 +507,18 @@ def prepare_archive(soap):
     return initial
 
 
+def recording_options(soap, token, profile):
+    namespace = SERVICE["recording"]
+    options, = soap("GetRecordingOptions", field("RecordingToken", token), service="recording")
+    assert options.tag == f"{{{namespace}}}Options"
+    job, track = options
+    assert job.tag == f"{{{namespace}}}Job"
+    assert job.attrib == {"Spare": "0", "CompatibleSources": profile}
+    assert track.tag == f"{{{namespace}}}Track"
+    assert track.attrib == dict.fromkeys(("SpareTotal", "SpareVideo", "SpareAudio", "SpareMetadata"), "0")
+
+
+
 def check_search(soap, initial):
     first, other = (initial[channel]["recording"] for channel in ("Channel0", "Channel1"))
     union = (f'<tt:IncludedSources Type="{TT}/Profile"><tt:Token>ProfileToken0</tt:Token></tt:IncludedSources>'
@@ -499,7 +531,14 @@ def check_search(soap, initial):
     p1 = page(soap, token, 2, "Searching")
     assert {unpack(node)[0] for node in p1} == {first, other}
     recording_snapshot = find_recordings(soap, selectors(first))
+    recordings = soap("GetRecordings", service="recording")
+    token_from_listing, = [token for token in values(recordings, "RecordingToken") if token == first]
+    recording_options(soap, token_from_listing, "ProfileToken0")
+    soap("GetRecordingOptions", field("RecordingToken", initial["Channel0"]["job"]), service="recording",
+         fault="NoRecording", status=400)
     admin({"action": "clear", "channel": "Channel0"})
+    recording_options(soap, token_from_listing, "ProfileToken0")
+    print("PASS Recording Control options and NoRecording fault against the pinned contract")
     snapshot_state, snapshot = recording_page(soap, recording_snapshot)
     assert snapshot_state == "Completed" and values(snapshot[0], "EarliestRecording")
     p2 = page(soap, token, 2, "Searching")
@@ -1304,7 +1343,7 @@ def main(args):
         settings = json.loads(common.read_text())
         settings["recording"]["initialize_archive"] = False
         common.write_text(json.dumps(settings))
-        check_disabled_replay(args.binary, soap, config, directory)
+        check_disabled_services(args.binary, soap, config, directory)
         with running(args.binary, config, directory / "search.log"):
             check_empty_archive(soap)
             assert not (config / "recording_archive.json").exists()

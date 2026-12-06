@@ -1,9 +1,14 @@
 #pragma once
 
 #include "IOnvifService.h"
+#include "../onvif/RecordingArchive.h"
+
+namespace utility::media { class ChannelTopology; }
 
 namespace osrv
 {
+RecordingArchive::Tree RecordingControlCapabilities(const utility::media::ChannelTopology& topology,
+		const std::vector<RecordingArchive::Entry>& saved);
 class RecordingControlService : public IOnvifService
 {
 public:

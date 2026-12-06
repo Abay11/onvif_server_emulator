@@ -222,7 +222,30 @@ same pre-upgrade backup when downgrading.
 The intervals and track descriptors are metadata. The emulator
 generates baseline JPEG replay video on demand. The Recording Control service
 exposes recording and track configuration, job listing, configuration and state,
-and `SetRecordingJobMode`. Search supports recording summaries, information,
+`GetRecordingOptions`, and `SetRecordingJobMode`. Query options with a token
+from `GetRecordings`, including after stopping a job or clearing its footage.
+Each recording keeps its original profile and has zero spare jobs and tracks.
+If that profile can still supply the recording, it is the only compatible
+source. If the profile becomes unavailable, the compatible-source list is empty.
+
+Recording Control reports the same startup capabilities directly and through
+Device `GetServices`. `MaxRecordings` and `MaxRecordingJobs` each count one
+slot per configured channel plus one per retained archive channel outside
+the configured topology. Job starts, stops, and clears leave those values
+stable during the run. The encoding list includes JPEG, audio supported by
+the startup channel catalogs, and playable audio descriptors retained in
+the archive. PCMU and PCMA share the ONVIF encoding name `G711`.
+
+`MaxRate` is a modeled per-recording budget in kbit/s. The video share is
+the maximum supported JPEG width and height (2040 pixels each) times
+120 frames/s and 24 nominal bits/pixel, divided by 1000 and rounded up.
+The budget adds the highest supported single audio track bitrate and
+1 kbit/s for the synthetic metadata track. `MaxTotalRate` multiplies that
+budget by the number of slots. These figures describe the simulator's
+capacity model. Actual JPEG sizes vary, and the archive stores intervals
+and descriptors while replay synthesizes the media on demand.
+
+Search supports recording summaries, information,
 time-scoped media attributes, and paginated recording and event sessions.
 Event results describe track availability and job mode changes in the saved
 archive. Search can return virtual state at the requested start and at both

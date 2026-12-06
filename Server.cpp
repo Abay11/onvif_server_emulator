@@ -14,6 +14,7 @@
 #include "../onvif_services/media_service.h"
 #include "../onvif_services/physical_components/IDigitalInput.h"
 #include "../onvif_services/ptz_service.h"
+#include "../onvif_services/recording_control_service.h"
 #include "../onvif_services/recording_search_service.h"
 #include "include/onvif_services/service_configs.h"
 
@@ -131,6 +132,8 @@ void Server::init(std::function<void()> reboot)
 				log->Error("Cannot save recording phase transition: " + error);
 			});
 	server_configs_->archive = archive;
+	server_configs_->recording_capabilities = std::make_shared<const RecordingArchive::Tree>(
+			RecordingControlCapabilities(*MediaProfilesManager()->Topology(), archive->Snapshot()));
 	auto available = [this](const auto& channel, const auto& profile) { return RecordingProfileAvailable(channel, profile); };
 	if (server_configs_->initialize_recording_archive_ && !archive->HasSavedArchive())
 	{

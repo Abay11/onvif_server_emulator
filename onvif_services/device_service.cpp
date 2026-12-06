@@ -263,7 +263,7 @@ struct GetServicesHandler : public OnvifRequestBase
 		pt::ptree xml_tree;
 		auto request_str = request->content.string();
 		std::istringstream is(request_str);
-		pt::xml_parser::read_xml(is, xml_tree);
+		pt::xml_parser::read_xml(is, xml_tree, pt::xml_parser::trim_whitespace);
 
 		const auto includeCapability = exns::find_hierarchy("Envelope.Body.GetServices.IncludeCapability", xml_tree);
 		const bool isNeedIncludeCaps = includeCapability == "true" || includeCapability == "1";
@@ -296,6 +296,14 @@ struct GetServicesHandler : public OnvifRequestBase
 			const auto& caps = node.get_child("Capabilities", def);
 			if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver20/analytics/wsdl")
 				xml_service_node.add_child("tds:Capabilities.tan:Capabilities", analytics::serviceCapabilities(caps));
+			else if (isNeedIncludeCaps && ns == SERVICE_URI::RECORDING)
+			{
+				if (server_config_->recording_capabilities)
+				{
+					envelope_tree.put("<xmlattr>.xmlns:trc", SERVICE_URI::RECORDING);
+					xml_service_node.add_child("tds:Capabilities.trc:Capabilities", *server_config_->recording_capabilities);
+				}
+			}
 			else if (isNeedIncludeCaps && ns == RecordingSearchNamespace)
 			{
 				envelope_tree.put("<xmlattr>.xmlns:tse", RecordingSearchNamespace);

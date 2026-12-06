@@ -108,6 +108,26 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   recording source descriptor may also carry the physical `VideoSourceToken`.
   An Active job keeps its configured Mode during a randomized gap.
   `GetRecordingJobState` reports Idle transfer state for that gap.
+- Recording Control 26.06 §5.20 defines `GetRecordingOptions` on the
+  Recording Control endpoint with SOAP 1.2 action
+  `http://www.onvif.org/ver10/recording/wsdl/GetRecordingOptions` and
+  `READ_MEDIA` access. Pass a Recording Control `RecordingToken` of type
+  `tt:RecordingReference` from `GetRecordings`. The WSDL orders `Job` before
+  `Track` in the response's `Options`. The emulator reports zero spare jobs
+  and tracks and lists only the bound profile in `CompatibleSources` when
+  that profile remains available. The list is empty when it is unavailable.
+  The recording token survives stopping the job and clearing footage.
+  Unknown recording tokens return `Sender/InvalidArgVal/NoRecording`.
+  [Recording Control 26.06](https://www.onvif.org/specs/2606/ONVIF-RecordingControl-Service-Spec-v2606.pdf)
+- Recording Control 26.06 §5.25 defines the empty `GetServiceCapabilities`
+  request with `PRE_AUTH` access. Device `GetServices` includes the same
+  Recording Control `Capabilities` under the Device capability wrapper when
+  `IncludeCapability` is `true` or `1`. The wrapper is omitted for `false` or
+  `0`, and an entry disabled in `device.config` is omitted entirely.
+  The startup payload advertises options, metadata recording, the supported
+  encoding list, and the simulator's recording capacity and rate limits.
+  [Recording Control 26.06](https://www.onvif.org/specs/2606/ONVIF-RecordingControl-Service-Spec-v2606.pdf)
+  [Core 26.06 §8.1.2.2](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf)
 - `FindRecordings` takes `Scope`, optional `MaxMatches`, and
   `KeepAliveTime`. `GetRecordingSearchResults` takes a `SearchToken` and
   optional result counts and wait time. Both result operations serve an eager
