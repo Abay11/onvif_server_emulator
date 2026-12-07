@@ -24,6 +24,7 @@
 namespace osrv
 {
 namespace event { class EventSource; }
+namespace rtsp { class ReceiverConnections; }
 enum class AUTH_SCHEME
 {
 	NONE = 0,
@@ -38,8 +39,10 @@ struct ServerConfigs
 	std::weak_ptr<event::EventSource> event_source;
 	std::shared_ptr<RecordingArchive> archive;
 	std::shared_ptr<const RecordingArchive::Tree> recording_capabilities;
+	bool receiver_enabled = false;
 	std::atomic<unsigned> replay_session_timeout{replay::DefaultSessionTimeout};
 	std::function<void(const std::string&)> prepare_replay;
+	std::function<void(const std::string&)> remove_replay;
 	std::shared_ptr<DetectorControls> detectors = std::make_shared<DetectorControls>();
 	std::shared_ptr<SystemJournal> journal = std::make_shared<SystemJournal>();
 
@@ -119,6 +122,7 @@ private:
 	rtsp::Server* rtspServer_ = nullptr;
 	std::shared_ptr<event::EventSource> event_source_;
 	std::jthread archiveScheduler_;
+	std::unique_ptr<rtsp::ReceiverConnections> receiverConnections_;
 
 	std::shared_ptr<boost::asio::io_context> io_context_;
 	std::shared_ptr<boost::asio::io_context::work> io_context_work_;

@@ -313,6 +313,17 @@ matching live notifications, message limits, synchronization and unsubscribe.
 See [shared event delivery](docs/EVENT_DELIVERY.md) for the pinned XML validation
 command and subscription simulation limits.
 
+Run the Recording Control and Receiver regression scenarios with the pinned
+ONVIF 26.06 contract cache documented in [NVR protocol](docs/NVR_PROTOCOL.md).
+The script starts source-built processes with disposable configuration copies.
+It exercises incoming UDP, interleaved TCP, and HTTP-tunneled RTSP, SOAP
+lifecycles, priority arbitration, Search and Replay, and PullPoint events.
+
+```bash
+python3 unit_tests/dynamic_recording_smoke.py --binary build/main --contract /path/to/contract
+python3 unit_tests/recording_storage_smoke.py --binary build/main --contract /path/to/contract
+```
+
 HTTPS is enabled by default on TCP 8443 alongside HTTP 8080. See
 [HTTPS](docs/HTTPS.md) for certificate settings and
 `python3 unit_tests/https_smoke.py --binary build/main` for the transport matrix.

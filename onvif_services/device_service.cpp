@@ -1,4 +1,5 @@
 #include "device_service.h"
+#include "receiver_service.h"
 #include "../utility/ChannelTopology.h"
 #include "../utility/MediaProfilesManager.h"
 #include "analytics_service.h"
@@ -117,22 +118,53 @@ struct GetCapabilitiesHandler : public OnvifRequestBase
 		if (srv_cfgs_.archive)
 		{
 			capabilities_config.erase("Search");
-			capabilities_config.put("Extension.Recording.XAddr", "onvif/recording_service");
-			capabilities_config.put("Extension.Recording.ReceiverSource", false);
-			capabilities_config.put("Extension.Recording.MediaProfileSource", true);
-			capabilities_config.put("Extension.Recording.DynamicRecordings", false);
-			capabilities_config.put("Extension.Recording.DynamicTracks", false);
-			capabilities_config.put("Extension.Recording.MaxStringLength", 256);
+			const auto& services = service_configs_->get_child(GetServices);
+			const auto recordingService = std::ranges::find_if(services, [](const auto& pair) {
+				return pair.second.template get<std::string>("namespace") == SERVICE_URI::RECORDING &&
+					pair.second.template get<bool>("Enabled", true);
+			});
+			if (recordingService != services.end())
+			{
+				capabilities_config.put("Extension.Recording.XAddr", recordingService->second.get<std::string>("XAddr"));
+				capabilities_config.put("Extension.Recording.ReceiverSource", srv_cfgs_.receiver_enabled);
+				capabilities_config.put("Extension.Recording.MediaProfileSource", true);
+				const auto& recording = srv_cfgs_.recording_capabilities;
+				capabilities_config.put("Extension.Recording.DynamicRecordings",
+					recording && recording->get<bool>("<xmlattr>.DynamicRecordings"));
+				capabilities_config.put("Extension.Recording.DynamicTracks",
+					recording && recording->get<bool>("<xmlattr>.DynamicTracks"));
+				capabilities_config.put("Extension.Recording.MaxStringLength", 256);
+			}
 			capabilities_config.put("Extension.Search.XAddr", "onvif/search_service");
 			capabilities_config.put("Extension.Search.MetadataSearch", false);
 			capabilities_config.put("Extension.Replay.XAddr", "onvif/replay_service");
+			if (srv_cfgs_.receiver_enabled)
+				for (const auto& [_, service] : services)
+					if (service.get<std::string>("namespace") == SERVICE_URI::RECEIVER &&
+						service.get<bool>("Enabled", true))
+					{
+						pt::ptree receiver;
+						receiver.put("XAddr", service.get<std::string>("XAddr"));
+						const auto caps = ReceiverCapabilities();
+						for (const auto& [attribute, value] : caps.get_child("<xmlattr>"))
+							receiver.put(attribute, value.data());
+						capabilities_config.put_child("Extension.Receiver", receiver);
+						break;
+					}
 		}
 
 		pt::ptree capabilities_node;
 		utility::soap::jsonNodeToXml(capabilities_config, capabilities_node, "tt", XAddrProcessor(srv_addr_));
 
 		// here cound of DI is overrided dynamically depending on the actually count of DI in the config file
-		capabilities_node.add("tt:Device.tt:IO.tt:InputConnectors", srv_cfgs_.digital_inputs_.size());
+		const auto inputs = std::to_string(srv_cfgs_.digital_inputs_.size());
+		if (auto io = capabilities_node.get_child_optional("tt:Device.tt:IO"))
+		{
+			io->erase("tt:InputConnectors");
+			io->push_front({"tt:InputConnectors", pt::ptree(inputs)});
+		}
+		else
+			capabilities_node.put("tt:Device.tt:IO.tt:InputConnectors", inputs);
 
 		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
 		envelope_tree.add_child("s:Body.tds:GetCapabilitiesResponse.tds:Capabilities", capabilities_node);
@@ -285,6 +317,8 @@ struct GetServicesHandler : public OnvifRequestBase
 
 			pt::ptree xml_service_node;
 			const auto& ns = node.get<std::string>("namespace");
+			if (ns == SERVICE_URI::RECEIVER && !server_config_->receiver_enabled)
+				continue;
 			xml_service_node.put("tds:Namespace", ns);
 			xml_service_node.put("tds:XAddr", address + node.get<std::string>("XAddr"));
 
@@ -308,6 +342,11 @@ struct GetServicesHandler : public OnvifRequestBase
 			{
 				envelope_tree.put("<xmlattr>.xmlns:tse", RecordingSearchNamespace);
 				xml_service_node.add_child("tds:Capabilities.tse:Capabilities", RecordingSearchCapabilities());
+			}
+			else if (isNeedIncludeCaps && ns == SERVICE_URI::RECEIVER)
+			{
+				envelope_tree.put("<xmlattr>.xmlns:trv", SERVICE_URI::RECEIVER);
+				xml_service_node.add_child("tds:Capabilities.trv:Capabilities", ReceiverCapabilities());
 			}
 			else if (isNeedIncludeCaps && ns == SERVICE_URI::REPLAY)
 			{

@@ -75,6 +75,8 @@ struct DeviceEndpoint
 		{
 			configureRecording(*server);
 			server->RecordingControlService()->Run();
+			if (server->GetServerConfigs()->receiver_enabled)
+				server->ReceiverService()->Run();
 		}
 		if (replayService)
 			server->ReplayControlService()->Run();
@@ -117,9 +119,17 @@ struct DeviceEndpoint
 	}
 	auto Recording(const std::string& action, const std::string& operation, const std::string& header = {})
 	{
-		const auto& ns = osrv::SERVICE_URI::RECORDING;
-		return client->request("POST", "/onvif/recording_service",
-				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:r='" + ns + "'>"
+		return ArchiveCall("recording", osrv::SERVICE_URI::RECORDING, action, operation, header);
+	}
+	auto Receiver(const std::string& action, const std::string& operation, const std::string& header = {})
+	{
+		return ArchiveCall("receiver", osrv::SERVICE_URI::RECEIVER, action, operation, header);
+	}
+	std::shared_ptr<SimpleWeb::Client<SimpleWeb::HTTP>::Response> ArchiveCall(const std::string& service,
+		const std::string& ns, const std::string& action, const std::string& operation, const std::string& header)
+	{
+		return client->request("POST", "/onvif/" + service + "_service",
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:r='" + ns + "' xmlns:tt='http://www.onvif.org/ver10/schema'>"
 				+ header + "<s:Body>" + operation + "</s:Body></s:Envelope>",
 				{{"Connection", "close"}, {"Content-Type", "application/soap+xml; action=\"" + ns + "/" + action + "\""}});
 	}
@@ -201,6 +211,8 @@ struct RecordingFixture
 		manager.ActivateTopology(path);
 		auto config = server.GetServerConfigs();
 		config->archive = std::make_shared<osrv::RecordingArchive>(archivePath.string());
+		config->archive->SetProfiles(server.RecordingSources());
+		config->archive->Resume({});
 		config->recording_capabilities = std::make_shared<const pt::ptree>(
 				osrv::RecordingControlCapabilities(*manager.Topology(), config->archive->Snapshot()));
 	}
@@ -248,8 +260,12 @@ BOOST_AUTO_TEST_CASE(recording_options_at_configured_route)
 		BOOST_REQUIRE_EQUAL(options.size(), 2);
 		BOOST_CHECK_EQUAL(options.front().first, "trc:Job");
 		BOOST_CHECK_EQUAL(options.back().first, "trc:Track");
-		BOOST_CHECK_EQUAL(options.get<int>("trc:Job.<xmlattr>.Spare"), 0);
-		BOOST_CHECK_EQUAL(options.get<std::string>("trc:Job.<xmlattr>.CompatibleSources"), profile);
+		BOOST_CHECK_EQUAL(options.get<int>("trc:Job.<xmlattr>.Spare"), 1);
+		const auto compatible = options.get<std::string>("trc:Job.<xmlattr>.CompatibleSources");
+		if (!profile.empty())
+			BOOST_CHECK(compatible.find(profile) != std::string::npos);
+		else
+			BOOST_CHECK(compatible.find(entry.source.profile) == std::string::npos);
 		for (const auto* attribute : {"SpareTotal", "SpareVideo", "SpareAudio", "SpareMetadata"})
 			BOOST_CHECK_EQUAL(options.get<int>(std::string("trc:Track.<xmlattr>.") + attribute), 0);
 	};
@@ -303,8 +319,8 @@ BOOST_AUTO_TEST_CASE(recording_service_capabilities_are_fixed_at_startup)
 	};
 	const auto check = [](const pt::ptree& caps, int capacity, const std::string& encodings) {
 		BOOST_CHECK_EQUAL(caps.get<std::string>("Options"), "true");
-		BOOST_CHECK_EQUAL(caps.get<std::string>("DynamicRecordings"), "false");
-		BOOST_CHECK_EQUAL(caps.get<std::string>("DynamicTracks"), "false");
+		BOOST_CHECK_EQUAL(caps.get<std::string>("DynamicRecordings"), "true");
+		BOOST_CHECK_EQUAL(caps.get<std::string>("DynamicTracks"), "true");
 		BOOST_CHECK_EQUAL(caps.get<std::string>("MetadataRecording"), "true");
 		BOOST_CHECK_EQUAL(caps.get<std::string>("Encoding"), encodings);
 		const auto rate = caps.get<float>("MaxRate");
@@ -314,7 +330,7 @@ BOOST_AUTO_TEST_CASE(recording_service_capabilities_are_fixed_at_startup)
 		BOOST_CHECK_GT(rate, 0);
 		BOOST_CHECK_GE(total, rate);
 		BOOST_CHECK_EQUAL(caps.get<int>("MaxRecordings"), capacity);
-		BOOST_CHECK_EQUAL(caps.get<int>("MaxRecordingJobs"), capacity);
+		BOOST_CHECK_EQUAL(caps.get<int>("MaxRecordingJobs"), capacity * 2);
 	};
 	float audioRate = 0;
 	{
@@ -323,7 +339,7 @@ BOOST_AUTO_TEST_CASE(recording_service_capabilities_are_fixed_at_startup)
 		const auto initial = capabilities(endpoint);
 		const auto slots = endpoint.server->MediaProfilesManager()->Topology()->Channels().size();
 		BOOST_REQUIRE_EQUAL(slots, 1);
-		check(initial, 1, "JPEG G711 G726");
+		check(initial, 17, "JPEG G711 G726");
 		audioRate = initial.get<float>("MaxRate");
 		const auto invalid = RecordingBody(endpoint.Recording("GetServiceCapabilities",
 				"<r:GetServiceCapabilities><r:Unexpected/></r:GetServiceCapabilities>"), "400");
@@ -346,24 +362,168 @@ BOOST_AUTO_TEST_CASE(recording_service_capabilities_are_fixed_at_startup)
 				[&](auto& server) { fixture.Configure(server); });
 		// The configured channel also has an archive entry, so it only contributes one slot.
 		const auto caps = capabilities(endpoint);
-		check(caps, 2, "JPEG G711 G726");
+		check(caps, 18, "JPEG G711 G726");
 		BOOST_CHECK_EQUAL(caps.get<float>("MaxRate"), audioRate);
-		BOOST_CHECK_EQUAL(caps.get<float>("MaxTotalRate"), 2 * audioRate);
+		BOOST_CHECK_EQUAL(caps.get<float>("MaxTotalRate"), 18 * audioRate);
 	}
 	{
 		DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false,
 				[&](auto& server) { fixture.Configure(server, false); });
 		// Saved playable audio remains represented after removing the live audio inputs.
-		check(capabilities(endpoint), 2, "JPEG G711");
+		check(capabilities(endpoint), 18, "JPEG G711");
 	}
 	{
 		RecordingFixture videoOnly;
 		DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false,
 				[&](auto& server) { videoOnly.Configure(server, false); });
 		const auto caps = capabilities(endpoint);
-		check(caps, 1, "JPEG");
+		check(caps, 17, "JPEG");
 		BOOST_CHECK_EQUAL(audioRate - caps.get<float>("MaxRate"), 64);
 	}
+}
+
+BOOST_AUTO_TEST_CASE(recording_and_track_lifecycles_use_soap_actions_and_access_classes)
+{
+	RecordingFixture fixture;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false, [&](auto& server) { fixture.Configure(server); });
+	const auto config = [](const std::string& name, const std::string& duration) {
+		return "<r:RecordingConfiguration><tt:Source><tt:SourceId>urn:office:1</tt:SourceId><tt:Name>" + name +
+			"</tt:Name><tt:Location/><tt:Description/><tt:Address>rtsp://example.com/office</tt:Address></tt:Source>"
+			"<tt:Content>Office</tt:Content><tt:MaximumRetentionTime>" + duration +
+			"</tt:MaximumRetentionTime></r:RecordingConfiguration>";
+	};
+	const auto operation = [](const std::string& name, const std::string& body) {
+		return "<r:" + name + ">" + body + "</r:" + name + ">";
+	};
+	char nonce = 'A';
+	const auto call = [&](const std::string& name, const std::string& arguments = "", const std::string& status = "200") {
+		const auto response = endpoint.Recording(name, operation(name, arguments), UsernameToken("o", "o1", nonce++));
+		BOOST_CHECK(response->header.find("Content-Type")->second.starts_with("application/soap+xml"));
+		return RecordingBody(response, status);
+	};
+	const auto create = operation("CreateRecording", config("Office 1", "PT10S"));
+	const auto denied = RecordingBody(endpoint.Recording("CreateRecording", create, UsernameToken("u", "u1", 'z')), "400");
+	BOOST_CHECK_EQUAL(denied.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:NotAuthorized");
+	const auto mismatch = RecordingBody(endpoint.Recording("DeleteRecording", create, UsernameToken("o", "o1", 'y')), "400");
+	BOOST_CHECK_EQUAL(mismatch.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:ActionNotSupported");
+	const auto missing = call("CreateRecording", "", "400");
+	BOOST_CHECK_EQUAL(missing.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgs");
+	const auto created = call("CreateRecording", config("Office 1", "PT10S"));
+	const auto token = created.get<std::string>("trc:CreateRecordingResponse.trc:RecordingToken");
+	const auto recording = "<r:RecordingToken>" + token + "</r:RecordingToken>";
+	auto list = call("GetRecordings");
+	const auto& item = list.get_child("trc:GetRecordingsResponse.trc:RecordingItem");
+	BOOST_CHECK_EQUAL(item.get<std::string>("tt:RecordingToken"), token);
+	BOOST_CHECK_EQUAL(item.get<std::string>("tt:Configuration.tt:MaximumRetentionTime"), "PT0S");
+	BOOST_CHECK_EQUAL(item.get_child("tt:Tracks").size(), 3);
+	BOOST_CHECK(call("SetRecordingConfiguration", recording + config("Office 2", "PT15S"))
+		.get_child("trc:SetRecordingConfigurationResponse").empty());
+	const auto updated = call("GetRecordingConfiguration", recording);
+	BOOST_CHECK_EQUAL(updated.get<std::string>("trc:GetRecordingConfigurationResponse.trc:RecordingConfiguration.tt:Source.tt:Name"),
+		"Office 2");
+	const std::string track = "<r:TrackToken>VIDEO001</r:TrackToken>";
+	const std::string trackConfig = "<r:TrackConfiguration><tt:TrackType>Audio</tt:TrackType>"
+		"<tt:Description>Changed</tt:Description></r:TrackConfiguration>";
+	BOOST_CHECK(call("SetTrackConfiguration", recording + track + trackConfig)
+		.get_child("trc:SetTrackConfigurationResponse").empty());
+	auto read = call("GetTrackConfiguration", recording + track);
+	BOOST_CHECK_EQUAL(read.get<std::string>("trc:GetTrackConfigurationResponse.trc:TrackConfiguration.tt:TrackType"), "Video");
+	BOOST_CHECK_EQUAL(read.get<std::string>("trc:GetTrackConfigurationResponse.trc:TrackConfiguration.tt:Description"), "Changed");
+	const auto full = call("CreateTrack", recording + trackConfig, "500");
+	BOOST_CHECK_EQUAL(full.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:MaxTracks");
+	BOOST_CHECK(call("DeleteTrack", recording + track).get_child("trc:DeleteTrackResponse").empty());
+	const auto options = call("GetRecordingOptions", recording);
+	BOOST_CHECK_EQUAL(options.get<int>("trc:GetRecordingOptionsResponse.trc:Options.trc:Track.<xmlattr>.SpareVideo"), 1);
+	const auto replacement = call("CreateTrack", recording + "<r:TrackConfiguration><tt:TrackType>Video</tt:TrackType>"
+		"<tt:Description/></r:TrackConfiguration>");
+	BOOST_CHECK_NE(replacement.get<std::string>("trc:CreateTrackResponse.trc:TrackToken"), "VIDEO001");
+	const auto noTrack = call("GetTrackConfiguration", recording + track, "400");
+	BOOST_CHECK_EQUAL(noTrack.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:NoTrack");
+	BOOST_CHECK(call("DeleteRecording", recording).get_child("trc:DeleteRecordingResponse").empty());
+	const auto noRecording = call("GetRecordingConfiguration", recording, "400");
+	BOOST_CHECK_EQUAL(noRecording.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:NoRecording");
+	auto& archive = *endpoint.server->GetServerConfigs()->archive;
+	for (std::size_t index = 0; index < archive.StandaloneCapacity(); ++index)
+		archive.CreateRecording({});
+	const auto fullArchive = call("CreateRecording", config("Full", "PT0S"), "500");
+	BOOST_CHECK_EQUAL(fullArchive.get<std::string>("s:Fault.s:Code.s:Value"), "s:Receiver");
+	BOOST_CHECK_EQUAL(fullArchive.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:MaxRecordings");
+}
+
+BOOST_AUTO_TEST_CASE(receiver_soap_discovery_persistence_and_access)
+{
+	RecordingFixture fixture;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, false, false, [&](auto& server) {
+		fixture.Configure(server);
+		server.GetServerConfigs()->receiver_enabled = true;
+	});
+	const auto caps = RecordingBody(endpoint.Receiver("GetServiceCapabilities", "<r:GetServiceCapabilities/>"), "200");
+	BOOST_CHECK_EQUAL(caps.get<unsigned>("trv:GetServiceCapabilitiesResponse.trv:Capabilities.<xmlattr>.SupportedReceivers"),
+		osrv::RecordingArchive::ReceiverCapacity);
+	const std::string configuration = "<r:Configuration><tt:Mode>NeverConnect</tt:Mode>"
+		"<tt:MediaUri>rtsp://127.0.0.1:8554/source</tt:MediaUri><tt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
+		"<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></tt:StreamSetup></r:Configuration>";
+	const auto create = "<r:CreateReceiver>" + configuration + "</r:CreateReceiver>";
+	const auto denied = RecordingBody(endpoint.Receiver("CreateReceiver", create, UsernameToken("u", "u1", 'z')), "400");
+	BOOST_CHECK_EQUAL(denied.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:NotAuthorized");
+	char nonce = 'A';
+	const auto call = [&](const std::string& action, const std::string& args, const std::string& status = "200") {
+		return RecordingBody(endpoint.Receiver(action, "<r:" + action + ">" + args + "</r:" + action + ">",
+			UsernameToken("o", "o1", nonce++)), status);
+	};
+	auto invalid = configuration;
+	invalid.replace(invalid.find("RTP-Unicast"), 11, "RTP-Multicast");
+	BOOST_CHECK_EQUAL(call("CreateReceiver", invalid, "400").get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"),
+		"ter:BadConfiguration");
+	const auto created = call("CreateReceiver", configuration);
+	const auto token = created.get<std::string>("trv:CreateReceiverResponse.trv:Receiver.tt:Token");
+	const auto argument = "<r:ReceiverToken>" + token + "</r:ReceiverToken>";
+	BOOST_CHECK_EQUAL(call("GetReceiverState", argument).get<std::string>(
+		"trv:GetReceiverStateResponse.trv:ReceiverState.tt:State"), "NotConnected");
+	BOOST_CHECK(call("SetReceiverMode", argument + "<r:Mode>AutoConnect</r:Mode>")
+		.get_child("trv:SetReceiverModeResponse").empty());
+	osrv::RecordingArchive persisted(fixture.archivePath.string());
+	BOOST_CHECK_EQUAL(persisted.GetReceiver(token).configuration.mode, "AutoConnect");
+	BOOST_CHECK(call("DeleteReceiver", argument).get_child("trv:DeleteReceiverResponse").empty());
+	BOOST_CHECK_EQUAL(call("GetReceiver", argument, "400").get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"),
+		"ter:UnknownToken");
+}
+
+BOOST_AUTO_TEST_CASE(recording_job_soap_returns_configuration_and_preempts_seeded_track)
+{
+	RecordingFixture fixture;
+	osrv::RecordingArchive::Entry seed;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, false, false, [&](auto& server) {
+		fixture.Configure(server);
+		seed = server.GetServerConfigs()->archive->Start(*server.RecordingSource("Channel0", "ProfileToken0"));
+	});
+	const auto call = [&](const std::string& name, const std::string& arguments, const std::string& status = "200") {
+		return RecordingBody(endpoint.Recording(name, "<r:" + name + ">" + arguments + "</r:" + name + ">"), status);
+	};
+	const auto config = [&](const std::string& destination) {
+		return "<r:JobConfiguration><tt:RecordingToken>" + seed.token +
+			"</tt:RecordingToken><tt:Mode>Active</tt:Mode><tt:Priority>2</tt:Priority><tt:Source>"
+			"<tt:SourceToken Type='http://www.onvif.org/ver10/schema/Profile'><tt:Token>ProfileToken0</tt:Token></tt:SourceToken>"
+			"<tt:Tracks><tt:SourceTag>Video</tt:SourceTag><tt:Destination>" + destination +
+			"</tt:Destination></tt:Tracks></tt:Source></r:JobConfiguration>";
+	};
+	const auto argument = [](const std::string& token) { return "<r:JobToken>" + token + "</r:JobToken>"; };
+	const auto state = [&](const std::string& token) {
+		return call("GetRecordingJobState", argument(token))
+			.get<std::string>("trc:GetRecordingJobStateResponse.trc:State.tt:State");
+	};
+	auto invalid = call("CreateRecordingJob", config("VIDEO001"), "400");
+	BOOST_CHECK_EQUAL(invalid.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:BadConfiguration");
+	const auto created = call("CreateRecordingJob", config("Video"));
+	const auto token = created.get<std::string>("trc:CreateRecordingJobResponse.trc:JobToken");
+	BOOST_CHECK_EQUAL(created.get<int>("trc:CreateRecordingJobResponse.trc:JobConfiguration.tt:Priority"), 2);
+	BOOST_CHECK_EQUAL(state(token), "Active");
+	BOOST_CHECK_EQUAL(state(seed.jobToken), "PartiallyActive");
+	BOOST_CHECK(call("DeleteRecordingJob", argument(token)).get_child("trc:DeleteRecordingJobResponse").empty());
+	BOOST_CHECK_EQUAL(state(seed.jobToken), "Active");
+	BOOST_CHECK(call("DeleteRecordingJob", argument(seed.jobToken)).get_child("trc:DeleteRecordingJobResponse").empty());
+	const auto deleted = call("GetRecordingJobState", argument(seed.jobToken), "400");
+	BOOST_CHECK_EQUAL(deleted.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:NoRecordingJob");
 }
 
 BOOST_AUTO_TEST_CASE(replay_session_timeout_duration)

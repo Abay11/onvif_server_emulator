@@ -1,6 +1,7 @@
 #include "../utility/ChannelTopology.h"
 #include "../utility/RequestAuthentication.h"
 #include "event_service.h"
+#include "RecordingEvents.h"
 
 #include "../Logger.h"
 #include "../Server.h"
@@ -511,6 +512,12 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	additional_event_topics.push_back({"tns1:RecordingHistory/Track/State",
 		{{"RecordingToken", "tt:ReferenceToken"}, {"Track", "tt:ReferenceToken"}},
 		{{"IsDataPresent", "xsd:boolean"}}, true, {}});
+	if (server_configs->archive)
+	{
+		const auto topics = RecordingEventTopics(server_configs->receiver_enabled);
+		additional_event_topics.insert(additional_event_topics.end(), topics.begin(), topics.end());
+		ConnectRecordingEvents(server_configs->archive, source, server_configs->receiver_enabled);
+	}
 
 	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection",
 		"tt:MotionRegionDetector", "tt:LineDetector", "tt:LineCounting", "tt:FieldDetector",

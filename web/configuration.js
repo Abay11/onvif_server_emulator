@@ -866,7 +866,8 @@
       const template = settings?.kind === "randomized"
         ? `Randomized · ${settings.recordingMin}–${settings.recordingMax}s recording, ${settings.gapMin}–${settings.gapMax}s gap`
         : (job ? "Continuous" : "—");
-      row.append(selection, node("th", channel.name), selected, node("td", job?.mode || "Idle"),
+      const state = job?.state && job.state !== job.mode ? `${job.mode} · ${job.state}` : job?.mode || "Idle";
+      row.append(selection, node("th", channel.name), selected, node("td", state),
         node("td", template), coverage, action);
       target.append(row);
     }

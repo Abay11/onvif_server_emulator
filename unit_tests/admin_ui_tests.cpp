@@ -286,6 +286,22 @@ BOOST_AUTO_TEST_CASE(recording_storage_edits_only_explicit_channels)
 	BOOST_CHECK(jobs.front().second.get_child("coverage").empty());
 	BOOST_CHECK_EQUAL(jobs.front().second.get<std::string>("job"), first.get<std::string>("job"));
 	BOOST_CHECK_EQUAL(jobs.back().second.get_child("coverage").size(), 1);
+	const auto token = first.get<std::string>("recording");
+	cfg->archive->DeleteTrack(token, "Video");
+	cfg->archive->DeleteJob(first.get<std::string>("job"));
+	const auto detached = get().get_child("jobs").front().second;
+	BOOST_CHECK_EQUAL(detached.get<std::string>("recording"), token);
+	BOOST_CHECK(detached.get<std::string>("job").empty());
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", route,
+		R"({"action":"start","channel":"Channel0","profile":"ProfileToken0"})", headers)->status_code, "200 OK");
+	const auto reattached = get().get_child("jobs").front().second;
+	BOOST_CHECK_NE(reattached.get<std::string>("job"), first.get<std::string>("job"));
+	BOOST_CHECK_EQUAL(reattached.get<std::string>("mode"), "Active");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", route, R"({"action":"stop","channel":"Channel0"})",
+									  headers)->status_code, "200 OK");
+	BOOST_CHECK_EQUAL(fill(selected, headers)->status_code, "200 OK");
+	BOOST_CHECK(!cfg->archive->Recording(token)->tracks.contains("Video"));
+	BOOST_CHECK_EQUAL(get().get_child("jobs").front().second.get<std::string>("state"), "Idle");
 }
 
 BOOST_AUTO_TEST_CASE(channel_topology_saves_validate_and_reject_stale_revisions)

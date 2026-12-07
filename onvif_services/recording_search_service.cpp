@@ -47,34 +47,34 @@ using Namespaces = std::map<std::string, std::string>;
 constexpr auto TopicNamespace = "http://www.onvif.org/ver10/topics";
 constexpr auto NotificationNamespace = "http://docs.oasis-open.org/wsn/b-2";
 
-Tree TrackInformation(const std::string& type, const std::string& begin, const std::string& end)
+Tree TrackInformation(const RecordingArchive::Track& track, const std::vector<Span>& coverage)
 {
-	Tree track;
-	track.put("tt:TrackToken", type);
-	track.put("tt:TrackType", type);
-	track.put("tt:Description", "Synthetic " + type);
-	track.put("tt:DataFrom", begin);
-	track.put("tt:DataTo", end);
-	return track;
+	Tree result;
+	result.put("tt:TrackToken", track.token);
+	result.put("tt:TrackType", track.type);
+	result.put("tt:Description", track.description);
+	result.put("tt:DataFrom", RecordingUtc(coverage.front().start));
+	result.put("tt:DataTo", RecordingUtc(coverage.back().end));
+	return result;
 }
 
-Tree Information(const Entry& entry, const std::vector<Span>& coverage)
+Tree Information(const View& view, const Entry& entry, const std::vector<Span>& coverage)
 {
 	Tree result;
 	result.put("tt:RecordingToken", entry.token);
-	result.put_child("tt:Source", RecordingSourceXml(entry.source));
+	result.put_child("tt:Source", RecordingSourceXml(entry.configuration));
 	if (!coverage.empty())
 	{
 		result.put("tt:EarliestRecording", RecordingUtc(coverage.front().start));
 		result.put("tt:LatestRecording", RecordingUtc(coverage.back().end));
 	}
-	result.put("tt:Content", "Synthetic recording");
-	if (!coverage.empty())
-		for (const auto& type : RecordingTracks(entry.source))
-			result.add_child("tt:Track", TrackInformation(type, RecordingUtc(coverage.front().start),
-														RecordingUtc(coverage.back().end)));
+	result.put("tt:Content", entry.configuration.content);
+	for (const auto& [_, track] : entry.tracks)
+		if (const auto spans = view.Coverage(entry, track); !spans.empty())
+			result.add_child("tt:Track", TrackInformation(track, spans));
 	const auto stopped = std::ranges::any_of(entry.modeHistory, &RecordingArchive::ModeChange::active);
-	result.put("tt:RecordingStatus", entry.active ? "Recording" : (stopped || !coverage.empty() ? "Stopped" : "Initiated"));
+	result.put("tt:RecordingStatus", entry.recordingActive ? "Recording" :
+		(stopped || !coverage.empty() ? "Stopped" : "Initiated"));
 	return result;
 }
 
@@ -100,28 +100,59 @@ Time AttributeTime(std::string text)
 	return Time{duration_cast<Time::duration>(micros)};
 }
 
-Tree Attributes(const Entry& entry, const Span& interval, const std::vector<Span>& coverage)
+std::optional<Tree> Attributes(const View& view, const Entry& entry, Time time)
 {
 	Tree result;
-	const auto begin = RecordingUtc(coverage.front().start);
-	const auto end = RecordingUtc(coverage.back().end);
 	result.put("tt:RecordingToken", entry.token);
-	for (const auto& type : RecordingTracks(entry.source))
+	auto begin = Time::min(), end = Time::max();
+	bool any = false;
+	for (const auto& [_, config] : entry.tracks)
 	{
-		auto& track = result.add_child("tt:TrackAttributes", {});
-		track.add_child("tt:TrackInformation", TrackInformation(type, begin, end));
-		if (type == "Video")
+		const auto coverage = view.Coverage(entry, config);
+		const auto covered = std::ranges::find_if(coverage, [&](const auto& span) { return span.Contains(time); });
+		if (covered == coverage.end())
 		{
-			const auto video = utility::media::ReadJpegSettings(entry.source.video);
+			for (const auto& span : coverage)
+				if (span.end <= time)
+					begin = std::max(begin, span.end);
+				else if (span.start > time)
+					end = std::min(end, span.start);
+			continue;
+		}
+		const auto selected = std::ranges::find_if(config.history, [&](const auto& interval) {
+			const auto available = view.AvailableSpan(entry, interval);
+			return available && available->Contains(time);
+		});
+		if (selected == config.history.end())
+			continue;
+		const auto& source = *selected->source;
+		begin = std::max(begin, covered->start);
+		end = std::min(end, covered->end);
+		for (const auto& interval : config.history)
+		{
+			const auto span = view.AvailableSpan(entry, interval);
+			if (!span || *interval.source == source)
+				continue;
+			if (span->end <= time)
+				begin = std::max(begin, span->end);
+			else if (span->start > time)
+				end = std::min(end, span->start);
+		}
+		any = true;
+		auto& track = result.add_child("tt:TrackAttributes", {});
+		track.add_child("tt:TrackInformation", TrackInformation(config, coverage));
+		if (config.type == "Video")
+		{
+			const auto video = utility::media::ReadJpegSettings(source.video);
 			auto& info = track.add_child("tt:VideoAttributes", {});
 			info.put("tt:Width", video.width);
 			info.put("tt:Height", video.height);
 			info.put("tt:Encoding", utility::media::VideoEncoding);
 			info.put("tt:Framerate", video.frameRate);
 		}
-		else if (type == "Audio")
+		else if (config.type == "Audio")
 		{
-			const auto& format = utility::media::ResolveAudioFormat(*entry.source.audio);
+			const auto& format = utility::media::ResolveAudioFormat(*source.audio);
 			auto& info = track.add_child("tt:AudioAttributes", {});
 			info.put("tt:Bitrate", format.bitrate);
 			info.put("tt:Encoding", std::string(format.legacyEncoding));
@@ -129,15 +160,16 @@ Tree Attributes(const Entry& entry, const Span& interval, const std::vector<Span
 		}
 		else
 		{
-			// Replay synthesizes empty metadata frames.
 			auto& info = track.add_child("tt:MetadataAttributes", {});
 			info.put("tt:CanContainPTZ", false);
 			info.put("tt:CanContainAnalytics", false);
 			info.put("tt:CanContainNotifications", false);
 		}
 	}
-	result.put("tt:From", RecordingUtc(interval.start));
-	result.put("tt:Until", RecordingUtc(interval.end));
+	if (!any)
+		return std::nullopt;
+	result.put("tt:From", RecordingUtc(begin));
+	result.put("tt:Until", RecordingUtc(end));
 	return result;
 }
 
@@ -348,12 +380,13 @@ private:
 
 struct Scope
 {
-	std::set<std::string> recordings, sources;
+	std::set<std::string> recordings, sources, receivers;
 	std::set<std::string> legacySources;
 	bool hasSourceSelectors = false;
 	Filter filter = [](const Tree&) { return true; };
 
-	Scope(const Tree& request, const View& view, const utility::media::MediaProfilesManager* profiles)
+	Scope(const Tree& request, const View& view, RecordingArchive& archive,
+		  const utility::media::MediaProfilesManager* profiles)
 	{
 		for (const auto& [field, item] : request)
 		{
@@ -369,6 +402,8 @@ struct Scope
 				const auto type = item.get<std::string>("<xmlattr>.Type", "");
 				if (type == "http://www.onvif.org/ver10/schema/Profile")
 					sources.insert(token->second.data());
+				else if (type == "http://www.onvif.org/ver10/schema/Receiver")
+					receivers.insert(token->second.data());
 				else if (profiles && type.empty())
 					legacySources.insert(token->second.data());
 			}
@@ -383,7 +418,7 @@ struct Scope
 			const auto lock = profiles->Lock();
 			for (const auto& token : sources)
 			{
-				if (std::ranges::any_of(view.entries, [&](const auto& entry) { return entry.source.profile == token; }))
+				if (std::ranges::any_of(view.entries, [&](const auto& entry) { return ContainsSource(entry, token, false); }))
 					continue;
 				try
 				{
@@ -395,13 +430,47 @@ struct Scope
 				}
 			}
 		}
+		if (profiles)
+			for (const auto& token : receivers)
+			{
+				if (std::ranges::any_of(view.entries, [&](const auto& entry) { return ContainsSource(entry, token, true); }))
+					continue;
+				try
+				{
+					archive.GetReceiver(token);
+				}
+				catch (const RecordingArchive::Fault&)
+				{
+					throw metadata::Fault("InvalidSource", "The Receiver source does not exist");
+				}
+			}
+	}
+
+	static bool ContainsSource(const Entry& entry, const std::string& token, bool receiver)
+	{
+		if ((!receiver && entry.source.profile == token) || std::ranges::any_of(entry.sources, [&](const auto& input) {
+			return (input.kind == RecordingArchive::JobSource::Kind::Receiver) == receiver && input.token == token;
+		}))
+			return true;
+		return std::ranges::any_of(entry.tracks, [&](const auto& track) {
+			return std::ranges::any_of(track.second.history, [&](const auto& interval) {
+				return interval.source->profile == token && interval.source->channel.empty() == receiver;
+			});
+		});
 	}
 
 	bool Selects(const Entry& entry) const
 	{
 		return (recordings.empty() && !hasSourceSelectors) || recordings.contains(entry.token) ||
-			   sources.contains(entry.source.profile) || legacySources.contains(entry.source.profile) ||
-			   legacySources.contains(entry.source.videoSource);
+			legacySources.contains(entry.source.profile) || legacySources.contains(entry.configuration.videoSource) ||
+			std::ranges::any_of(sources, [&](const auto& token) { return ContainsSource(entry, token, false); }) ||
+			std::ranges::any_of(receivers, [&](const auto& token) { return ContainsSource(entry, token, true); }) ||
+			std::ranges::any_of(entry.tracks, [&](const auto& track) {
+				return std::ranges::any_of(track.second.history, [&](const auto& interval) {
+					return legacySources.contains(interval.source->profile) ||
+						legacySources.contains(interval.source->videoSource);
+				});
+			});
 	}
 };
 
@@ -561,7 +630,7 @@ public:
 			const auto entry = std::ranges::find(view.entries, arg("RecordingToken"), &Entry::token);
 			if (entry == view.entries.end())
 				throw metadata::Fault("InvalidToken", "The recording does not exist");
-			result.put_child("tse:RecordingInformation", Information(*entry, view.Coverage(*entry)));
+			result.put_child("tse:RecordingInformation", Information(view, *entry, view.Coverage(*entry)));
 		}
 		else if (operation == "GetMediaAttributes")
 			return GetMediaAttributes(request);
@@ -579,7 +648,7 @@ public:
 			Session session;
 			session.lifetime = KeepAlive(arg("KeepAliveTime"));
 			const auto view = archive_.Read();
-			const Scope selector(scope->second, view, events ? nullptr : &profiles_);
+			const Scope selector(scope->second, view, archive_, events ? nullptr : &profiles_);
 			const auto limit = Limit(arg("MaxMatches"), std::numeric_limits<std::size_t>::max());
 			if (events)
 			{
@@ -603,7 +672,7 @@ public:
 						break;
 					if (!selector.Selects(entry))
 						continue;
-					auto info = Information(entry, view.Coverage(entry));
+					auto info = Information(view, entry, view.Coverage(entry));
 					if (selector.filter(info))
 						session.recordings.push_back(std::move(info));
 				}
@@ -710,10 +779,8 @@ private:
 		{
 			if (!tokens.empty() && !tokens.contains(entry.token))
 				continue;
-			const auto coverage = view.Coverage(entry);
-			const auto interval = std::ranges::find_if(coverage, [&](const auto& span) { return span.Contains(*time); });
-			if (interval != coverage.end())
-				result.add_child("tse:MediaAttributes", Attributes(entry, *interval, coverage));
+			if (auto attributes = Attributes(view, entry, *time))
+				result.add_child("tse:MediaAttributes", std::move(*attributes));
 		}
 		return result;
 	}
@@ -849,27 +916,32 @@ private:
 			if (!scope.Selects(entry))
 				continue;
 			const auto coverage = view.Coverage(entry);
-			if (!scope.filter(Information(entry, coverage)))
+			if (!scope.filter(Information(view, entry, coverage)))
 				continue;
 			for (const auto& mode : entry.modeHistory)
 				append({entry.token, {}, mode.time, mode.active, false});
-			const auto tracks = RecordingTracks(entry.source);
-			for (const auto& track : tracks)
-				for (const auto& span : coverage)
+			std::map<std::string, std::vector<Span>> tracks;
+			for (const auto& [token, track] : entry.tracks)
+			{
+				auto& spans = tracks.emplace(token, view.Coverage(entry, track)).first->second;
+				for (const auto& span : spans)
 				{
-					append({entry.token, track, span.start, true, false});
+					append({entry.token, token, span.start, true, false});
 					if (!span.open)
-						append({entry.token, track, span.end, false, false});
+						append({entry.token, token, span.end, false, false});
 				}
+			}
 			const auto virtualAt = [&](Time point) {
 				const auto mode = std::find_if(entry.modeHistory.rbegin(), entry.modeHistory.rend(),
 											   [&](const auto& change) { return change.time <= point; });
 				append({entry.token, {}, point, mode != entry.modeHistory.rend() && mode->active, true});
-				const auto present = std::ranges::any_of(coverage, [&](const auto& span) {
-					return span.Contains(point) || (span.open && span.end == point);
-				});
-				for (const auto& track : tracks)
+				for (const auto& [track, spans] : tracks)
+				{
+					const auto present = std::ranges::any_of(spans, [&](const auto& span) {
+						return span.Contains(point) || (span.open && span.end == point);
+					});
 					append({entry.token, track, point, present, true});
+				}
 			};
 			if (includeState)
 			{

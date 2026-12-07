@@ -12,7 +12,9 @@
 #include "../utility/XmlParser.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <regex>
 #include <set>
 
 #include <boost/property_tree/xml_parser.hpp>
@@ -22,104 +24,310 @@ namespace osrv
 {
 namespace
 {
-using Entry = RecordingArchive::Entry;
-using Tree = RecordingArchive::Tree;
+using Archive = RecordingArchive;
+using Entry = Archive::Entry;
+using Tree = Archive::Tree;
+using utility::soap::ArgumentReader;
+using utility::soap::RequestFault;
+using utility::soap::TypesNamespace;
+const auto& Namespace = SERVICE_URI::RECORDING;
 
-Tree SourceReference(const std::string& profile)
+std::string Trim(std::string value)
+{
+	const auto first = value.find_first_not_of(" \t\n\r");
+	return first == std::string::npos ? std::string{} :
+		value.substr(first, value.find_last_not_of(" \t\n\r") - first + 1);
+}
+
+void BadConfiguration(const char* message)
+{
+	throw Archive::Fault(Archive::Error::BadConfiguration, message);
+}
+
+void ParseRetention(Archive::Configuration& configuration, std::string text)
+{
+	text = Trim(std::move(text));
+	const bool negative = text.starts_with('-');
+	if (negative)
+		text.erase(0, 1);
+	static const std::regex syntax(R"(^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)(?:\.(\d+))?S)?)?$)");
+	std::smatch parts;
+	if (!std::regex_match(text, parts, syntax) || text == "P" || text.back() == 'T')
+		BadConfiguration("Invalid maximum retention duration");
+	const auto number = [&](std::size_t part, std::uint64_t maximum) {
+		std::uint64_t value = 0;
+		const auto digits = parts[part].str();
+		if (!digits.empty())
+		{
+			const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+			if (result.ec != std::errc{} || value > maximum)
+				BadConfiguration("Retention exceeds the supported duration");
+		}
+		return value;
+	};
+	constexpr std::uint64_t maxSeconds = 86400 * std::uint64_t{366000};
+	const auto seconds = number(3, 366000) * 86400 + number(4, maxSeconds / 3600) * 3600 +
+		number(5, maxSeconds / 60) * 60 + number(6, maxSeconds);
+	const auto months = number(1, 1000) * 12 + number(2, 12000);
+	auto fraction = parts[7].str();
+	if (fraction.size() > 6 && fraction.find_first_not_of('0', 6) != std::string::npos)
+		BadConfiguration("Retention must be expressible in whole microseconds");
+	fraction.resize(6, '0');
+	const auto micros = std::stoul(fraction);
+	if (seconds > maxSeconds || months > 12000 || (negative && (seconds || months || micros)))
+		BadConfiguration("Retention exceeds the supported duration");
+	configuration.retention = std::chrono::microseconds{seconds * 1000000 + micros};
+	configuration.retentionMonths = static_cast<unsigned>(months);
+}
+
+std::string Retention(const Archive::Configuration& configuration)
+{
+	const auto ticks = configuration.retention.count();
+	std::string result = "P";
+	if (configuration.retentionMonths)
+		result += std::to_string(configuration.retentionMonths) + "M";
+	if (ticks || !configuration.retentionMonths)
+	{
+		result += "T" + std::to_string(ticks / 1000000);
+		if (const auto fraction = ticks % 1000000)
+		{
+			auto digits = std::to_string(fraction + 1000000).substr(1);
+			digits.resize(digits.find_last_not_of('0') + 1);
+			result += "." + digits;
+		}
+		result += "S";
+	}
+	return result;
+}
+
+Archive::Configuration ReadConfiguration(ArgumentReader config)
+{
+	config.Contents();
+	auto source = config.Required("Source", TypesNamespace);
+	source.Contents();
+	Archive::Configuration result;
+	result.sourceId = Trim(source.Required("SourceId", TypesNamespace).Text());
+	result.name = source.Required("Name", TypesNamespace).Text(64);
+	result.location = source.Required("Location", TypesNamespace).Text();
+	result.description = source.Required("Description", TypesNamespace).Text();
+	result.address = Trim(source.Required("Address", TypesNamespace).Text());
+	if (auto token = source.Optional("VideoSourceToken", TypesNamespace))
+		result.videoSource = token->Text(64);
+	source.Finish();
+	result.content = config.Required("Content", TypesNamespace).Text();
+	ParseRetention(result, config.Required("MaximumRetentionTime", TypesNamespace).Text(250));
+	if (config.Optional("Target", TypesNamespace))
+		throw metadata::Fault("UnsupportedStorageStrategy", "Only the local synthetic archive is supported");
+	config.Finish();
+	return result;
+}
+
+Tree Configuration(const Archive::Configuration& config)
+{
+	Tree result, source;
+	source.put("tt:SourceId", config.sourceId);
+	source.put("tt:Name", config.name);
+	source.put("tt:Location", config.location);
+	source.put("tt:Description", config.description);
+	source.put("tt:Address", config.address);
+	if (!config.videoSource.empty())
+		source.put("tt:VideoSourceToken", config.videoSource);
+	result.put_child("tt:Source", source);
+	result.put("tt:Content", config.content);
+	result.put("tt:MaximumRetentionTime", Retention(config));
+	return result;
+}
+
+std::pair<std::string, std::string> ReadTrack(ArgumentReader config)
+{
+	config.Contents();
+	auto type = config.Required("TrackType", TypesNamespace).Text();
+	auto description = config.Required("Description", TypesNamespace).Text();
+	config.Finish();
+	if (type != "Video" && type != "Audio" && type != "Metadata" && type != "Extended")
+		BadConfiguration("Invalid track type");
+	return {std::move(type), std::move(description)};
+}
+
+Tree TrackConfiguration(const Archive::Track& track)
+{
+	Tree result;
+	result.put("tt:TrackType", track.type);
+	result.put("tt:Description", track.description);
+	return result;
+}
+
+bool ActiveMode(std::string mode, bool setting)
+{
+	if (mode == "Active")
+		return true;
+	if (mode == "Idle")
+		return false;
+	if (setting)
+		throw metadata::Fault("BadMode", "Invalid recording job mode");
+	BadConfiguration("Invalid recording job mode");
+	return false;
+}
+
+Archive::JobRecord ReadJob(ArgumentReader config)
+{
+	config.Contents();
+	Archive::JobRecord job;
+	job.recording = config.Required("RecordingToken", TypesNamespace).Text(64);
+	job.active = ActiveMode(config.Required("Mode", TypesNamespace).Text(), false);
+	auto priority = Trim(config.Required("Priority", TypesNamespace).Text());
+	if (priority.starts_with('+'))
+		priority.erase(0, 1);
+	int value = 0;
+	const auto [end, error] = std::from_chars(priority.data(), priority.data() + priority.size(), value);
+	if (error != std::errc{} || end != priority.data() + priority.size() || value < 0)
+		BadConfiguration("Invalid recording job priority");
+	job.priority = static_cast<unsigned>(value);
+
+	while (auto item = config.Optional("Source", TypesNamespace))
+	{
+		item->Contents();
+		Archive::JobSource source;
+		if (auto reference = item->Optional("SourceToken", TypesNamespace))
+		{
+			reference->Contents(true);
+			const auto kind = reference->Node().get<std::string>("<xmlattr>.Type", "http://www.onvif.org/ver10/schema/Receiver");
+			if (kind == "http://www.onvif.org/ver10/schema/Receiver")
+				source.kind = Archive::JobSource::Kind::Receiver;
+			else if (kind != "http://www.onvif.org/ver10/schema/Profile")
+				BadConfiguration("Unsupported recording job source type");
+			source.token = reference->Required("Token", TypesNamespace).Text(64);
+			reference->Finish();
+		}
+		if (auto automatic = item->Optional("AutoCreateReceiver", TypesNamespace))
+		{
+			const auto flag = Trim(automatic->Text());
+			if (flag != "true" && flag != "false" && flag != "1" && flag != "0")
+				BadConfiguration("Invalid AutoCreateReceiver value");
+			source.autoCreate = flag == "true" || flag == "1";
+		}
+		while (auto track = item->Optional("Tracks", TypesNamespace))
+		{
+			track->Contents();
+			auto tag = track->Required("SourceTag", TypesNamespace).Text();
+			auto token = track->Required("Destination", TypesNamespace).Text(64);
+			track->Finish();
+			source.tracks.push_back({std::move(tag), std::move(token)});
+		}
+		item->Finish();
+		job.sources.push_back(std::move(source));
+	}
+	config.Finish();
+	return job;
+}
+
+Tree SourceReference(const Archive::JobSource& input)
 {
 	Tree source;
-	source.put("<xmlattr>.Type", "http://www.onvif.org/ver10/schema/Profile");
-	source.put("tt:Token", profile);
+	source.put("<xmlattr>.Type", input.kind == Archive::JobSource::Kind::Receiver ?
+		"http://www.onvif.org/ver10/schema/Receiver" : "http://www.onvif.org/ver10/schema/Profile");
+	source.put("tt:Token", input.token);
 	return source;
 }
 
-Tree TrackConfiguration(const std::string& type)
+Tree JobConfiguration(const Archive::JobRecord& job)
 {
 	Tree result;
-	result.put("tt:TrackType", type);
-	result.put("tt:Description", "Synthetic " + type);
-	return result;
-}
-
-Tree JobConfiguration(const Entry& entry)
-{
-	Tree result, source;
-	result.put("tt:RecordingToken", entry.token);
-	result.put("tt:Mode", entry.active ? "Active" : "Idle");
-	result.put("tt:Priority", 0);
-	source.put_child("tt:SourceToken", SourceReference(entry.source.profile));
-	for (const auto& track : RecordingTracks(entry.source))
+	result.put("tt:RecordingToken", job.recording);
+	result.put("tt:Mode", job.active ? "Active" : "Idle");
+	result.put("tt:Priority", job.priority);
+	for (const auto& input : job.sources)
 	{
-		Tree mapping;
-		mapping.put("tt:SourceTag", track);
-		mapping.put("tt:Destination", track);
-		source.add_child("tt:Tracks", mapping);
+		Tree source;
+		source.put_child("tt:SourceToken", SourceReference(input));
+		for (const auto& track : input.tracks)
+		{
+			Tree mapping;
+			mapping.put("tt:SourceTag", track.sourceTag);
+			mapping.put("tt:Destination", track.destination);
+			source.add_child("tt:Tracks", mapping);
+		}
+		result.add_child("tt:Source", source);
 	}
-	result.put_child("tt:Source", source);
 	return result;
 }
 
-Tree JobState(const Entry& entry, RecordingArchive::Time now)
+const char* StateName(Archive::Transfer state)
 {
-	Tree result, source, tracks;
-	const bool transferring = entry.active && !entry.intervals.empty() && !entry.intervals.back().end &&
-							  (!entry.phase || now < entry.phase->end);
-	const auto state = transferring ? "Active" : "Idle";
-	result.put("tt:RecordingToken", entry.token);
-	result.put("tt:State", state);
-	source.put_child("tt:SourceToken", SourceReference(entry.source.profile));
-	source.put("tt:State", state);
-	for (const auto& track : RecordingTracks(entry.source))
+	switch (state)
 	{
-		Tree item;
-		item.put("tt:SourceTag", track);
-		item.put("tt:Destination", track);
-		item.put("tt:State", state);
-		tracks.add_child("tt:Track", item);
+	case Archive::Transfer::Active: return "Active";
+	case Archive::Transfer::PartiallyActive: return "PartiallyActive";
+	case Archive::Transfer::Error: return "Error";
+	case Archive::Transfer::Idle: return "Idle";
 	}
-	source.put_child("tt:Tracks", tracks);
-	result.put_child("tt:Sources", source);
-	return result;
+	return "Idle";
 }
 
-Tree Configuration(const Entry& entry)
+Tree JobState(const Archive::JobRecord& job, const Archive::JobState& state)
 {
 	Tree result;
-	result.put_child("tt:Source", RecordingSourceXml(entry.source));
-	result.put("tt:Content", "Synthetic recording");
-	result.put("tt:MaximumRetentionTime", "PT0S");
+	result.put("tt:RecordingToken", job.recording);
+	result.put("tt:State", StateName(state.state));
+	for (const auto& input : state.sources)
+	{
+		Tree source, tracks;
+		source.put_child("tt:SourceToken", SourceReference(input.source));
+		source.put("tt:State", StateName(input.state));
+		for (const auto& track : input.tracks)
+		{
+			Tree item;
+			item.put("tt:SourceTag", track.mapping.sourceTag);
+			item.put("tt:Destination", track.mapping.destination);
+			if (!track.error.empty())
+				item.put("tt:Error", track.error);
+			item.put("tt:State", StateName(track.state));
+			tracks.add_child("tt:Track", item);
+		}
+		source.put_child("tt:Tracks", tracks);
+		result.add_child("tt:Sources", source);
+	}
 	return result;
 }
 
-std::string RecordingToken(const utility::soap::OperationRequest& request)
-{
-	using namespace utility::soap;
-	auto arguments = Elements(*request.operation);
-	const auto token = arguments.begin();
-	if (token == arguments.end() || std::next(token) != arguments.end())
-		throw RequestFault::InvalidArgs;
-
-	const auto& value = token->second;
-	if (!Matches(*token, "RecordingToken", SERVICE_URI::RECORDING,
-			{&value, request.operation, request.body, request.envelope}))
-		throw RequestFault::TagMismatch;
-
-	const auto& text = value.data();
-	if (HasAttributes(value) || !Elements(value).empty() || !g_utf8_validate(text.data(), text.size(), nullptr) ||
-			g_utf8_strlen(text.data(), text.size()) > 64)
-		throw RequestFault::InvalidArgs;
-	return text;
-}
-
-Tree Options(const Entry& entry, const IOnvifServer& server)
+Tree Options(const Entry& entry, IOnvifServer& server)
 {
 	Tree options;
-	options.put("trc:Job.<xmlattr>.Spare", 0);
-	options.put("trc:Job.<xmlattr>.CompatibleSources",
-			server.RecordingProfileAvailable(entry.source.channel, entry.source.profile) ? entry.source.profile : "");
-	for (const auto* attribute : {"SpareTotal", "SpareVideo", "SpareAudio", "SpareMetadata"})
-		options.put(std::string("trc:Track.<xmlattr>.") + attribute, 0);
+	options.put("trc:Job.<xmlattr>.Spare", server.GetServerConfigs()->archive->SpareJobs(entry.token));
+	std::string compatible;
+	for (const auto& source : server.RecordingSources())
+		if (std::ranges::any_of(entry.tracks, [&](const auto& pair) {
+			return Archive::CanSupply(source, pair.second);
+		}))
+		{
+			if (!compatible.empty())
+				compatible += ' ';
+			compatible += source.profile;
+		}
+	options.put("trc:Job.<xmlattr>.CompatibleSources", compatible);
+	for (const auto* type : {"Video", "Audio", "Metadata"})
+		options.put(std::string("trc:Track.<xmlattr>.Spare") + type,
+			std::ranges::none_of(entry.tracks, [&](const auto& pair) { return pair.second.type == type; }) ? 1 : 0);
+	options.put("trc:Track.<xmlattr>.SpareTotal", 3 - entry.tracks.size());
 	return options;
+}
+
+const char* FaultDetail(Archive::Error error)
+{
+	switch (error)
+	{
+	case Archive::Error::NoRecording: return "ter:NoRecording";
+	case Archive::Error::NoTrack: return "ter:NoTrack";
+	case Archive::Error::NoJob: return "ter:NoRecordingJob";
+	case Archive::Error::NoReceiver: return "ter:UnknownToken";
+	case Archive::Error::MaxRecordings: return "ter:MaxRecordings";
+	case Archive::Error::MaxTracks: return "ter:MaxTracks";
+	case Archive::Error::MaxJobs: return "ter:MaxRecordingJobs";
+	case Archive::Error::MaxReceivers: return "ter:MaxReceivers";
+	case Archive::Error::ReceiverInUse: return "ter:CannotDeleteReceiver";
+	case Archive::Error::BadConfiguration: return "ter:BadConfiguration";
+	}
+	return "ter:BadConfiguration";
 }
 
 class Request : public OnvifRequestBase
@@ -133,129 +341,215 @@ public:
 
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
 	{
-		Tree document;
-		pt::read_xml(request->content, document, pt::xml_parser::no_comments);
-		const auto prefix = "Envelope.Body." + name() + ".";
-		auto argument = [&](const char* field) { return exns::find_hierarchy(prefix + field, document); };
-		auto& archive = *server_.GetServerConfigs()->archive;
-		Tree result;
-		std::optional<utility::soap::RequestFault> fault;
-		if (name() == "GetServiceCapabilities" || name() == "GetRecordingOptions")
-		{
-			using namespace utility::soap;
-			try
-			{
-				const auto request = ReadOperation(document, name(), SERVICE_URI::RECORDING);
-				if (name() == "GetServiceCapabilities")
-				{
-					if (!Elements(*request.operation).empty())
-						throw RequestFault::InvalidArgs;
-					result.put_child("trc:Capabilities", *server_.GetServerConfigs()->recording_capabilities);
-				}
-				else
-				{
-					const auto entry = archive.Recording(RecordingToken(request));
-					if (!entry)
-						throw metadata::Fault("NoRecording", "The recording does not exist");
-					result.put_child("trc:Options", Options(*entry, server_));
-				}
-			}
-			catch (RequestFault error)
-			{
-				fault = error;
-			}
-		}
-		else if (name() == "GetRecordings" || name() == "GetRecordingJobs")
-		{
-			for (const auto& entry : archive.Snapshot())
-			{
-				Tree item;
-				if (name() == "GetRecordings")
-				{
-					item.put("tt:RecordingToken", entry.token);
-					item.put_child("tt:Configuration", Configuration(entry));
-					Tree tracks;
-					for (const auto& type : RecordingTracks(entry.source))
-					{
-						Tree track;
-						track.put("tt:TrackToken", type);
-						track.put_child("tt:Configuration", TrackConfiguration(type));
-						tracks.add_child("tt:Track", track);
-					}
-					item.put_child("tt:Tracks", tracks);
-					result.add_child("trc:RecordingItem", item);
-				}
-				else
-				{
-					item.put("tt:JobToken", entry.jobToken);
-					item.put_child("tt:JobConfiguration", JobConfiguration(entry));
-					result.add_child("trc:JobItem", item);
-				}
-			}
-		}
-		else if (name() == "GetRecordingConfiguration" || name() == "GetTrackConfiguration")
-		{
-			const auto entry = archive.Recording(argument("RecordingToken"));
-			if (!entry)
-				throw metadata::Fault("NoRecording", "The recording does not exist");
-			if (name() == "GetRecordingConfiguration")
-				result.put_child("trc:RecordingConfiguration", Configuration(*entry));
-			else
-			{
-				const auto track = argument("TrackToken");
-				const auto tracks = RecordingTracks(entry->source);
-				if (std::ranges::find(tracks, track) == tracks.end())
-					throw metadata::Fault("NoTrack", "The track does not exist");
-				result.put_child("trc:TrackConfiguration", TrackConfiguration(track));
-			}
-		}
-		else
-		{
-			const auto entry = archive.Job(argument("JobToken"));
-			if (!entry)
-				throw metadata::Fault("NoRecordingJob", "The recording job does not exist");
-			if (name() == "GetRecordingJobState")
-				result.put_child("trc:State", JobState(*entry, archive.Now()));
-			else if (name() == "GetRecordingJobConfiguration")
-				result.put_child("trc:JobConfiguration", JobConfiguration(*entry));
-			else
-			{
-				const auto mode = argument("Mode");
-				if (mode != "Idle" && mode != "Active")
-					throw metadata::Fault("BadMode", "The requested recording job mode is invalid");
-				try
-				{
-					archive.SetJobMode(entry->jobToken, mode == "Active", [&](const auto& channel, const auto& profile) {
-						return server_.RecordingProfileAvailable(channel, profile);
-					});
-				}
-				catch (const std::invalid_argument&)
-				{
-					throw configuration_conflict();
-				}
-			}
-		}
-		auto envelope = utility::soap::getEnvelopeTree(ns_);
+		using namespace utility::soap;
+		auto envelope = getEnvelopeTree(ns_);
 		auto& body = envelope.add_child("s:Body", {});
-		if (fault)
-			utility::soap::AddRequestFault(body, *fault);
-		else
-			body.add_child("trc:" + name() + "Response", result);
+		auto* writer = utility::http::NoErrorDefaultWriter;
+		try
+		{
+			Tree document;
+			pt::read_xml(request->content, document, pt::xml_parser::no_comments);
+			const auto operation = ReadOperation(document, name(), Namespace);
+			const auto type = request->header.find("Content-Type");
+			const auto contentType = type == request->header.end() ? std::string_view{} : type->second;
+			if (!CheckAction(operation, contentType, Namespace + "/" + name()))
+			{
+				AddFault(body, "s:Sender", "ter:ActionNotSupported", "", "SOAP action does not match the operation");
+				writer = utility::http::ClientErrorDefaultWriter;
+			}
+			else
+				body.add_child("trc:" + name() + "Response", Run(ArgumentReader(operation)));
+		}
+		catch (RequestFault fault)
+		{
+			AddRequestFault(body, fault);
+			writer = utility::http::ClientErrorDefaultWriter;
+		}
+		catch (const Archive::Fault& fault)
+		{
+			using Error = Archive::Error;
+			const bool capacity = fault.reason == Error::MaxRecordings || fault.reason == Error::MaxTracks ||
+				fault.reason == Error::MaxJobs || fault.reason == Error::MaxReceivers;
+			AddFault(body, capacity ? "s:Receiver" : "s:Sender", capacity ? "ter:Action" : "ter:InvalidArgVal",
+				FaultDetail(fault.reason), fault.what());
+			writer = capacity ? utility::http::ServerErrorDefaultWriter : utility::http::ClientErrorDefaultWriter;
+		}
+		catch (const metadata::Fault& fault)
+		{
+			const bool storage = fault.detail == "UnsupportedStorageStrategy";
+			AddFault(body, storage ? "s:Receiver" : "s:Sender", storage ? "ter:Action" : "ter:InvalidArgVal",
+				"ter:" + fault.detail, fault.what());
+			writer = storage ? utility::http::ServerErrorDefaultWriter : utility::http::ClientErrorDefaultWriter;
+		}
 		Tree root;
 		root.put_child("s:Envelope", envelope);
 		std::ostringstream xml;
 		pt::write_xml(xml, root);
-		utility::http::fillResponseWithHeaders(*response, xml.str(),
-				fault ? utility::http::ClientErrorDefaultWriter : utility::http::NoErrorDefaultWriter);
+		utility::http::fillResponseWithHeaders(*response, xml.str(), writer);
 	}
 
 private:
+	Tree Run(ArgumentReader args)
+	{
+		auto& archive = *server_.GetServerConfigs()->archive;
+		Tree result;
+		const auto& operation = name();
+		if (operation == "GetServiceCapabilities")
+		{
+			args.Finish();
+			result.put_child("trc:Capabilities", *server_.GetServerConfigs()->recording_capabilities);
+		}
+		else if (operation == "GetRecordings")
+		{
+			args.Finish();
+			for (const auto& entry : archive.Snapshot())
+			{
+				Tree item, tracks;
+				item.put("tt:RecordingToken", entry.token);
+				item.put_child("tt:Configuration", Configuration(entry.configuration));
+				for (const auto& [token, config] : entry.tracks)
+				{
+					Tree track;
+					track.put("tt:TrackToken", token);
+					track.put_child("tt:Configuration", TrackConfiguration(config));
+					tracks.add_child("tt:Track", track);
+				}
+				item.put_child("tt:Tracks", tracks);
+				result.add_child("trc:RecordingItem", item);
+			}
+		}
+		else if (operation == "CreateRecording")
+		{
+			auto config = ReadConfiguration(args.Required("RecordingConfiguration", Namespace));
+			args.Finish();
+			result.put("trc:RecordingToken", archive.CreateRecording(std::move(config)));
+		}
+		else if (operation == "GetRecordingJobs")
+		{
+			args.Finish();
+			for (const auto& job : archive.Jobs())
+			{
+				Tree item;
+				item.put("tt:JobToken", job.token);
+				item.put_child("tt:JobConfiguration", JobConfiguration(job));
+				result.add_child("trc:JobItem", item);
+			}
+		}
+		else if (operation == "CreateRecordingJob")
+		{
+			auto config = ReadJob(args.Required("JobConfiguration", Namespace));
+			args.Finish();
+			const auto job = archive.CreateJob(std::move(config), server_.GetServerConfigs()->receiver_enabled);
+			result.put("trc:JobToken", job.token);
+			result.put_child("trc:JobConfiguration", JobConfiguration(job));
+		}
+		else if (operation.find("Job") != std::string::npos)
+		{
+			const auto token = args.Required("JobToken", Namespace).Text(64);
+			if (operation == "SetRecordingJobConfiguration")
+			{
+				auto config = ReadJob(args.Required("JobConfiguration", Namespace));
+				args.Finish();
+				result.put_child("trc:JobConfiguration", JobConfiguration(archive.SetJobConfiguration(
+					token, std::move(config), server_.GetServerConfigs()->receiver_enabled)));
+			}
+			else if (operation == "SetRecordingJobMode")
+			{
+				const auto mode = ActiveMode(args.Required("Mode", Namespace).Text(), true);
+				args.Finish();
+				archive.SetJobMode(token, mode);
+			}
+			else
+			{
+				args.Finish();
+				if (operation == "DeleteRecordingJob")
+					archive.DeleteJob(token);
+				else if (operation == "GetRecordingJobState")
+					result.put_child("trc:State", JobState(archive.GetJob(token), archive.GetJobState(token)));
+				else
+					result.put_child("trc:JobConfiguration", JobConfiguration(archive.GetJob(token)));
+			}
+		}
+		else
+		{
+			const auto token = args.Required("RecordingToken", Namespace).Text(64);
+			std::string track;
+			if (operation == "GetTrackConfiguration" || operation == "SetTrackConfiguration" || operation == "DeleteTrack")
+				track = args.Required("TrackToken", Namespace).Text(64);
+			if (operation == "SetRecordingConfiguration")
+			{
+				auto config = ReadConfiguration(args.Required("RecordingConfiguration", Namespace));
+				args.Finish();
+				archive.SetRecordingConfiguration(token, std::move(config));
+			}
+			else if (operation == "CreateTrack" || operation == "SetTrackConfiguration")
+			{
+				auto [type, description] = ReadTrack(args.Required("TrackConfiguration", Namespace));
+				args.Finish();
+				if (operation == "CreateTrack")
+					result.put("trc:TrackToken", archive.CreateTrack(token, type, std::move(description)));
+				else
+					archive.SetTrackDescription(token, track, std::move(description));
+			}
+			else
+			{
+				args.Finish();
+				if (operation == "DeleteTrack")
+					archive.DeleteTrack(token, track);
+				else if (operation == "DeleteRecording")
+				{
+					archive.DeleteRecording(token);
+					if (server_.GetServerConfigs()->remove_replay)
+						server_.GetServerConfigs()->remove_replay(token);
+				}
+				else
+				{
+					const auto entry = archive.Recording(token);
+					if (!entry)
+						throw Archive::Fault(Archive::Error::NoRecording, "Recording does not exist");
+					if (operation == "GetRecordingOptions")
+						result.put_child("trc:Options", Options(*entry, server_));
+					else if (operation == "GetRecordingConfiguration")
+						result.put_child("trc:RecordingConfiguration", Configuration(entry->configuration));
+					else
+					{
+						const auto item = entry->tracks.find(track);
+						if (item == entry->tracks.end())
+							throw Archive::Fault(Archive::Error::NoTrack, "Track does not exist in this recording");
+						result.put_child("trc:TrackConfiguration", TrackConfiguration(item->second));
+					}
+				}
+			}
+		}
+		return result;
+	}
+
 	IOnvifServer& server_;
 };
 } // namespace
 
+RecordingArchive::Tree RecordingConfigurationXml(const RecordingArchive::Configuration& configuration)
+{
+	return Configuration(configuration);
+}
+
+RecordingArchive::Tree RecordingTrackConfigurationXml(const RecordingArchive::Track& track)
+{
+	return TrackConfiguration(track);
+}
+
+RecordingArchive::Tree RecordingJobConfigurationXml(const RecordingArchive::JobRecord& job)
+{
+	return JobConfiguration(job);
+}
+
+RecordingArchive::Tree RecordingJobStateXml(const RecordingArchive::JobRecord& job, const RecordingArchive::JobState& state)
+{
+	return JobState(job, state);
+}
+
 RecordingArchive::Tree RecordingControlCapabilities(const utility::media::ChannelTopology& topology,
-		const std::vector<RecordingArchive::Entry>& saved)
+		const std::vector<RecordingArchive::Entry>& saved, std::size_t standaloneCapacity, bool receiverEnabled)
 {
 	using namespace utility::media;
 	std::set<std::string> channels;
@@ -283,7 +577,8 @@ RecordingArchive::Tree RecordingControlCapabilities(const utility::media::Channe
 
 	for (const auto& entry : saved)
 	{
-		channels.insert(entry.source.channel);
+		if (!entry.source.channel.empty())
+			channels.insert(entry.source.channel);
 		if (!entry.source.audio)
 			continue;
 		try
@@ -303,6 +598,9 @@ RecordingArchive::Tree RecordingControlCapabilities(const utility::media::Channe
 			// The archive can still supply its recording identity.
 		}
 	}
+	if (receiverEnabled)
+		for (const auto& format : ForwardAudioFormats)
+			includeAudio(format);
 
 	std::string encodings = VideoEncoding;
 	for (const auto encoding : audioEncodings)
@@ -312,17 +610,18 @@ RecordingArchive::Tree RecordingControlCapabilities(const utility::media::Channe
 			std::uint64_t{MaxRtpJpegDimension} * MaxRtpJpegDimension * MaxJpegFrameRate * 24;
 	constexpr auto metadataKbps = 1u;
 	const auto rate = (videoBitsPerSecond + 999) / 1000 + audioRate + metadataKbps;
+	const auto recordingSlots = channels.size() + standaloneCapacity;
 
 	Tree capabilities;
-	capabilities.put("<xmlattr>.DynamicRecordings", false);
-	capabilities.put("<xmlattr>.DynamicTracks", false);
+	capabilities.put("<xmlattr>.DynamicRecordings", true);
+	capabilities.put("<xmlattr>.DynamicTracks", true);
 	capabilities.put("<xmlattr>.Options", true);
 	capabilities.put("<xmlattr>.MetadataRecording", true);
 	capabilities.put("<xmlattr>.Encoding", encodings);
 	capabilities.put("<xmlattr>.MaxRate", rate);
-	capabilities.put("<xmlattr>.MaxTotalRate", rate * channels.size());
-	capabilities.put("<xmlattr>.MaxRecordings", channels.size());
-	capabilities.put("<xmlattr>.MaxRecordingJobs", channels.size());
+	capabilities.put("<xmlattr>.MaxTotalRate", rate * recordingSlots);
+	capabilities.put("<xmlattr>.MaxRecordings", recordingSlots);
+	capabilities.put("<xmlattr>.MaxRecordingJobs", recordingSlots * RecordingArchive::JobsPerRecording);
 	return capabilities;
 }
 
@@ -336,7 +635,10 @@ RecordingControlService::RecordingControlService(const std::string& uri, const s
 																												 configs_ptree_, *server));
 	requestHandlers_.push_back(std::make_shared<Request>("GetServiceCapabilities", auth::SECURITY_LEVELS::PRE_AUTH,
 																											 xml_namespaces_, configs_ptree_, *server));
-	requestHandlers_.push_back(std::make_shared<Request>("SetRecordingJobMode", auth::SECURITY_LEVELS::ACTUATE,
-																											 xml_namespaces_, configs_ptree_, *server));
+	for (const auto* operation : {"CreateRecording", "SetRecordingConfiguration", "DeleteRecording",
+																"CreateTrack", "SetTrackConfiguration", "DeleteTrack", "CreateRecordingJob",
+																"SetRecordingJobConfiguration", "DeleteRecordingJob", "SetRecordingJobMode"})
+		requestHandlers_.push_back(std::make_shared<Request>(operation, auth::SECURITY_LEVELS::ACTUATE, xml_namespaces_,
+																												 configs_ptree_, *server));
 }
 } // namespace osrv

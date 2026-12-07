@@ -1,10 +1,12 @@
 #include "ArchiveReplay.h"
-#include "../utility/AudioSourceReader.h"
+#include "ForwardAudioPipeline.h"
 #include "../utility/VideoEncoding.h"
 
 #include <gst/app/gstappsrc.h>
 #include <gst/rtsp/gstrtsprange.h>
+#include <gst/sdp/gstsdpmessage.h>
 #include <gst/rtsp-server/rtsp-onvif-client.h>
+#include <gst/rtsp-server/rtsp-onvif-media.h>
 #include <gst/rtsp-server/rtsp-onvif-server.h>
 
 #include <atomic>
@@ -36,6 +38,7 @@ struct ReplayState
 	std::optional<ReplayPosition> pending;
 	bool immediate = false;
 	std::vector<gulong> inactiveProbes;
+	std::vector<bool> available;
 };
 
 using State = std::shared_ptr<ReplayState>;
@@ -55,6 +58,7 @@ void ConfigureReplayClock(GstRTSPMedia* media)
 {
 	auto state = std::make_shared<ReplayState>();
 	state->inactiveProbes.resize(gst_rtsp_media_n_streams(media));
+	state->available.resize(state->inactiveProbes.size(), true);
 	g_object_set_data_full(G_OBJECT(media), "onvif-archive-state", new State(state),
 			+[](gpointer data) { delete static_cast<State*>(data); });
 	auto* root = gst_rtsp_media_get_element(media);
@@ -120,6 +124,49 @@ void ConfigureMetadata(GstRTSPMedia* media)
 	gst_object_unref(app);
 }
 
+using TrackTokens = std::vector<std::string>;
+
+const TrackTokens* ReplayTracks(GstRTSPMedia* media)
+{
+	return media ? static_cast<const TrackTokens*>(g_object_get_data(G_OBJECT(media), "onvif-archive-track-tokens")) : nullptr;
+}
+
+void SetVideoDescriptor(GstRTSPMedia* media, const RecordingArchive::Source& source)
+{
+	const auto video = utility::media::ReadJpegSettings(source.video);
+	g_autoptr(GstElement) pipeline = gst_rtsp_media_get_element(media);
+	g_autoptr(GstElement) filter = gst_bin_get_by_name_recurse_up(GST_BIN(pipeline), "archive_video_caps");
+	g_autoptr(GstElement) encoder = gst_bin_get_by_name_recurse_up(GST_BIN(pipeline), "archive_video_encoder");
+	if (!filter || !encoder)
+		return;
+	g_autoptr(GstCaps) caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "I420",
+		"width", G_TYPE_INT, video.width, "height", G_TYPE_INT, video.height, "framerate", GST_TYPE_FRACTION,
+		video.frameRate, 1, nullptr);
+	g_object_set(filter, "caps", caps, nullptr);
+	g_object_set(encoder, "quality", utility::media::JpegQuality(video.quality), nullptr);
+}
+
+void SetAudioDescriptor(GstRTSPMedia* media, const RecordingArchive::Source& source)
+{
+	g_autoptr(GstElement) pipeline = gst_rtsp_media_get_element(media);
+	g_autoptr(GstElement) encoder = gst_bin_get_by_name_recurse_up(GST_BIN(pipeline), "archive_audio_encoder");
+	if (encoder && source.audio)
+		g_object_set(encoder, "bitrate", utility::media::ResolveAudioFormat(*source.audio).bitrate * 1000, nullptr);
+}
+
+GstRTSPStatusCode ReplaySetup(GstRTSPClient*, GstRTSPContext* context, gpointer data)
+{
+	const auto* tokens = ReplayTracks(context->media);
+	if (!tokens)
+		return GST_RTSP_STS_OK;
+	const auto* token = static_cast<const char*>(g_object_get_data(G_OBJECT(context->media), "onvif-archive-recording"));
+	const auto& archive = *static_cast<Archive*>(data);
+	const auto current = archive->Recording(token);
+	const auto index = context->stream ? gst_rtsp_stream_get_index(context->stream) : 0;
+	return current && index < tokens->size() && current->tracks.contains(tokens->at(index)) ?
+		GST_RTSP_STS_OK : GST_RTSP_STS_NOT_FOUND;
+}
+
 GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer data)
 {
 	const auto* token =
@@ -133,10 +180,26 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 	if (entry == view.entries.end())
 		return GST_RTSP_STS_NOT_FOUND;
 
-	const auto coverage = view.Coverage(*entry);
-	if (coverage.empty())
+	const auto* tracks = ReplayTracks(context->media);
+	if (!tracks)
+		return GST_RTSP_STS_NOT_FOUND;
+	std::vector<std::vector<RecordingArchive::Span>> coverage;
+	coverage.resize(tracks->size());
+	auto first = Time::max();
+	for (std::size_t index = 0; index < tracks->size(); ++index)
+	{
+		if (!context->sessmedia || !gst_rtsp_session_media_get_transport(context->sessmedia, index))
+			continue;
+		const auto track = entry->tracks.find(tracks->at(index));
+		if (track == entry->tracks.end())
+			return GST_RTSP_STS_NOT_FOUND;
+		coverage[index] = view.Coverage(*entry, track->second);
+		if (!coverage[index].empty())
+			first = std::min(first, coverage[index].front().start);
+	}
+	if (first == Time::max())
 		return GST_RTSP_STS_INVALID_RANGE;
-	Time start = coverage.front().start;
+	Time start = first;
 	Time stop = Time::max();
 	bool absoluteRange = false;
 	gchar* value = nullptr;
@@ -174,12 +237,52 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 			return GST_RTSP_STS_OPTION_NOT_SUPPORTED;
 	}
 
-	for (const auto& interval : coverage)
+	Time begin = Time::max();
+	for (const auto& spans : coverage)
+		for (const auto& interval : spans)
+			if (interval.end > start)
+			{
+				begin = std::min(begin, std::max(interval.start, start));
+				break;
+			}
+	if (begin < stop)
 	{
-		const auto begin = std::max(interval.start, start);
-		const auto end = std::min(interval.end, stop);
+		auto end = stop;
+		std::vector<bool> available(tracks->size(), false);
+		for (std::size_t index = 0; index < tracks->size(); ++index)
+			for (const auto& interval : coverage[index])
+			{
+				if (interval.start > begin)
+				{
+					end = std::min(end, interval.start);
+					break;
+				}
+				if (!interval.Contains(begin))
+					continue;
+				available[index] = true;
+				end = std::min(end, interval.end);
+				const auto& track = entry->tracks.at(tracks->at(index));
+				const auto selected = std::ranges::find_if(track.history, [&](const auto& span) {
+					const auto valid = view.AvailableSpan(*entry, span);
+					return valid && valid->Contains(begin);
+				});
+				if (selected != track.history.end())
+				{
+					if (track.type == "Video")
+						SetVideoDescriptor(context->media, *selected->source);
+					else if (track.type == "Audio")
+						SetAudioDescriptor(context->media, *selected->source);
+					for (auto next = std::next(selected); next != track.history.end(); ++next)
+						if (*next->source != *selected->source)
+						{
+							end = std::min(end, next->start);
+							break;
+						}
+				}
+				break;
+			}
 		if (end <= begin)
-			continue;
+			return GST_RTSP_STS_INVALID_RANGE;
 		using Micros = std::chrono::microseconds;
 		const auto duration = std::chrono::time_point_cast<Micros>(end) - std::chrono::time_point_cast<Micros>(begin);
 		const auto seconds = std::chrono::duration<double>(duration).count();
@@ -197,6 +300,7 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 		std::scoped_lock lock(state.mutex);
 		state.pending = position;
 		state.immediate = immediate;
+		state.available = std::move(available);
 		return GST_RTSP_STS_OK;
 	}
 	return GST_RTSP_STS_INVALID_RANGE;
@@ -208,18 +312,25 @@ void GateUnnegotiatedTracks(GstRTSPMedia* media, ReplayState& state)
 	{
 		auto* stream = gst_rtsp_media_get_stream(media, index);
 		auto& probe = state.inactiveProbes[index];
-		const bool complete = gst_rtsp_stream_is_complete(stream);
-		if (complete == (probe == 0))
+		const bool enabled = gst_rtsp_stream_is_complete(stream) && state.available[index];
+		if (enabled == (probe == 0))
 			continue;
 		auto* source = gst_rtsp_stream_get_srcpad(stream);
 		auto* peer = gst_pad_get_peer(source);
+		if (!peer)
+		{
+			gst_object_unref(source);
+			continue;
+		}
 		auto* rtpbin = gst_pad_get_parent_element(peer);
 		const auto name = std::format("send_rtp_src_{}", index);
 		auto* pad = gst_element_get_static_pad(rtpbin, name.c_str());
 		gst_object_unref(rtpbin);
 		gst_object_unref(peer);
 		gst_object_unref(source);
-		if (complete)
+		if (!pad)
+			continue;
+		if (enabled)
 		{
 			gst_pad_remove_probe(pad, probe);
 			probe = 0;
@@ -362,27 +473,126 @@ void archive_media_factory_init(ArchiveMediaFactory*)
 {
 }
 
+struct ArchiveMedia
+{
+	GstRTSPOnvifMedia parent;
+};
+struct ArchiveMediaClass
+{
+	GstRTSPOnvifMediaClass parent;
+};
+G_DEFINE_TYPE(ArchiveMedia, archive_media, GST_TYPE_RTSP_ONVIF_MEDIA)
+void archive_media_init(ArchiveMedia*) {}
+
+gboolean SetupSdp(GstRTSPMedia* media, GstSDPMessage* sdp, GstSDPInfo* info)
+{
+	if (!GST_RTSP_MEDIA_CLASS(archive_media_parent_class)->setup_sdp(media, sdp, info))
+		return FALSE;
+	const auto* tokens = ReplayTracks(media);
+	if (tokens)
+		for (guint index = 0; index < tokens->size() && index < gst_sdp_message_medias_len(sdp); ++index)
+		{
+			auto* description = const_cast<GstSDPMedia*>(gst_sdp_message_get_media(sdp, index));
+			gst_sdp_media_add_attribute(description, "x-onvif-track", tokens->at(index).c_str());
+		}
+	return TRUE;
+}
+
+void archive_media_class_init(ArchiveMediaClass* klass)
+{
+	GST_RTSP_MEDIA_CLASS(klass)->setup_sdp = SetupSdp;
+}
+
+struct FactoryData
+{
+	Archive archive;
+	std::string recording;
+};
+
+std::string TrackPipeline(const std::string& type, const RecordingArchive::Source& source)
+{
+	if (type == "Video" && !source.video.empty())
+	{
+		const auto video = utility::media::ReadJpegSettings(source.video);
+		return std::format(
+			"videotestsrc ! capsfilter name=archive_video_caps caps=video/x-raw,format=I420,width={},height={},"
+			"framerate={}/1 ! timeoverlay ! jpegenc name=archive_video_encoder quality={} ! image/jpeg,sof-marker=0 ! "
+			"rtpjpegpay pt=96 ! rtponviftimestamp name=archive_stamp ntp-offset=0 drop-out-of-segment=false",
+			video.width, video.height, video.frameRate, utility::media::JpegQuality(video.quality));
+	}
+	if (type == "Audio" && source.audio)
+	{
+		const auto& format = utility::media::ResolveAudioFormat(*source.audio);
+		auto branch = std::format("audiotestsrc ! audioconvert ! audioresample ! audio/x-raw,rate={},channels=1 ! ",
+			format.sampleRate * 1000);
+		if (format.variant == "PCMU")
+			branch += "mulawenc ! rtppcmupay pt=0 ";
+		else if (format.variant == "PCMA")
+			branch += "alawenc ! rtppcmapay pt=8 ";
+		else if (format.variant == "AAC")
+			branch += std::format("avenc_aac name=archive_audio_encoder bitrate={} ! rtpmp4apay pt=97 ",
+				format.bitrate * 1000);
+		else
+			branch += G726RtpBranch(format, "archive_g726_payloader");
+		return branch + "! rtponviftimestamp name=archive_audio_stamp ntp-offset=0 drop-out-of-segment=false";
+	}
+	if (type == "Metadata" && source.metadata)
+		return "appsrc name=recorded_metadata format=time stream-type=seekable caps=application/x-onvif-metadata ! "
+			"rtponvifmetadatapay pt=107 ! rtponviftimestamp name=archive_metadata_stamp ntp-offset=0 drop-out-of-segment=false";
+	return {};
+}
+
 GstElement* CreateMedia(GstRTSPMediaFactory* factory, const GstRTSPUrl*)
 {
-	const auto& tracks =
-			*static_cast<const std::vector<std::string>*>(g_object_get_data(G_OBJECT(factory), "onvif-archive-tracks"));
+	const auto& data = *static_cast<const FactoryData*>(g_object_get_data(G_OBJECT(factory), "onvif-archive-factory"));
+	const auto entry = data.archive->Recording(data.recording);
+	if (!entry)
+		return nullptr;
 	auto* root = gst_bin_new(nullptr);
-	for (std::size_t index = 0; index < tracks.size(); ++index)
-	{
-		GError* error = nullptr;
-		const auto description = tracks[index] + " ! queue";
-		auto* track = gst_parse_bin_from_description(description.c_str(), TRUE, &error);
-		if (error || !track)
+	auto tokens = std::make_unique<TrackTokens>();
+	static constexpr std::string_view types[] = {"Video", "Audio", "Metadata"};
+	for (const auto type : types)
+		for (const auto& [token, track] : entry->tracks)
 		{
-			g_clear_error(&error);
-			if (track)
-				gst_object_unref(track);
-			gst_object_unref(root);
-			return nullptr;
+			if (track.type != type)
+				continue;
+			try
+			{
+				const auto& source = track.history.empty() ? entry->source : *track.history.front().source;
+				const auto pipeline = TrackPipeline(track.type, source);
+				if (pipeline.empty())
+					continue;
+				GError* error = nullptr;
+				auto* bin = gst_parse_bin_from_description((pipeline + " ! queue").c_str(), TRUE, &error);
+				if (error || !bin)
+				{
+					g_clear_error(&error);
+					if (bin)
+						gst_object_unref(bin);
+					continue;
+				}
+				gst_object_set_name(GST_OBJECT(bin), ("pay" + std::to_string(tokens->size())).c_str());
+				gst_bin_add(GST_BIN(root), bin);
+				if (track.type == "Audio" && source.audio)
+				{
+					const auto& format = utility::media::ResolveAudioFormat(*source.audio);
+					if (format.variant == "G726")
+						g_object_set_data(G_OBJECT(root), "archive-rfc3551-bits", GUINT_TO_POINTER(format.bitrate / 8));
+				}
+				tokens->push_back(token);
+			}
+			catch (const std::exception&)
+			{
+				// Archives can contain audio saved by earlier versions without a playable descriptor.
+			}
 		}
-		gst_object_set_name(GST_OBJECT(track), ("pay" + std::to_string(index)).c_str());
-		gst_bin_add(GST_BIN(root), track);
+	if (tokens->empty())
+	{
+		gst_object_unref(root);
+		return nullptr;
 	}
+	g_object_set_data_full(G_OBJECT(root), "onvif-archive-track-tokens", tokens.release(),
+		+[](gpointer data) { delete static_cast<TrackTokens*>(data); });
 	return GST_ELEMENT(root);
 }
 
@@ -393,48 +603,25 @@ void archive_media_factory_class_init(ArchiveMediaFactoryClass* klass)
 
 } // namespace
 
-GstRTSPMediaFactory* ArchiveFactory(const RecordingArchive::Entry& entry)
+GstRTSPMediaFactory* ArchiveFactory(Archive archive, std::string recording)
 {
-	const auto video = utility::media::ReadJpegSettings(entry.source.video);
-	auto tracks = std::make_unique<std::vector<std::string>>();
-	tracks->push_back(std::format(
-			"videotestsrc ! video/x-raw,format=I420,width={},height={},framerate={}/1 ! timeoverlay ! "
-			"jpegenc quality={} ! image/jpeg,sof-marker=0 ! rtpjpegpay pt=96 ! "
-			"rtponviftimestamp name=archive_stamp ntp-offset=0 drop-out-of-segment=false",
-			video.width, video.height, video.frameRate, utility::media::JpegQuality(video.quality)));
-	if (entry.source.audio)
-	{
-		const auto& audio = *entry.source.audio;
-		const auto rate = audio.get<unsigned>("SampleRate") * 1000;
-		auto setup = utility::AudioSetupFactory().AudioSetup(audio.get<std::string>("Encoding"),
-																												 audio.get<unsigned>("Bitrate") * 1000, rate);
-		tracks->push_back(std::format("audiotestsrc ! audioconvert ! audioresample ! audio/x-raw,rate={} ! {} ! "
-																	"{} pt={} ! rtponviftimestamp name=archive_audio_stamp "
-											"ntp-offset=0 drop-out-of-segment=false",
-																	rate, setup->Encoding(), setup->PayloadPluginName(),
-																	setup->PayloadNum() < 96 ? setup->PayloadNum() : 97));
-	}
-	if (entry.source.metadata)
-		tracks->push_back("appsrc name=recorded_metadata format=time stream-type=seekable "
-											"caps=application/x-onvif-metadata ! rtponvifmetadatapay pt=107 ! rtponviftimestamp "
-											"name=archive_metadata_stamp "
-									"ntp-offset=0 drop-out-of-segment=false");
 	auto* factory = GST_RTSP_MEDIA_FACTORY(g_object_new(archive_media_factory_get_type(), nullptr));
-	g_object_set_data_full(
-			G_OBJECT(factory), "onvif-archive-tracks", tracks.release(),
-			+[](gpointer data) { delete static_cast<std::vector<std::string>*>(data); });
-	// A rejected PLAY can leave the preroll pads blocked. Tear down the
-	// synthetic pipeline directly so EOS delivery cannot stall the RTSP worker.
+	g_object_set_data_full(G_OBJECT(factory), "onvif-archive-factory",
+		new FactoryData{std::move(archive), std::move(recording)}, +[](gpointer data) { delete static_cast<FactoryData*>(data); });
+	gst_rtsp_media_factory_set_media_gtype(factory, archive_media_get_type());
 	gst_rtsp_media_factory_set_eos_shutdown(factory, FALSE);
-	g_signal_connect_data(
-			factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
-				const auto& token = *static_cast<const std::string*>(data);
-				g_object_set_data_full(G_OBJECT(media), "onvif-archive-recording", g_strdup(token.c_str()), g_free);
-				ConfigureReplayClock(media);
-				ConfigureMetadata(media);
-			})),
-			new std::string(entry.token),
-			+[](gpointer data, GClosure*) { delete static_cast<std::string*>(data); }, G_CONNECT_DEFAULT);
+	g_signal_connect(factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory* factory, GstRTSPMedia* media, gpointer) {
+		const auto& data = *static_cast<const FactoryData*>(g_object_get_data(G_OBJECT(factory), "onvif-archive-factory"));
+		g_object_set_data_full(G_OBJECT(media), "onvif-archive-recording", g_strdup(data.recording.c_str()), g_free);
+		g_autoptr(GstElement) element = gst_rtsp_media_get_element(media);
+		auto* tokens = g_object_steal_data(G_OBJECT(element), "onvif-archive-track-tokens");
+		g_object_set_data_full(G_OBJECT(media), "onvif-archive-track-tokens", tokens,
+			+[](gpointer data) { delete static_cast<TrackTokens*>(data); });
+		ConfigureReplayClock(media);
+		ConfigureMetadata(media);
+		if (const auto bits = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(element), "archive-rfc3551-bits")))
+			AttachRfc3551Packing(media, bits);
+	})), nullptr);
 	return factory;
 }
 
@@ -442,6 +629,9 @@ void AttachArchiveReplay(GstRTSPServer* server, Archive archive)
 {
 	g_signal_connect_data(
 			server, "client-connected", G_CALLBACK((+[](GstRTSPServer*, GstRTSPClient* client, gpointer data) {
+				g_signal_connect_data(
+						client, "pre-setup-request", G_CALLBACK(ReplaySetup), new Archive(*static_cast<Archive*>(data)),
+						+[](gpointer data, GClosure*) { delete static_cast<Archive*>(data); }, G_CONNECT_DEFAULT);
 				g_signal_connect_data(
 						client, "pre-play-request", G_CALLBACK(ReplayRange), new Archive(*static_cast<Archive*>(data)),
 						+[](gpointer data, GClosure*) { delete static_cast<Archive*>(data); }, G_CONNECT_DEFAULT);

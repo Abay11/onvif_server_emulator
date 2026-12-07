@@ -15,6 +15,7 @@ pinned source tree. [ONVIF release](https://github.com/onvif/specs/tree/68ee1b54
 | PTZ | 26.06 | `ver20/ptz/wsdl/ptz.wsdl` |
 | Analytics | 26.06 | `ver20/analytics/wsdl/analytics.wsdl` |
 | Recording Control | 26.06 | `ver10/recording.wsdl` |
+| Receiver | 26.06 | `ver10/receiver.wsdl` |
 | Recording Search | 26.06 | `ver10/search.wsdl` |
 | Replay Control | 21.12 | `ver10/replay.wsdl` |
 | Streaming | 26.06 | RTSP/RTP requirements in `doc/Streaming.xml` |
@@ -106,16 +107,16 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   identified by a source reference with type
   `http://www.onvif.org/ver10/schema/Profile` and the profile token. The
   recording source descriptor may also carry the physical `VideoSourceToken`.
-  An Active job keeps its configured Mode during a randomized gap.
+  An Active job keeps its configured Mode during a randomized gap or priority preemption.
   `GetRecordingJobState` reports Idle transfer state for that gap.
 - Recording Control 26.06 §5.20 defines `GetRecordingOptions` on the
   Recording Control endpoint with SOAP 1.2 action
   `http://www.onvif.org/ver10/recording/wsdl/GetRecordingOptions` and
   `READ_MEDIA` access. Pass a Recording Control `RecordingToken` of type
   `tt:RecordingReference` from `GetRecordings`. The WSDL orders `Job` before
-  `Track` in the response's `Options`. The emulator reports zero spare jobs
-  and tracks and lists only the bound profile in `CompatibleSources` when
-  that profile remains available. The list is empty when it is unavailable.
+  `Track` in the response's `Options`. The emulator reports spare tracks by
+  type, spare jobs within the per-recording limit, and compatible local
+  profiles in `CompatibleSources`.
   The recording token survives stopping the job and clearing footage.
   Unknown recording tokens return `Sender/InvalidArgVal/NoRecording`.
   [Recording Control 26.06](https://www.onvif.org/specs/2606/ONVIF-RecordingControl-Service-Spec-v2606.pdf)
@@ -128,6 +129,18 @@ python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to
   encoding list, and the simulator's recording capacity and rate limits.
   [Recording Control 26.06](https://www.onvif.org/specs/2606/ONVIF-RecordingControl-Service-Spec-v2606.pdf)
   [Core 26.06 §8.1.2.2](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf)
+- Recording Control 26.06 §§5.4–5.19 define the recording, track, and job
+  lifecycle. Delete responses have empty operation content inside SOAP 1.2
+  envelopes. Capacity faults use Receiver/Action. Invalid references use
+  Sender/InvalidArgVal with the operation-specific detail. Configuration,
+  lifecycle, job state, and track-data deletion topics follow §5.29.
+  [Recording Control 26.06](https://www.onvif.org/specs/2606/ONVIF-RecordingControl-Service-Spec-v2606.pdf)
+- Receiver configuration and RTSP connection states follow Receiver 26.06
+  §§5.1–5.5. The pinned WSDL spells the setter field `Mode` and the state
+  response field `ReceiverState`. The common types define UDP, RTSP
+  interleaving, and HTTP tunneling as distinct transports. Receiver events
+  follow §5.6. [Receiver 26.06](https://www.onvif.org/specs/2606/ONVIF-Receiver-Service-Spec-v2606.pdf)
+  [Pinned Receiver WSDL](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/receiver.wsdl)
 - `FindRecordings` takes `Scope`, optional `MaxMatches`, and
   `KeepAliveTime`. `GetRecordingSearchResults` takes a `SearchToken` and
   optional result counts and wait time. Both result operations serve an eager

@@ -9,6 +9,7 @@
   "ptz.config": "ptz.schema.json",
   "recording_search.config": "recording-search.schema.json",
   "recording_control.config": "recording-control.schema.json",
+  "receiver.config": "receiver.schema.json",
   "replay_control.config": "replay-control.schema.json",
   "discovery.config": "discovery.schema.json",
   "event.config": "event.schema.json",

@@ -18,8 +18,8 @@ EventPropertiesSerializer::EventPropertiesSerializer(const std::string& topic,
 	if (topic_.empty())
 		throw std::runtime_error("Topic is empty");
 
-	if (source_properties_.empty() || data_properties_.empty())
-		throw std::runtime_error("Properties are empty");
+	if (source_properties_.empty())
+		throw std::runtime_error("Source properties are empty");
 }
 
 std::string EventPropertiesSerializer::Name() const
@@ -88,6 +88,8 @@ boost::property_tree::ptree EventPropertiesSerializer::Ptree() const
 		item.put("<xmlattr>.Type", type);
 		p.add_child(node_name + ".tt:MessageDescription.tt:Data.tt:ElementItemDescription", item);
 	}
+	if (data_properties_.empty() && data_elements_.empty())
+		p.put_child(node_name + ".tt:MessageDescription.tt:Data", {});
 
 	return p;
 }

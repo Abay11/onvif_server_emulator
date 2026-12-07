@@ -6,10 +6,12 @@
 
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <ranges>
 #include <string_view>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace utility
 {
@@ -35,6 +37,30 @@ bool HasText(const boost::property_tree::ptree& node);
 bool HasAttributes(const boost::property_tree::ptree& node);
 OperationRequest ReadOperation(const boost::property_tree::ptree& document, std::string_view name, std::string_view uri);
 void AddRequestFault(boost::property_tree::ptree& body, RequestFault fault);
+void AddFault(boost::property_tree::ptree& body, std::string_view code, std::string_view subcode,
+			  std::string_view detail, std::string_view reason);
+
+class ArgumentReader
+{
+	using Tree = boost::property_tree::ptree;
+
+public:
+	explicit ArgumentReader(const OperationRequest& request);
+	ArgumentReader Required(std::string_view name, std::string_view ns);
+	std::optional<ArgumentReader> Optional(std::string_view name, std::string_view ns);
+	std::string Text(std::size_t limit = std::string::npos) const;
+	void Finish() const;
+	void Contents(bool allowAttributes = false) const;
+	const Tree& Node() const { return *scope_.front(); }
+
+private:
+	explicit ArgumentReader(std::vector<const Tree*> scope);
+	std::vector<const Tree*> scope_;
+	Tree::const_iterator next_, end_;
+};
+
+inline constexpr std::string_view TypesNamespace = "http://www.onvif.org/ver10/schema";
+bool CheckAction(const OperationRequest& request, std::string_view contentType, std::string_view expected);
 
 inline auto Elements(const boost::property_tree::ptree& node)
 {

@@ -25,6 +25,7 @@
 #include "../onvif_services/ptz_service.h"
 #include "../onvif_services/recording_search_service.h"
 #include "../onvif_services/recording_control_service.h"
+#include "../onvif_services/receiver_service.h"
 #include "../onvif_services/replay_control_service.h"
 
 #include <format>
@@ -80,6 +81,9 @@ std::shared_ptr<IOnvifService> OnvifServiceFactory::Create(const std::string& se
 	{
 		return std::make_shared<RecordingControlService>(service_uri, "recording_control", srv);
 	}
+
+	if (SERVICE_URI::RECEIVER == service_uri)
+		return std::make_shared<osrv::ReceiverService>(service_uri, "receiver", srv);
 
 	if (SERVICE_URI::SEARCH == service_uri)
 	{
@@ -254,6 +258,13 @@ std::shared_ptr<IOnvifService> IOnvifServer::RecordingControlService()
 	return recording_control_service_;
 }
 
+std::shared_ptr<IOnvifService> IOnvifServer::ReceiverService()
+{
+	if (!receiver_service_)
+		receiver_service_ = OnvifServiceFactory().Create(SERVICE_URI::RECEIVER, shared_from_this());
+	return receiver_service_;
+}
+
 std::optional<RecordingArchive::Source> IOnvifServer::RecordingSource(const std::string& channel,
 																																			const std::string& profile) const
 {
@@ -296,6 +307,17 @@ std::optional<RecordingArchive::Source> IOnvifServer::RecordingSource(const std:
 bool IOnvifServer::RecordingProfileAvailable(const std::string& channel, const std::string& profile) const
 {
 	return RecordingSource(channel, profile).has_value();
+}
+
+std::vector<RecordingArchive::Source> IOnvifServer::RecordingSources() const
+{
+	const auto& manager = std::as_const(*media_profiles_manager_);
+	const auto lock = manager.Lock();
+	std::vector<RecordingArchive::Source> sources;
+	for (const auto& [_, profile] : manager.ReaderWriter()->ConfigsTree().get_child("MediaProfiles"))
+		if (auto source = RecordingSource(profile.get<std::string>("channel", ""), profile.get<std::string>("token")))
+			sources.push_back(std::move(*source));
+	return sources;
 }
 
 std::shared_ptr<IOnvifService> IOnvifServer::RecordingSearchService()

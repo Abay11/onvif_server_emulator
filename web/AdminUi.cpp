@@ -530,6 +530,8 @@ void RegisterAdminUi(IOnvifServer& server)
 			const auto snapshot = cfg->archive->Read();
 			for (const auto& entry : snapshot.entries)
 			{
+				if (entry.source.channel.empty())
+					continue;
 				Tree job, coverage;
 				job.put("channel", entry.source.channel);
 				job.put("name", entry.source.name);
@@ -537,6 +539,7 @@ void RegisterAdminUi(IOnvifServer& server)
 				job.put("recording", entry.token);
 				job.put("job", entry.jobToken);
 				job.put("mode", entry.active ? "Active" : "Idle");
+				job.put("state", RecordingTransferName(entry.channelState));
 				const auto& settings = entry.recordingTemplate;
 				const bool randomized = settings.kind == RecordingArchive::Template::Kind::Randomized;
 				job.put("template.kind", randomized ? "randomized" : "continuous");

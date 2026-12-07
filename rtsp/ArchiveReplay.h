@@ -7,7 +7,7 @@
 
 namespace osrv::rtsp
 {
-GstRTSPMediaFactory* ArchiveFactory(const RecordingArchive::Entry& entry);
+GstRTSPMediaFactory* ArchiveFactory(std::shared_ptr<RecordingArchive> archive, std::string recording);
 GstRTSPServer* NewArchiveReplayServer();
 void AttachArchiveReplay(GstRTSPServer* server, std::shared_ptr<RecordingArchive> archive);
 } // namespace osrv::rtsp

@@ -146,25 +146,34 @@ BOOST_AUTO_TEST_CASE(recording_archive_reads_legacy_and_empty_entries)
 	ArchiveFile fixture;
 	auto now = RecordingArchive::Time{1s};
 	const auto clock = [&] { return now; };
-	std::string token, job;
-	{
-		RecordingArchive archive(fixture.path.string(), clock);
-		const auto created = archive.Start(Source("channel"));
-		token = created.token;
-		job = created.jobToken;
-		now += 3s;
-		archive.Stop("channel");
-		archive.Start(Source("channel"));
-		now += 2s;
-		archive.Stop("channel");
-		archive.Start(Source("channel"));
-	}
-
+	const std::string token = "legacy-recording", job = "legacy-job";
 	RecordingArchive::Tree document;
-	boost::property_tree::read_json(fixture.path.string(), document);
-	auto& saved = document.get_child("recordings.channel");
-	saved.erase("template");
-	saved.erase("modeHistory");
+	auto& saved = document.put_child("recordings.channel", {});
+	const auto source = Source("channel");
+	saved.put("token", token);
+	saved.put("job", job);
+	saved.put("active", true);
+	saved.put("source.profile", source.profile);
+	saved.put("source.videoSource", source.videoSource);
+	saved.put("source.name", source.name);
+	saved.put("source.address", source.address);
+	saved.put_child("source.video", source.video);
+	RecordingArchive::Tree audio;
+	audio.put("Encoding", "PCMU");
+	saved.put_child("source.audio", audio);
+	saved.put("source.metadata", true);
+	RecordingArchive::Tree intervals;
+	for (const auto& [start, end] : {std::pair{1000000, 4000000}, std::pair{4000000, 6000000},
+								   std::pair{6000000, 0}})
+	{
+		RecordingArchive::Tree interval;
+		interval.put("start", start);
+		if (end)
+			interval.put("end", end);
+		intervals.push_back({"", std::move(interval)});
+	}
+	saved.put_child("intervals", intervals);
+	now = RecordingArchive::Time{6s};
 	boost::property_tree::write_json(fixture.path.string(), document);
 
 	RecordingArchive archive(fixture.path.string(), clock);
@@ -185,18 +194,266 @@ BOOST_AUTO_TEST_CASE(recording_archive_reads_legacy_and_empty_entries)
 	BOOST_CHECK(!spans.front().open);
 
 	archive.Stop("channel");
-	boost::property_tree::read_json(fixture.path.string(), document);
-	document.get_child("recordings.channel.intervals").clear();
-	boost::property_tree::write_json(fixture.path.string(), document);
+	RecordingArchive::Tree upgraded;
+	boost::property_tree::read_json(fixture.path.string(), upgraded);
+	BOOST_CHECK_EQUAL(upgraded.get<int>("version"), 1);
+	BOOST_REQUIRE_EQUAL(upgraded.get_child("jobs").size(), 1);
+	BOOST_CHECK(upgraded.get_child("receivers").empty());
+	RecordingArchive migrated(fixture.path.string(), clock);
+	const auto entry = migrated.Recording(token);
+	BOOST_REQUIRE(entry);
+	BOOST_REQUIRE_EQUAL(entry->tracks.size(), 3);
+	for (const auto& [trackToken, track] : entry->tracks)
+	{
+		BOOST_CHECK_EQUAL(trackToken, track.type);
+		BOOST_REQUIRE_EQUAL(track.history.size(), 3);
+		BOOST_CHECK_EQUAL(track.history.front().job, job);
+		BOOST_CHECK_EQUAL(track.history.front().source->videoSource, source.videoSource);
+		BOOST_CHECK_EQUAL(track.history.front().source->video.get<unsigned>("Resolution.Width"), 1280);
+		BOOST_REQUIRE(track.history.front().source->audio);
+		BOOST_CHECK_EQUAL(track.history.front().source->audio->get<std::string>("Encoding"), "PCMU");
+		BOOST_CHECK(track.history.front().source->metadata);
+		BOOST_CHECK(track.history.front().end == RecordingArchive::Time{4s});
+	}
+	BOOST_REQUIRE_EQUAL(entry->modeHistory.size(), 1);
+	BOOST_CHECK(!entry->modeHistory.front().active);
+	BOOST_CHECK(entry->modeHistory.front().time == now);
+
+	// The original format also accepts a randomized template and saved mode history.
+	saved.put("template.kind", "randomized");
+	saved.put("template.recordingMin", 10);
+	saved.put("template.recordingMax", 15);
+	saved.put("template.gapMin", 2);
+	saved.put("template.gapMax", 5);
+	RecordingArchive::Tree mode, history;
+	mode.put("time", 1000000);
+	mode.put("active", true);
+	history.push_back({"", mode});
+	saved.put_child("modeHistory", history);
+	saved.get_child("intervals").clear();
+	RecordingArchive::Tree legacy;
+	legacy.put_child("recordings.channel", saved);
+	boost::property_tree::write_json(fixture.path.string(), legacy);
+	RecordingArchive upgrade(fixture.path.string(), clock);
+	upgrade.Stop("channel");
 	RecordingArchive empty(fixture.path.string(), clock);
 	view = empty.Read();
 	BOOST_REQUIRE_EQUAL(view.entries.size(), 1);
 	BOOST_CHECK_EQUAL(view.entries.front().jobToken, job);
 	BOOST_CHECK_EQUAL(view.entries.front().token, token);
 	BOOST_CHECK(view.Coverage(view.entries.front()).empty());
-	BOOST_REQUIRE_EQUAL(view.entries.front().modeHistory.size(), 1);
-	BOOST_CHECK(!view.entries.front().modeHistory.front().active);
-	BOOST_CHECK(view.entries.front().modeHistory.front().time == now);
+	BOOST_REQUIRE_EQUAL(view.entries.front().modeHistory.size(), 2);
+	BOOST_CHECK(view.entries.front().modeHistory.front().active);
+	BOOST_CHECK(view.entries.front().modeHistory.front().time == RecordingArchive::Time{1s});
+	BOOST_CHECK(!view.entries.front().modeHistory.back().active);
+	BOOST_CHECK(view.entries.front().modeHistory.back().time == now);
+	BOOST_CHECK(view.entries.front().recordingTemplate.kind == RecordingArchive::Template::Kind::Randomized);
+	BOOST_CHECK(view.entries.front().recordingTemplate.recordingMin == 10s);
+	BOOST_CHECK(view.entries.front().recordingTemplate.recordingMax == 15s);
+	BOOST_CHECK(view.entries.front().recordingTemplate.gapMin == 2s);
+	BOOST_CHECK(view.entries.front().recordingTemplate.gapMax == 5s);
+}
+
+BOOST_AUTO_TEST_CASE(recording_archive_mutates_tracks_independently_and_prunes_retention)
+{
+	ArchiveFile fixture;
+	auto now = RecordingArchive::Time{10s};
+	const auto clock = [&] { return now; };
+	RecordingArchive archive(fixture.path.string(), clock);
+	RecordingArchive::Configuration configuration;
+	configuration.sourceId = "urn:source:office";
+	configuration.name = "Office";
+	configuration.retention = 15s;
+	const auto standalone = archive.CreateRecording(configuration);
+	const auto item = archive.Recording(standalone);
+	BOOST_REQUIRE(item);
+	BOOST_CHECK(item->jobToken.empty());
+	BOOST_REQUIRE_EQUAL(item->tracks.size(), 3);
+	BOOST_CHECK_EQUAL(item->tracks.at("VIDEO001").type, "Video");
+	BOOST_CHECK_EQUAL(item->tracks.at("AUDIO001").type, "Audio");
+	BOOST_CHECK_EQUAL(item->tracks.at("META001").type, "Metadata");
+	BOOST_CHECK(item->tracks.at("VIDEO001").description.empty());
+	BOOST_CHECK(item->configuration.retention == 0s);
+	BOOST_CHECK_EXCEPTION(archive.CreateTrack(standalone, "Video", ""), RecordingArchive::Fault,
+						  [](const auto& fault) { return fault.reason == RecordingArchive::Error::MaxTracks; });
+	archive.SetTrackDescription(standalone, "VIDEO001", "New description");
+	BOOST_CHECK_EQUAL(archive.Recording(standalone)->tracks.at("VIDEO001").description, "New description");
+	BOOST_CHECK_EQUAL(archive.Recording(standalone)->tracks.at("VIDEO001").type, "Video");
+
+	auto source = Source("channel");
+	source.metadata = true;
+	archive.Fill({source}, RecordingArchive::Time{0s}, now, {});
+	auto channel = archive.Snapshot().back();
+	BOOST_REQUIRE_EQUAL(channel.tracks.size(), 2);
+	BOOST_CHECK_EXCEPTION(archive.DeleteTrack(channel.token, "VIDEO001"), RecordingArchive::Fault,
+						  [](const auto& fault) { return fault.reason == RecordingArchive::Error::NoTrack; });
+	archive.DeleteTrack(channel.token, "Video");
+	const auto replacement = archive.CreateTrack(channel.token, "Video", "Replacement");
+	BOOST_CHECK_NE(replacement, "Video");
+	archive.SetRecordingConfiguration(channel.token, configuration);
+	now += 8s;
+	channel = *archive.Recording(channel.token);
+	BOOST_CHECK(!channel.tracks.contains("Video"));
+	BOOST_CHECK(channel.tracks.at(replacement).history.empty());
+	BOOST_REQUIRE_EQUAL(channel.tracks.at("Metadata").history.size(), 1);
+	BOOST_CHECK(channel.tracks.at("Metadata").history.front().start == RecordingArchive::Time{3s});
+	BOOST_CHECK(channel.tracks.at("Metadata").history.front().end == RecordingArchive::Time{10s});
+	RecordingArchive restarted(fixture.path.string(), clock);
+	BOOST_CHECK(restarted.Recording(channel.token)->tracks.at("Metadata").history.front().start ==
+				RecordingArchive::Time{3s});
+	restarted.DeleteRecording(channel.token);
+	BOOST_CHECK(!restarted.Job(channel.jobToken));
+	BOOST_CHECK(!restarted.Recording(channel.token));
+	BOOST_CHECK(restarted.Recording(standalone));
+	restarted.DeleteRecording(standalone);
+	RecordingArchive empty(fixture.path.string(), clock);
+	empty.InitializeContinuous({source});
+	BOOST_CHECK(empty.Snapshot().empty());
+}
+
+BOOST_AUTO_TEST_CASE(recording_archive_serializes_capacity_and_rolls_back_lifecycle_writes)
+{
+	ArchiveFile fixture;
+	RecordingArchive archive(fixture.path.string(), std::chrono::system_clock::now, std::mt19937_64{42},
+							 RecordingArchive::Steady::now, {}, 1);
+	const auto create = [&]() -> std::string {
+		try
+		{
+			return archive.CreateRecording({});
+		}
+		catch (const RecordingArchive::Fault& fault)
+		{
+			if (fault.reason != RecordingArchive::Error::MaxRecordings)
+				throw;
+			return {};
+		}
+	};
+	auto other = std::async(std::launch::async, create);
+	const auto first = create();
+	const auto second = other.get();
+	BOOST_CHECK_NE(first.empty(), second.empty());
+	const auto token = first.empty() ? second : first;
+	std::vector<RecordingArchive::Change> changes;
+	archive.Observe([&](auto change) { changes.push_back(std::move(change)); });
+	std::filesystem::remove(fixture.path);
+	std::filesystem::create_directory(fixture.path);
+	BOOST_CHECK_THROW(archive.DeleteTrack(token, "VIDEO001"), std::runtime_error);
+	BOOST_CHECK_THROW(archive.DeleteRecording(token), std::runtime_error);
+	BOOST_CHECK(changes.empty());
+	BOOST_REQUIRE(archive.Recording(token));
+	BOOST_CHECK(archive.Recording(token)->tracks.contains("VIDEO001"));
+	std::filesystem::remove(fixture.path);
+	archive.DeleteRecording(token);
+	BOOST_CHECK(std::ranges::any_of(changes, [](const auto& change) {
+		return change.kind == RecordingArchive::Change::Kind::DeleteRecording;
+	}));
+	BOOST_CHECK(!create().empty());
+}
+
+BOOST_AUTO_TEST_CASE(recording_jobs_arbitrate_tracks_and_persist_priority_handoffs)
+{
+	using Archive = RecordingArchive;
+	using Transfer = Archive::Transfer;
+	ArchiveFile fixture;
+	auto now = Archive::Time{10s};
+	const auto clock = [&] { return now; };
+	Archive archive(fixture.path.string(), clock);
+	auto lowSource = Source("one");
+	lowSource.metadata = true;
+	auto highSource = Source("two");
+	archive.SetProfiles({lowSource, highSource});
+	const auto recording = archive.CreateRecording({});
+	Archive::JobRecord low;
+	low.recording = recording;
+	low.active = true;
+	low.priority = 1;
+	low.sources = {{Archive::JobSource::Kind::Profile, lowSource.profile, {}}};
+	low = archive.CreateJob(low);
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Active);
+	now += 3s;
+	auto high = low;
+	high.priority = 2;
+	high.sources = {{Archive::JobSource::Kind::Profile, highSource.profile, {{"Video", "VIDEO001"}}}};
+	high = archive.CreateJob(high);
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::PartiallyActive);
+	BOOST_CHECK(archive.GetJobState(high.token).state == Transfer::Active);
+	BOOST_CHECK(archive.GetJob(low.token).active);
+	BOOST_CHECK_EQUAL(archive.SpareJobs(recording), 0);
+	const auto view = archive.Recording(recording);
+	BOOST_REQUIRE(view);
+	const auto& video = view->tracks.at("VIDEO001").history;
+	BOOST_REQUIRE_EQUAL(video.size(), 2);
+	BOOST_CHECK(video[0].end == video[1].start);
+	BOOST_CHECK(video[1].start == now);
+	BOOST_CHECK_EQUAL(video[1].job, high.token);
+	BOOST_CHECK_EQUAL(video[1].source->videoSource, highSource.videoSource);
+	BOOST_CHECK_EQUAL(view->tracks.at("META001").history.size(), 1);
+	now += 2s;
+	archive.Suspend();
+	Archive restarted(fixture.path.string(), clock);
+	restarted.SetProfiles({lowSource, highSource});
+	restarted.Resume({});
+	BOOST_CHECK(restarted.GetJobState(low.token).state == Transfer::PartiallyActive);
+	BOOST_CHECK_EQUAL(restarted.GetJob(high.token).priority, 2);
+	now += 1s;
+	restarted.DeleteJob(high.token);
+	BOOST_CHECK(restarted.GetJobState(low.token).state == Transfer::Active);
+	BOOST_CHECK_EQUAL(restarted.SpareJobs(recording), 1);
+	const auto resumed = restarted.Recording(recording);
+	const auto& history = resumed->tracks.at("VIDEO001").history;
+	BOOST_REQUIRE_GE(history.size(), 4);
+	BOOST_CHECK(history[history.size() - 2].end == now);
+	BOOST_CHECK(history.back().start == now);
+	BOOST_CHECK_EQUAL(history.back().job, low.token);
+	restarted.SetProfiles({highSource});
+	BOOST_CHECK(restarted.GetJobState(low.token).state == Transfer::Error);
+}
+
+BOOST_AUTO_TEST_CASE(recording_jobs_release_automatic_receivers_only_after_the_last_reference)
+{
+	using Archive = RecordingArchive;
+	using Transfer = Archive::Transfer;
+	ArchiveFile fixture;
+	auto now = Archive::Time{10s};
+	Archive archive(fixture.path.string(), [&] { return now; });
+	const auto recording = archive.CreateRecording({});
+	Archive::JobRecord low;
+	low.recording = recording;
+	low.sources = {{Archive::JobSource::Kind::Receiver, "", {{"Video", "VIDEO001"}}, true}};
+	low = archive.CreateJob(low, true);
+	const auto receiver = low.sources.front().token;
+	BOOST_CHECK(!low.sources.front().autoCreate);
+	BOOST_CHECK(archive.GetReceiver(receiver).automatic);
+	archive.SetJobMode(low.token, true);
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Error);
+	auto record = archive.GetReceiver(receiver);
+	auto remote = Source("remote");
+	BOOST_CHECK(archive.SetReceiverMedia(receiver, record.revision, remote));
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Active);
+	auto high = low;
+	high.active = true;
+	high.priority = 2;
+	now += 2s;
+	high = archive.CreateJob(high, true);
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Idle);
+	BOOST_CHECK(archive.GetJobState(high.token).state == Transfer::Active);
+	BOOST_CHECK_THROW(archive.DeleteReceiver(receiver), Archive::Fault);
+	now += 2s;
+	archive.DeleteJob(high.token);
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Active);
+	BOOST_REQUIRE_EQUAL(archive.Receivers().size(), 1);
+	archive.SetReceiverMode(receiver, "NeverConnect");
+	BOOST_CHECK(!archive.SetReceiverMedia(receiver, record.revision, remote));
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Error);
+	archive.DeleteJob(low.token);
+	BOOST_CHECK(archive.Receivers().empty());
+
+	const auto manual = archive.CreateReceiver({});
+	low.sources.front().token = manual.token;
+	low = archive.CreateJob(low, true);
+	archive.DeleteRecording(recording);
+	BOOST_CHECK_EQUAL(archive.GetReceiver(manual.token).token, manual.token);
+	BOOST_CHECK_THROW(archive.GetJob(low.token), Archive::Fault);
 }
 
 BOOST_AUTO_TEST_CASE(recording_archive_replaces_only_the_selected_window_and_channels)

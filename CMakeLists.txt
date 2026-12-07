@@ -92,6 +92,10 @@ FILE(GLOB SERVICES_SRC
 	"onvif_services/pullpoint/pull_point.h"
 	"onvif_services/recording_control_service.cpp"
 	"onvif_services/recording_control_service.h"
+	"onvif_services/receiver_service.cpp"
+	"onvif_services/receiver_service.h"
+	"onvif_services/RecordingEvents.cpp"
+	"onvif_services/RecordingEvents.h"
 	"onvif_services/recording_search_service.cpp"
 	"onvif_services/recording_search_service.h"
 	"onvif_services/replay_control_service.cpp"
@@ -193,8 +197,11 @@ add_library(onvif_server STATIC
 	rtsp/ArchiveReplay.h
 	rtsp/AudioBackchannel.cpp
 	rtsp/AudioBackchannel.h
+	rtsp/ForwardAudioPipeline.h
 	rtsp/MetadataStream.cpp
 	rtsp/MetadataStream.h
+	rtsp/ReceiverConnections.cpp
+	rtsp/ReceiverConnections.h
 	rtsp/VideoProducerPool.cpp
 	rtsp/VideoProducerPool.h
 	include/onvif_services/service_configs.h

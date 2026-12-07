@@ -36,6 +36,7 @@ SERVICE = {
     "media2": "http://www.onvif.org/ver20/media/wsdl",
     "search": "http://www.onvif.org/ver10/search/wsdl",
     "recording": "http://www.onvif.org/ver10/recording/wsdl",
+    "receiver": "http://www.onvif.org/ver10/receiver/wsdl",
     "replay": "http://www.onvif.org/ver10/replay/wsdl",
 }
 WSDL = {
@@ -77,6 +78,20 @@ def jobs():
     return {entry["channel"]: entry for entry in admin()["jobs"]}
 
 
+def saved_channels(path):
+    document = json.loads(path.read_text())
+    assert int(document["version"]) == 1
+    jobs_by_token = {job["token"]: job for job in document["jobs"]}
+    channels = {}
+    for recording in document["recordings"]:
+        source = recording["sources"][int(recording["source"])]
+        if source["channel"]:
+            video = next(track for track in recording["tracks"] if track["type"] == "Video")
+            channels[source["channel"]] = {"source": source, "intervals": video["history"],
+                                           "modeHistory": jobs_by_token[recording["channelJob"]]["modeHistory"]}
+    return channels
+
+
 def fill(*channels, start=0, end=25, template=KIND):
     admin({"action": "fill", "channels": [{"channel": f"Channel{channel}",
            "profile": "ProfileToken0" + (f"_{channel}" if channel else "")} for channel in channels],
@@ -95,9 +110,17 @@ class Soap:
                         for name in SERVICE}
         self.fault = load_schema(path, resource_faults=True, release="26.06")
         namespaces = {"w": "http://schemas.xmlsoap.org/wsdl/", "s": "http://schemas.xmlsoap.org/wsdl/soap12/"}
-        for service, operations in (("search", ("FindEvents", "GetEventSearchResults")),
-                                    ("replay", ("GetServiceCapabilities",)),
-                                    ("recording", ("GetRecordingOptions", "GetServiceCapabilities"))):
+        for service, operations in (
+                ("search", ("FindEvents", "GetEventSearchResults")),
+                ("replay", ("GetServiceCapabilities",)),
+                ("recording", ("GetRecordingOptions", "GetServiceCapabilities", "CreateRecording",
+                               "DeleteRecording", "GetRecordings", "GetRecordingConfiguration", "SetRecordingConfiguration",
+                               "CreateTrack", "GetTrackConfiguration", "SetTrackConfiguration", "DeleteTrack",
+                               "CreateRecordingJob", "SetRecordingJobConfiguration", "GetRecordingJobs",
+                               "GetRecordingJobConfiguration", "GetRecordingJobState", "SetRecordingJobMode",
+                               "DeleteRecordingJob")),
+                ("receiver", ("GetServiceCapabilities", "GetReceivers", "GetReceiver", "CreateReceiver",
+                              "ConfigureReceiver", "SetReceiverMode", "GetReceiverState", "DeleteReceiver"))):
             wsdl = etree.parse(str(path / f"specs/wsdl/ver10/{service}.wsdl"))
             for name in operations:
                 action, = wsdl.xpath("//w:binding/w:operation[@name=$name]/s:operation/@soapAction",
@@ -121,7 +144,9 @@ class Soap:
         node, = xml.find(f"{{{SOAP}}}Body")
         if fault:
             self.fault.assertValid(xml)
-            code = ["s:Receiver", "ter:Action"] if fault == "ResourceProblem" else ["s:Sender", "ter:InvalidArgVal"]
+            receiver_faults = {"ResourceProblem", "MaxRecordings", "MaxTracks", "MaxRecordingJobs",
+                               "MaxReceivers", "CannotDeleteReceiver", "UnsupportedStorageStrategy"}
+            code = ["s:Receiver", "ter:Action"] if fault in receiver_faults else ["s:Sender", "ter:InvalidArgVal"]
             assert values(node, "Value") == [*code, f"ter:{fault}"], etree.tostring(xml)
         else:
             assert node.tag == f"{{{uri}}}{operation}Response", node.tag
@@ -138,7 +163,7 @@ def check_capabilities(soap):
     by_transport = {}
     for scheme, port in (("http", 8080), ("https", 8443)):
         direct = {}
-        for service in (*expected, "recording"):
+        for service in (*expected, "recording", "receiver"):
             caps, = soap("GetServiceCapabilities", service=service, scheme=scheme)
             assert caps.tag == f"{{{SERVICE[service]}}}Capabilities"
             if service in expected:
@@ -147,12 +172,12 @@ def check_capabilities(soap):
 
         recording = direct["recording"].attrib
         assert recording["Options"] == recording["MetadataRecording"] == "true"
-        assert recording["DynamicRecordings"] == recording["DynamicTracks"] == "false"
-        assert sorted(recording["Encoding"].split()) == ["G711", "G726", "JPEG"]
-        assert float(recording["MaxRecordings"]) == int(recording["MaxRecordingJobs"]) == 3
+        assert recording["DynamicRecordings"] == recording["DynamicTracks"] == "true"
+        assert sorted(recording["Encoding"].split()) == ["AAC", "G711", "G726", "JPEG"]
+        assert float(recording["MaxRecordings"]) == 19 and int(recording["MaxRecordingJobs"]) == 38
         rate, total = float(recording["MaxRate"]), float(recording["MaxTotalRate"])
         assert math.isfinite(rate) and math.isfinite(total) and 0 < rate <= total
-        assert total == rate * 3
+        assert total == rate * 19
 
         for literal in ("true", "1", "false", "0", " true\n"):
             listing = soap("GetServices", field("IncludeCapability", literal), service="device", scheme=scheme)
@@ -177,7 +202,7 @@ def check_disabled_services(binary, soap, config, directory):
     shutil.copytree(config, disabled)
     device = disabled / "device.config"
     settings = json.loads(device.read_text())
-    hidden = {SERVICE["recording"], SERVICE["replay"]}
+    hidden = {SERVICE["recording"], SERVICE["replay"], SERVICE["receiver"]}
     for entry in settings["GetServices"]:
         if entry["namespace"] in hidden:
             entry["Enabled"] = False
@@ -513,7 +538,8 @@ def recording_options(soap, token, profile):
     assert options.tag == f"{{{namespace}}}Options"
     job, track = options
     assert job.tag == f"{{{namespace}}}Job"
-    assert job.attrib == {"Spare": "0", "CompatibleSources": profile}
+    assert job.attrib["Spare"] == "1"
+    assert profile in job.attrib["CompatibleSources"].split()
     assert track.tag == f"{{{namespace}}}Track"
     assert track.attrib == dict.fromkeys(("SpareTotal", "SpareVideo", "SpareAudio", "SpareMetadata"), "0")
 
@@ -1196,7 +1222,7 @@ def check_shipped_archive(args, soap, directory):
         assert set(recordings) == {"Channel0"}
         entry = recordings["Channel0"]
         assert entry["profile"] == "ProfileToken0" and entry["mode"] == "Active"
-        saved = json.loads(archive.read_text())["recordings"]
+        saved = saved_channels(archive)
         history, current = saved["Channel0"]["intervals"]
         assert history["end"] == current["start"]
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -1280,7 +1306,7 @@ def check_initial_archive(args, soap, directory):
             assert values(item, "Mode") == ["Active"]
             assert values(item, "Token") == [entry["profile"]]
         assert len(job_list) == len(profiles)
-        saved = json.loads(archive.read_text())["recordings"]
+        saved = saved_channels(archive)
         boundary, = {int(entry["intervals"][0]["end"]) for entry in saved.values()}
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
         startup = epoch + timedelta(microseconds=boundary)
@@ -1306,7 +1332,7 @@ def check_initial_archive(args, soap, directory):
         for channel in ("Channel0", "Channel1"):
             admin({"action": "stop", "channel": channel})
         after_stop = datetime.now(timezone.utc)
-        committed = json.loads(archive.read_text())["recordings"]
+        committed = saved_channels(archive)
         for channel in ("Channel0", "Channel1"):
             end = epoch + timedelta(microseconds=int(committed[channel]["intervals"][-1]["end"]))
             assert before_stop <= end <= after_stop

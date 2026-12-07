@@ -183,7 +183,8 @@ stream and fresh archive both contain Video, Audio, and Metadata.
 
 Set `recording.initialize_archive` to `false` for a fresh empty archive and
 explicit job setup. Older configuration files that omit this setting also start
-empty. An existing archive takes precedence, including after a stop or clear.
+empty. An existing archive takes precedence, including after a stop or clear
+and after deleting the last recording.
 
 Adding Metadata to a live profile preserves the recording and job tokens,
 saved track descriptors, and historical intervals of an existing archive.
@@ -198,43 +199,60 @@ server with that directory. With `recording.initialize_archive=true`, startup
 creates a fresh recording from the first video-capable profile.
 
 For a channel without a recording, select a stream and start simulation in
-**Recording Storage**. This creates the channel's recording and job. The job
-retains its selected profile and tokens. An Active continuous job keeps an interval open. An Active
+**Recording Storage**. This creates the channel's recording and job. The channel
+association retains the selected profile when its job is deleted. Start or
+Fill can reattach a job to the same recording when a job slot is available.
+An Active continuous job keeps eligible track intervals open. An Active
 randomized job alternates recorded phases and gaps using the saved bounds.
 Stopping in either phase keeps all elapsed footage and cancels future phases.
 A later start begins with a recorded phase. A graceful restart checkpoints
 open footage and starts a fresh phase for previously Active jobs with available
-source profiles. Jobs with unavailable sources become Idle and retain their
-history. Restart downtime has no footage. After an unclean exit the server
+source profiles. Jobs with unavailable sources retain their configured mode and
+history, and winning tracks report a source error. Restart downtime has no
+footage. After an unclean exit the server
 keeps closed intervals and recovers an uncheckpointed open interval at its
 saved start without assuming how long the old process kept recording.
 
 The archive is stored as `recording_archive.json` in the configuration
 directory. Stored intervals use UTC microseconds since the Unix epoch. Coverage
 includes the start and excludes the end, merges adjacent and overlapping spans,
-and omits zero-length spans recovered after an unclean exit. Each recording
-stores its source and tokens, job mode, template, and recorded mode transitions.
-Archives without a template load as continuous and keep their saved identifiers
-and footage. An entry can retain its identity with empty coverage. Older builds
-reject an empty timeline. Restore the configuration and its archive from the
-same pre-upgrade backup when downgrading.
+and omits zero-length spans recovered after an unclean exit. Archive version 1
+stores job and Receiver configurations independently of recordings. Each recording
+stores its tracks, history with source snapshots, template, and any channel association.
+When loading a legacy archive, the emulator preserves the recording and job
+tokens, derives the original track tokens, copies the legacy spans to each
+recorded track, and preserves recorded mode transitions. Entries without a
+template use the continuous template. The first successful save replaces the
+legacy file atomically. An archive with zero recordings stays empty on restart.
+Restore the pre-upgrade configuration and archive together when downgrading.
 
-The intervals and track descriptors are metadata. The emulator
-generates baseline JPEG replay video on demand. The Recording Control service
-exposes recording and track configuration, job listing, configuration and state,
-`GetRecordingOptions`, and `SetRecordingJobMode`. Query options with a token
-from `GetRecordings`, including after stopping a job or clearing its footage.
-Each recording keeps its original profile and has zero spare jobs and tracks.
-If that profile can still supply the recording, it is the only compatible
-source. If the profile becomes unavailable, the compatible-source list is empty.
+Recording Control at `/onvif/recording_service` exposes the recording, track,
+and job lifecycle, job mode and state, and `GetRecordingOptions`. Mutations use
+`ACTUATE`, reads use `READ_MEDIA`, and `GetServiceCapabilities` uses `PRE_AUTH`.
+A SOAP-created recording starts with unlimited retention and three empty tracks
+with tokens `VIDEO001`, `AUDIO001`, and `META001`. Retention applies to that
+recording's track histories at microsecond precision. Track descriptions can change and types remain
+fixed. Deletion frees the slot and retires the token.
+
+Two jobs can target the same recording. Their configured modes persist, and
+the highest-priority Active job wins each mapped track independently. An equal
+priority favors the most recently activated job. Recording Storage shows the
+channel association, job mode and effective state, and combined track coverage.
+Only channel-managed recordings appear in the channel table.
+
+Query options with a token from `GetRecordings`, including after stopping a job
+or clearing footage. Options report spare job and track slots, plus local
+profiles that can supply compatible tracks. Unknown tokens return `NoRecording`,
+`NoTrack` or `NoRecordingJob`. A full slot pool returns `MaxRecordings`,
+`MaxTracks` or `MaxRecordingJobs`.
 
 Recording Control reports the same startup capabilities directly and through
-Device `GetServices`. `MaxRecordings` and `MaxRecordingJobs` each count one
-slot per configured channel plus one per retained archive channel outside
-the configured topology. Job starts, stops, and clears leave those values
-stable during the run. The encoding list includes JPEG, audio supported by
-the startup channel catalogs, and playable audio descriptors retained in
-the archive. PCMU and PCMA share the ONVIF encoding name `G711`.
+Device `GetServices`. `MaxRecordings` counts one slot per configured channel,
+one per retained channel outside the current topology, and sixteen standalone
+SOAP slots. `MaxRecordingJobs` counts two jobs per recording slot. The limits
+remain stable during the run. The encoding list includes JPEG and supported
+audio from startup channel catalogs, retained archive descriptors, and the
+Receiver when enabled. PCMU and PCMA share the ONVIF encoding name `G711`.
 
 `MaxRate` is a modeled per-recording budget in kbit/s. The video share is
 the maximum supported JPEG width and height (2040 pixels each) times
@@ -244,6 +262,33 @@ The budget adds the highest supported single audio track bitrate and
 budget by the number of slots. These figures describe the simulator's
 capacity model. Actual JPEG sizes vary, and the archive stores intervals
 and descriptors while replay synthesizes the media on demand.
+
+### Receiver recording sources
+
+The Receiver service at `/onvif/receiver_service` is enabled in the shipped
+`device.config`. It advertises 32 receiver slots and a maximum URI length of
+2,048 characters. Set the Receiver entry's `Enabled` field to `false` to disable
+the service. Clients can create and configure Receivers, query their state, and
+select `AlwaysConnect`, `AutoConnect`, or `NeverConnect`. Recording jobs can
+request automatic creation and receive a Receiver token in their configuration.
+Jobs can share a Receiver. The archive removes automatically created Receivers
+when their last job reference disappears.
+
+Use unicast `UDP` for RTP/UDP, `RTSP` for direct interleaved TCP, or `HTTP`
+for RTSP tunneled over HTTP/TCP. The HTTP transport also accepts an HTTPS URI
+with certificates trusted by the emulator. Incoming JPEG, H.264 and H.265
+video is decoded to determine the available format. Replay synthesizes JPEG
+at the recorded, RTP/JPEG-compatible dimensions and frame rate. Supported
+audio includes G.711, G.726 and AAC configurations the emulator can synthesize.
+Supported metadata uses the ONVIF RTP media type. The archive retains the
+stream descriptors and UTC coverage. Playback generates test patterns,
+audio, and empty metadata. The Receiver publishes connection state and failure
+notifications through the Event service. Event URIs omit credentials and query
+parameters.
+
+For contract references, see [NVR protocol](NVR_PROTOCOL.md).
+
+### Recording Search and replay
 
 Search supports recording summaries, information,
 time-scoped media attributes, and paginated recording and event sessions.

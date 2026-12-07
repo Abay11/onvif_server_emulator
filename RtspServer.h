@@ -60,6 +60,7 @@ public:
 															 std::shared_ptr<const metadata::Settings> settings,
 										std::optional<AudioBackchannelSettings> backchannel = {}, bool validateOnly = false);
 	void ConfigureRecording(const std::string& token);
+	void RemoveRecording(const std::string& token);
 	void SynchronizeProfile(const std::string& path);
 	void RetainProfiles(const std::vector<std::string>& paths);
 	void StopBackchannels();

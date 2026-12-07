@@ -72,7 +72,7 @@ flowchart TD
     Main[main.cpp: configuration and logger] --> Server[osrv::Server]
     Server --> HTTP[Simple-Web-Server / HTTP]
     Server --> Context[IOnvifServer / service factory]
-    Context --> SOAP[Analytics, Device, DeviceIO, Imaging, Media, Media2, PTZ, Recording, Search, Replay]
+    Context --> SOAP[Analytics, Device, DeviceIO, Imaging, Media, Media2, PTZ, Recording, Receiver, Search, Replay]
     SOAP --> HTTP
     Context --> Profiles[MediaProfilesManager]
     Profiles --> JSON[channels.config]
@@ -99,7 +99,8 @@ flowchart TD
    creates a digest session, and shares the manager's authoritative profile tree.
 4. Discovery is initialized and started before event generators: a bind or
    multicast interface join failure must abort startup at this stage.
-5. `Run()` is called on ten SOAP services. The Event service is then initialized
+5. `Run()` registers the SOAP services, including Receiver when enabled.
+   The Event service is then initialized
    separately, the RTSP server is created, and the Asio context for response delays
    is started.
 6. `Server::run()` binds each enabled HTTP/HTTPS listener synchronously,
@@ -201,7 +202,7 @@ see [Application Reboot](SYSTEM_REBOOT.md).
 - `users.config`: plaintext accounts, roles, and enabled flags shared by both authentication mechanisms.
 - `device.config`: device description, service list and XAddrs, and emulated digital
   inputs. `Enabled` in `GetServices` controls service advertisement;
-  `Server::init()` still calls `Run()` on all ten SOAP services.
+  Recording Control and Receiver also use it to control route registration.
 - The media manager projects active channel catalogs into the shared
   `ProfilesConfig()` tree. Metadata factories receive immutable settings and
   compiled filters.
@@ -297,18 +298,22 @@ removes obsolete mounts. The bridge polls independent bounded source queues on
 the RTSP GLib context and requests fresh filtered property state for metadata
 PLAY and media synchronization points. See [RTSP Metadata](RTSP_METADATA.md).
 
-`onvif/RecordingArchive.*` persists job modes, templates, source descriptors,
-and recorded intervals. The Recording Control, Recording Search, and Replay
-services share it with the WebUI. The server owns a scheduler that waits on
+`onvif/RecordingArchive.*` stores recordings by token, tracks within their
+recordings, and jobs and Receivers under their own tokens. Each track keeps
+its own timeline and references the source snapshot and job for each span.
+The WebUI uses the channel association and its attached job. Recording
+Control, Recording Search, and Replay share the archive. The server owns a scheduler that waits on
 monotonic phase deadlines. With `recording.initialize_archive` enabled and no
 saved archive, startup snapshots each channel's first video stream and saves
 the initial 24-hour spans and Active jobs together at a shared UTC boundary.
 Archive reads and writes serialize phase transitions under the archive mutex,
 and each save publishes its state after the archive
 file is replaced. A failed transition logs the error and retries after one
-second. Shutdown joins the scheduler and checkpoints the open interval.
-Recording Search uses each saved source
-snapshot and contiguous interval to answer `GetMediaAttributes`. For configuration and playback scope,
+second. Shutdown joins the scheduler and checkpoints the open intervals.
+Recording Search selects source snapshots from the track intervals at the requested
+time. Replay describes the current track tokens and checks their coverage for each
+PLAY request. The Receiver worker updates availability independently of the archive
+mutex. Committed changes are queued for Event subscribers. For configuration and playback scope,
 see [NVR channels](NVR_CHANNELS.md#recording).
 
 ### Replay session configuration

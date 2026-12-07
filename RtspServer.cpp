@@ -4,6 +4,7 @@
 #include "rtsp/MetadataStream.h"
 #include "rtsp/VideoProducerPool.h"
 #include "rtsp/ArchiveReplay.h"
+#include "rtsp/ForwardAudioPipeline.h"
 #include <boost/property_tree/ptree.hpp>
 #include <cstring>
 #include <format>
@@ -105,15 +106,26 @@ static std::string ForwardAudioBranch(const utility::media::ForwardAudio& audio,
 	const auto bitrate = format.bitrate * 1000;
 	if (format.variant == "AAC")
 		return branch + std::format("avenc_aac bitrate={} ! rtpmp4apay name=pay{} pt={} ", bitrate, index, format.payload);
-	return branch + std::format("avenc_g726 name=forward_g726_encoder bitrate={} ! audio/x-adpcm,bitrate={} ! "
-			"forwardg726pay name=pay{} pay::pt={} format::caps=\"application/x-rtp,encoding-name={}\" ",
-			bitrate, bitrate, index, format.payload, format.rtpEncoding);
+	return branch + G726RtpBranch(format, "pay" + std::to_string(index));
 }
 
-static void AttachRfc3551Packing(GstRTSPMedia* media, unsigned bits)
+std::string G726RtpBranch(const utility::media::AudioFormat& format, const std::string& payloader)
+{
+	const auto bitrate = format.bitrate * 1000;
+	return std::format("avenc_g726 name=forward_g726_encoder bitrate={} ! audio/x-adpcm,bitrate={} ! "
+		"forwardg726pay name={} pay::pt={} format::caps=\"application/x-rtp,encoding-name={}\" ",
+		bitrate, bitrate, payloader, format.payload, format.rtpEncoding);
+}
+
+void AttachRfc3551Packing(GstRTSPMedia* media, unsigned bits)
 {
 	auto* pipeline = gst_rtsp_media_get_element(media);
-	auto* encoder = gst_bin_get_by_name(GST_BIN(pipeline), "forward_g726_encoder");
+	auto* encoder = gst_bin_get_by_name_recurse_up(GST_BIN(pipeline), "forward_g726_encoder");
+	if (!encoder)
+	{
+		gst_object_unref(pipeline);
+		return;
+	}
 	auto* pad = gst_element_get_static_pad(encoder, "src");
 	gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, +[](GstPad*, GstPadProbeInfo* info, gpointer data) {
 		auto* buffer = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(info));
@@ -959,12 +971,18 @@ void Server::ConfigureRecording(const std::string& token)
 	const auto entry = server_configs_->archive->Recording(token);
 	if (!entry)
 		throw std::invalid_argument("The recording does not exist");
-	auto* factory = ArchiveFactory(*entry);
+	auto* factory = ArchiveFactory(server_configs_->archive, token);
 	MarkReplayMedia(factory);
 	auto* pool = gst_rtsp_media_factory_get_address_pool(factoryHighStream_);
 	gst_rtsp_media_factory_set_address_pool(factory, pool);
 	g_object_unref(pool);
 	gst_rtsp_mount_points_add_factory(mounts_, path.c_str(), factory);
+}
+
+void Server::RemoveRecording(const std::string& token)
+{
+	const auto path = "/onvif/replay/" + token;
+	gst_rtsp_mount_points_remove_factory(mounts_, path.c_str());
 }
 
 void Server::RetainProfiles(const std::vector<std::string>& paths)

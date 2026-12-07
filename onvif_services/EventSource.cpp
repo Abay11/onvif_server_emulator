@@ -165,6 +165,20 @@ void EventSource::AddGenerator(std::shared_ptr<IEventGenerator> generator)
 	});
 }
 
+void EventSource::AddPropertySnapshot(PropertySnapshot snapshot)
+{
+	Invoke([this, snapshot = std::move(snapshot)] {
+		if (!snapshot || running_)
+			throw std::logic_error("Register non-null property snapshots before EventSource::Run");
+		property_snapshots_.push_back(snapshot);
+	});
+}
+
+void EventSource::Post(NotificationMessage message)
+{
+	boost::asio::post(io_context_, [this, message = std::move(message)]() mutable { Publish(std::move(message)); });
+}
+
 bool EventSource::HasDetector(const std::string& id, const std::string& videoSource)
 {
 	return Invoke([&]() {
@@ -273,6 +287,11 @@ void EventSource::Synchronize(const std::shared_ptr<EventSubscription>& subscrip
 		throw std::invalid_argument("Cannot synchronize a null event subscription");
 	Invoke([this, subscription]() {
 		bool complete = true;
+		const auto enqueue = [&](NotificationMessage message) {
+			auto bytes = notification_size(message);
+			complete = subscription->Enqueue(
+				std::make_shared<const NotificationMessage>(std::move(message)), bytes) && complete;
+		};
 		for (const auto& generator : generators_)
 			for (auto& message : generator->GenerateSynchronizationEvent())
 			{
@@ -283,10 +302,11 @@ void EventSource::Synchronize(const std::shared_ptr<EventSubscription>& subscrip
 						(!generator->VideoSource().empty() && message.VideoSource() != generator->VideoSource()) ||
 						(controls_ && !controls_->Allows(message)))
 					continue;
-				auto bytes = notification_size(message);
-				complete =
-						subscription->Enqueue(std::make_shared<const NotificationMessage>(std::move(message)), bytes) && complete;
+				enqueue(std::move(message));
 			}
+		for (const auto& snapshot : property_snapshots_)
+			for (auto& message : snapshot())
+				enqueue(std::move(message));
 		if (complete)
 			subscription->MarkSynchronized();
 		else

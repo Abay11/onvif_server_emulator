@@ -92,6 +92,9 @@ public:
 	EventSource(const EventSource&) = delete;
 	EventSource& operator=(const EventSource&) = delete;
 	void AddGenerator(std::shared_ptr<IEventGenerator> generator);
+	using PropertySnapshot = std::function<std::vector<NotificationMessage>()>;
+	void AddPropertySnapshot(PropertySnapshot snapshot);
+	void Post(NotificationMessage message);
 	void ConfigureDetector(const std::string& id, int interval, bool automatic, bool enabled,
 											 const std::string& videoSource = {});
 	bool HasDetector(const std::string& id, const std::string& videoSource = {});
@@ -127,6 +130,7 @@ private:
 	std::string manual_id_, manual_configuration_, manual_rule_;
 	std::map<std::string, std::string> namespaces_;
 	std::vector<std::shared_ptr<IEventGenerator>> generators_;
+	std::vector<PropertySnapshot> property_snapshots_;
 	std::vector<boost::signals2::scoped_connection> connections_;
 	std::vector<std::weak_ptr<EventSubscription>> subscriptions_;
 };

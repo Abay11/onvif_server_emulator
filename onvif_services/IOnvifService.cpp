@@ -38,7 +38,8 @@ void WriteProfileFault(HttpServer::Response& response, const std::map<std::strin
 	auto& fault = envelope.add_child("s:Body.s:Fault", {});
 	fault.put("s:Code.s:Value", receiver ? "s:Receiver" : "s:Sender");
 	fault.put("s:Code.s:Subcode.s:Value", subcode);
-	fault.put("s:Code.s:Subcode.s:Subcode.s:Value", detail);
+	if (*detail)
+		fault.put("s:Code.s:Subcode.s:Subcode.s:Value", detail);
 	fault.put("s:Reason.s:Text", reason);
 	fault.put("s:Reason.s:Text.<xmlattr>.xml:lang", "en");
 	pt::ptree document;
@@ -61,6 +62,8 @@ public:
 
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request)
 	{
+		const bool recordingRoute = service_->ServiceName() == "recording_control" ||
+			service_->ServiceName() == "receiver";
 		std::string method;
 		exns::Parser tree;
 		try
@@ -341,7 +344,10 @@ public:
 				log_->Error(oss.str());
 				srv_cfg->journal->Add("error", "system", "ONVIF", "SOAP request processing failed; see process log");
 
-				*response << "HTTP/1.1 500 Server error\r\nContent-Length: " << 0 << "\r\n\r\n";
+				if (recordingRoute)
+					WriteProfileFault(*response, xml_ns_, "The operation could not be completed", "ter:Action", "", true);
+				else
+					*response << "HTTP/1.1 500 Server error\r\nContent-Length: " << 0 << "\r\n\r\n";
 			}
 		}
 		else
@@ -349,7 +355,16 @@ public:
 			std::ostringstream oss;
 			oss << "Not found an appropriate handler in " << service_->ServiceName() << " for: " << method;
 			log_->Error(oss.str());
-			*response << "HTTP/1.1 400 Bad request\r\nContent-Length: " << 0 << "\r\n\r\n";
+			if (recordingRoute)
+			{
+				if (method.empty())
+					WriteProfileFault(*response, xml_ns_, "Invalid SOAP request", "ter:TagMismatch", "");
+				else
+					WriteProfileFault(*response, xml_ns_, "The requested operation is unavailable",
+									  "ter:ActionNotSupported", "ter:NotImplemented", true);
+			}
+			else
+				*response << "HTTP/1.1 400 Bad request\r\nContent-Length: " << 0 << "\r\n\r\n";
 		}
 	}
 
@@ -386,6 +401,9 @@ void osrv::IOnvifService::Run()
 			std::ranges::find_if(service_config->second, [uri = service_uri_](const pt::ptree::iterator::value_type& tree) {
 				return tree.second.get<std::string>("namespace") == uri;
 			});
+	if (service_name_ == "recording_control" || service_name_ == "receiver")
+		if (search_configs == service_config->second.end() || !search_configs->second.get<bool>("Enabled", true))
+			return;
 
 	std::string search_xaddr = "/" + search_configs->second.get<std::string>("XAddr");
 

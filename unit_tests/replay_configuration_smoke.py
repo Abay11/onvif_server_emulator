@@ -133,7 +133,8 @@ def main():
 
     assert read_timeout(args.http_port, schema, default_namespace=True) == 'PT60S'
     archive = json.loads((args.config / 'recording_archive.json').read_text())
-    token = next(iter(archive['recordings'].values()))['token']
+    recordings = archive['recordings']
+    token = next(iter(recordings.values() if isinstance(recordings, dict) else recordings))['token']
     setup_xml = setup('RTSP').replace('t:StreamSetup', 'r:StreamSetup')
     result = soap(args.http_port, 'GetReplayUri', setup_xml + f'<r:RecordingToken>{token}</r:RecordingToken>',
                   schema=schema)

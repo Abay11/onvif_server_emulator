@@ -81,8 +81,14 @@ def convert(source, destination):
             elif filename == "media_profiles.config":
                 convert_catalog(document, filename)
             else:
-                for channel, recording in document["recordings"].items():
-                    convert_encoder(recording["source"]["video"], f"{filename}/{channel}/source/video")
+                if int(document.get("version", 0)) == 1:
+                    for recording in document["recordings"]:
+                        for index, source in enumerate(recording["sources"]):
+                            if source.get("video"):
+                                convert_encoder(source["video"], f"{filename}/{recording['token']}/sources/{index}/video")
+                else:
+                    for channel, recording in (document["recordings"] or {}).items():
+                        convert_encoder(recording["source"]["video"], f"{filename}/{channel}/source/video")
             text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
             if filename in validators:
                 report = validate_candidate(filename, text, validators)

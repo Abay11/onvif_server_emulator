@@ -4,6 +4,7 @@
 #include "utility/ChannelTopology.h"
 #include "web/AdminUi.h"
 #include "utility/TlsContext.h"
+#include "rtsp/ReceiverConnections.h"
 #include "../onvif_services/device_service.h"
 #include "../onvif_services/discovery_service.h"
 #include "../onvif_services/event_service.h"
@@ -52,6 +53,7 @@ Server::Server(const std::string& configs_dir, std::shared_ptr<ILogger> log) : I
 
 Server::~Server()
 {
+	receiverConnections_.reset();
 	archiveScheduler_ = {};
 	if (https_server_) https_server_->stop();
 	if (http_server_) http_server_->stop();
@@ -132,9 +134,15 @@ void Server::init(std::function<void()> reboot)
 				log->Error("Cannot save recording phase transition: " + error);
 			});
 	server_configs_->archive = archive;
+	archive->SetProfiles(RecordingSources());
+	const auto& services = DeviceService()->Configs()->get_child("GetServices");
+	server_configs_->receiver_enabled = std::ranges::any_of(services, [](const auto& pair) {
+		return pair.second.template get<std::string>("namespace") == SERVICE_URI::RECEIVER &&
+			pair.second.template get<bool>("Enabled", true);
+	});
 	server_configs_->recording_capabilities = std::make_shared<const RecordingArchive::Tree>(
-			RecordingControlCapabilities(*MediaProfilesManager()->Topology(), archive->Snapshot()));
-	auto available = [this](const auto& channel, const auto& profile) { return RecordingProfileAvailable(channel, profile); };
+			RecordingControlCapabilities(*MediaProfilesManager()->Topology(), archive->Snapshot(),
+										 archive->StandaloneCapacity(), server_configs_->receiver_enabled));
 	if (server_configs_->initialize_recording_archive_ && !archive->HasSavedArchive())
 	{
 		std::vector<RecordingArchive::Source> sources;
@@ -155,9 +163,9 @@ void Server::init(std::function<void()> reboot)
 		archive->InitializeContinuous(sources);
 	}
 	else
-		archive->Resume(available);
+		archive->Resume({});
 	if (reboot)
-		server_configs_->reboot = [archive, reboot = std::move(reboot), available] {
+		server_configs_->reboot = [archive, reboot = std::move(reboot)] {
 			archive->Suspend();
 			try
 			{
@@ -165,7 +173,7 @@ void Server::init(std::function<void()> reboot)
 			}
 			catch (...)
 			{
-				archive->Resume(available);
+				archive->Resume({});
 				throw;
 			}
 		};
@@ -189,6 +197,8 @@ void Server::init(std::function<void()> reboot)
 	Media2Service()->Run();
 	PTZService()->Run();
 	RecordingControlService()->Run();
+	if (server_configs_->receiver_enabled)
+		ReceiverService()->Run();
 	RecordingSearchService()->Run();
 	ReplayControlService()->Run();
 
@@ -275,6 +285,7 @@ void Server::init(std::function<void()> reboot)
 	}
 	rtspServer_ = new rtsp::Server(&*logger_, *server_configs_, audio, event_source_, Rules()->Scenes());
 	server_configs_->prepare_replay = [this](const auto& token) { rtspServer_->ConfigureRecording(token); };
+	server_configs_->remove_replay = [this](const auto& token) { rtspServer_->RemoveRecording(token); };
 	// Keep profile URIs valid after disabling metadata, without requiring its payloader.
 	Metadata()->Bind({},
 			[this](const auto& path) { rtspServer_->SynchronizeProfile(path); },
@@ -298,6 +309,17 @@ void Server::init(std::function<void()> reboot)
 	Metadata()->Refresh(true);
 	Metadata()->Refresh();
 	MediaProfilesManager()->ReaderWriter()->BeforePublish([this] { Metadata()->Refresh(true); });
+	MediaProfilesManager()->ReaderWriter()->OnSave([this] {
+		Metadata()->Refresh();
+		try
+		{
+			server_configs_->archive->SetProfiles(RecordingSources());
+		}
+		catch (const std::exception& error)
+		{
+			logger_->Error("Cannot update recording sources: " + std::string(error.what()));
+		}
+	});
 
 	if (auto delay = server_configs_->network_delay_simulation_; delay > 0)
 	{
@@ -342,6 +364,8 @@ void Server::run()
 			https_server_->start();
 		}
 		rtspServer_->run();
+		if (server_configs_->receiver_enabled)
+			receiverConnections_ = std::make_unique<rtsp::ReceiverConnections>(server_configs_->archive, *logger_);
 		archiveScheduler_ = std::jthread([archive = server_configs_->archive](std::stop_token stop) {
 			archive->Run(stop);
 		});
@@ -353,12 +377,14 @@ void Server::run()
 				io->stop();
 		});
 		io->run();
+		receiverConnections_.reset();
 		archiveScheduler_ = {};
 		rtspServer_->StopBackchannels();
 		server_configs_->archive->Suspend();
 	}
 	catch (...)
 	{
+		receiverConnections_.reset();
 		archiveScheduler_ = {};
 		http_server_->stop();
 		if (https_server_) https_server_->stop();
