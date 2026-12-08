@@ -10,7 +10,8 @@
 
 namespace osrv::event
 {
-EventSubscription::EventSubscription(EventQueueLimits limits) : limits_(limits)
+EventSubscription::EventSubscription(EventQueueLimits limits, TopicPredicate predicate)
+		: limits_(limits), predicate_(std::move(predicate))
 {
 	if (!limits.messages || !limits.bytes)
 		throw std::invalid_argument("Event queue limits must be positive");
@@ -99,8 +100,11 @@ void EventSubscription::Wake()
 	});
 }
 
-bool EventSubscription::Enqueue(NotificationPtr message, std::size_t bytes)
+bool EventSubscription::Enqueue(NotificationPtr message, std::size_t bytes, bool snapshot)
 {
+	// A skipped event is not a loss, and does not change the queue or its wait.
+	if (predicate_ && !predicate_(message->topic))
+		return true;
 	std::lock_guard lock(mutex_);
 	if (closed_)
 		return true;
@@ -112,13 +116,26 @@ bool EventSubscription::Enqueue(NotificationPtr message, std::size_t bytes)
 	}
 	else
 	{
-		while (messages_.size() >= limits_.messages || bytes_ > limits_.bytes - bytes)
+		auto available = limits_.bytes - bytes_;
+		auto remaining = messages_.size();
+		auto first_retained = messages_.begin();
+		while (remaining >= limits_.messages || available < bytes)
 		{
-			bytes_ -= messages_.front().bytes;
-			messages_.pop_front();
-			++dropped_;
-			retained_all = false;
+			if (snapshot && first_retained->message->property_operation.empty())
+			{
+				// Retry after the consumer drains the transient backlog.
+				needs_synchronization_ = true;
+				return false;
+			}
+			available += first_retained->bytes;
+			--remaining;
+			++first_retained;
 		}
+		auto evicted = messages_.size() - remaining;
+		messages_.erase(messages_.begin(), first_retained);
+		dropped_ += evicted;
+		retained_all = evicted == 0;
+		bytes_ = limits_.bytes - available;
 		messages_.push_back({std::move(message), bytes});
 		bytes_ += bytes;
 	}
@@ -269,11 +286,12 @@ std::map<std::string, std::string> EventSource::Namespaces()
 	return Invoke([this]() { return namespaces_; });
 }
 
-std::shared_ptr<EventSubscription> EventSource::Subscribe(EventQueueLimits limits, bool initial_state)
+std::shared_ptr<EventSubscription> EventSource::Subscribe(EventQueueLimits limits, bool initial_state,
+		TopicPredicate predicate)
 {
-	return Invoke([this, limits, initial_state]() {
+	return Invoke([this, limits, initial_state, predicate = std::move(predicate)]() mutable {
 		std::erase_if(subscriptions_, [](const auto& weak) { return weak.expired(); });
-		auto subscription = std::shared_ptr<EventSubscription>(new EventSubscription(limits));
+		auto subscription = std::shared_ptr<EventSubscription>(new EventSubscription(limits, std::move(predicate)));
 		subscriptions_.push_back(subscription);
 		if (initial_state)
 			Synchronize(subscription);
@@ -290,7 +308,7 @@ void EventSource::Synchronize(const std::shared_ptr<EventSubscription>& subscrip
 		const auto enqueue = [&](NotificationMessage message) {
 			auto bytes = notification_size(message);
 			complete = subscription->Enqueue(
-				std::make_shared<const NotificationMessage>(std::move(message)), bytes) && complete;
+				std::make_shared<const NotificationMessage>(std::move(message)), bytes, true) && complete;
 		};
 		for (const auto& generator : generators_)
 			for (auto& message : generator->GenerateSynchronizationEvent())

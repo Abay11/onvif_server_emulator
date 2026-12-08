@@ -10,7 +10,7 @@
 
 namespace osrv::event
 {
-std::string serialize_subscription_fault(const SubscriptionFault& fault)
+std::string serialize_subscription_fault(const SubscriptionFault& fault, bool event_port)
 {
 	boost::property_tree::ptree root;
 	auto& envelope = root.put_child("s:Envelope", {});
@@ -19,22 +19,30 @@ std::string serialize_subscription_fault(const SubscriptionFault& fault)
 	envelope.put("<xmlattr>.xmlns:wsrf-r", "http://docs.oasis-open.org/wsrf/r-2");
 	envelope.put("<xmlattr>.xmlns:wsrf-bf", "http://docs.oasis-open.org/wsrf/bf-2");
 	envelope.put("<xmlattr>.xmlns:wsa", "http://www.w3.org/2005/08/addressing");
-	envelope.put("s:Header.wsa:Action", fault.element == "wsrf-r:ResourceUnknownFault"
+	envelope.put("s:Header.wsa:Action", event_port ? "http://www.w3.org/2005/08/addressing/soap/fault" :
+				fault.element == "wsrf-r:ResourceUnknownFault"
 																					? "http://docs.oasis-open.org/wsrf/fault"
 																					: "http://docs.oasis-open.org/wsn/fault");
 	envelope.put("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
-	envelope.put("s:Body.s:Fault.s:Code.s:Value", "s:Sender");
+	envelope.put("s:Body.s:Fault.s:Code.s:Value", event_port ? "s:Receiver" : "s:Sender");
 	envelope.put("s:Body.s:Fault.s:Reason.s:Text", fault.what());
 	envelope.put("s:Body.s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
-	envelope.put("s:Body.s:Fault.s:Detail." + fault.element + ".wsrf-bf:Timestamp",
-							 utility::datetime::system_utc_datetime());
+	auto& detail = envelope.put_child("s:Body.s:Fault.s:Detail." + fault.element, {});
+	detail.put("wsrf-bf:Timestamp", utility::datetime::system_utc_datetime());
+	for (const auto& [uri, local] : fault.unknown_filters)
+	{
+		auto& filter = detail.add("wsnt:UnknownFilter", uri.empty() ? local : "filter:" + local);
+		if (!uri.empty())
+			filter.put("<xmlattr>.xmlns:filter", uri);
+	}
 	std::ostringstream output;
 	boost::property_tree::write_xml(output, root);
 	return output.str();
 }
 
-PullPoint::PullPoint(std::string reference, std::shared_ptr<EventSource> source, const ILogger& logger)
-		: logger_(logger), source_(std::move(source)), subscription_(source_->Subscribe()),
+PullPoint::PullPoint(std::string reference, std::shared_ptr<EventSource> source, const ILogger& logger,
+		TopicPredicate predicate)
+		: logger_(logger), source_(std::move(source)), subscription_(source_->Subscribe({}, true, std::move(predicate))),
 			reference_(std::move(reference)), wait_timer_(source_->GetIoContext()), expiry_timer_(source_->GetIoContext()),
 			current_time_(boost::posix_time::microsec_clock::universal_time())
 {
@@ -163,11 +171,11 @@ void NotificationsManager::RenewLease(const std::shared_ptr<PullPoint>& point, i
 							 std::chrono::seconds(60) + std::chrono::seconds(std::max(0, pending_timeout)));
 }
 
-std::shared_ptr<PullPoint> NotificationsManager::CreatePullPoint()
+std::shared_ptr<PullPoint> NotificationsManager::CreatePullPoint(TopicPredicate predicate)
 {
-	return source_->Invoke([this]() {
+	return source_->Invoke([this, predicate = std::move(predicate)]() mutable {
 		auto reference = "onvif/event_service/s" + std::to_string(next_id_++);
-		auto point = std::make_shared<PullPoint>(reference, source_, logger_);
+		auto point = std::make_shared<PullPoint>(reference, source_, logger_, std::move(predicate));
 		pullpoints_.push_back(point);
 		RenewLease(point);
 		return point;

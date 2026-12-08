@@ -33,6 +33,28 @@ Prepare a local cache for the validation scripts from the checkout.
 python3 experiments/rtsp_metadata/contract.py --prepare --release 26.06 /path/to/contract
 ```
 
+## Recording Control notifications
+
+Recording Control 26.06 §§5.4–5.19 describe the recording, track and job
+mutations. Section 5.29 describes their notifications. Topic-based PullPoint
+selection and resynchronization follow Core 26.06 §§9.3–9.7 and the pinned
+Events WSDL. [Recording Control 26.06](https://www.onvif.org/specs/2606/ONVIF-RecordingControl-Service-Spec-v2606.pdf),
+[Core 26.06](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf),
+[PullPoint filters](EVENT_DELIVERY.md#topic-filters)
+
+The `RecordingConfig` configuration events identify the committed recording,
+track or job and carry a `Configuration` item with one typed payload child.
+The corresponding ONVIF schema QNames are `tt:RecordingConfiguration`,
+`tt:TrackConfiguration` and `tt:RecordingJobConfiguration`. These messages
+omit `PropertyOperation`. An effective job-state transition also publishes
+`JobState` as a separate property notification. Equivalent configuration
+updates and failed mutations leave the configuration topic quiet.
+
+The dynamic recording smoke test validates PullMessages against the pinned
+Events WSDL imports and checks the payload QName and cardinality. It also
+validates each configuration payload against its named type from `onvif.xsd`
+because the `tt:ElementItem` wildcard permits lax validation.
+
 ## Operation checks
 
 - Media 24.12 §5.2 and Media2 26.06 §5.1 define the profile lifecycle.

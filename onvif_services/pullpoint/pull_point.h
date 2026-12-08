@@ -11,20 +11,23 @@ namespace osrv::event
 class SubscriptionFault : public std::runtime_error
 {
 public:
-	SubscriptionFault(std::string element, const std::string& reason)
-			: std::runtime_error(reason), element(std::move(element))
+	SubscriptionFault(std::string element, const std::string& reason,
+			std::vector<std::pair<std::string, std::string>> unknown_filters = {})
+			: std::runtime_error(reason), element(std::move(element)), unknown_filters(std::move(unknown_filters))
 	{
 	}
 	std::string element;
+	std::vector<std::pair<std::string, std::string>> unknown_filters;
 };
-std::string serialize_subscription_fault(const SubscriptionFault& fault);
+std::string serialize_subscription_fault(const SubscriptionFault& fault, bool event_port = false);
 
 class PullPoint : public std::enable_shared_from_this<PullPoint>
 {
 public:
 	using pull_messages_handler_t =
 			std::function<void(const std::string&, std::deque<NotificationMessage>&&, std::shared_ptr<HttpServer::Response>)>;
-	PullPoint(std::string reference, std::shared_ptr<EventSource> source, const ILogger& logger);
+	PullPoint(std::string reference, std::shared_ptr<EventSource> source, const ILogger& logger,
+			TopicPredicate predicate = {});
 	~PullPoint();
 	std::string GetSubscriptionReference() const;
 	std::string GetLastRenew() const;
@@ -63,7 +66,7 @@ public:
 	NotificationsManager(const ILogger& logger, const std::map<std::string, std::string>& namespaces,
 											 std::shared_ptr<EventSource> source);
 	~NotificationsManager();
-	std::shared_ptr<PullPoint> CreatePullPoint();
+	std::shared_ptr<PullPoint> CreatePullPoint(TopicPredicate predicate = {});
 	void PullMessages(std::shared_ptr<HttpServer::Response> response, const std::string& reference,
 										const std::string& message_id, int timeout, int limit);
 	void SetSynchronizationPoint(const std::string& reference);

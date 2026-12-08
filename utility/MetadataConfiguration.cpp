@@ -1,5 +1,6 @@
 #include "StreamTransport.h"
 #include "MetadataConfiguration.h"
+#include "EventService.h"
 #include "../Server.h"
 #include "MediaProfilesManager.h"
 #include <algorithm>
@@ -18,8 +19,8 @@ const pt::ptree Empty;
 using Namespaces = std::map<std::string, std::string>;
 constexpr const char* Schema = "http://www.onvif.org/ver10/schema";
 constexpr const char* Wsnt = "http://docs.oasis-open.org/wsn/b-2";
-constexpr const char* Concrete = "http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete";
-constexpr const char* ConcreteSet = "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet";
+constexpr auto& Concrete = event::ConcreteTopicDialect;
+constexpr auto& ConcreteSet = event::ConcreteSetTopicDialect;
 constexpr const char* ItemFilter = "http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter";
 std::string local(const std::string& name)
 {
@@ -231,36 +232,6 @@ public:
 		return result;
 	}
 };
-bool name(const std::string& value)
-{
-	if (value.empty())
-		return false;
-	auto first = static_cast<unsigned char>(value.front());
-	return (first >= 128 || std::isalpha(first) || first == '_') && std::ranges::all_of(value, [](unsigned char c) {
-					 return c >= 128 || std::isalnum(c) || c == '_' || c == '-' || c == '.';
-				 });
-}
-std::vector<std::string> topic(const std::string& expression, const Namespaces& ns)
-{
-	std::vector<std::string> result;
-	std::istringstream parts(expression);
-	std::string part, rootNamespace;
-	while (std::getline(parts, part, '/'))
-	{
-		auto colon = part.find(':');
-		if ((colon == std::string::npos && !name(part)) ||
-				(colon != std::string::npos && (!name(part.substr(0, colon)) || !name(part.substr(colon + 1)))))
-			throw Fault("ConfigModify", "Invalid topic QName");
-		auto value = !result.empty() && part.find(':') == std::string::npos ? "{" + rootNamespace + "}" + part
-																																				: expanded(part, ns, rootNamespace);
-		if (result.empty())
-			rootNamespace = value.substr(1, value.find('}') - 1);
-		result.push_back(value);
-	}
-	if (result.empty() || expression.ends_with('/'))
-		throw Fault("ConfigModify", "Empty topic filter or trailing slash");
-	return result;
-}
 std::string path(const std::string& token)
 {
 	// A digest keeps even maximum-length reference tokens below Media2's 128-octet URI limit.
@@ -314,35 +285,21 @@ std::shared_ptr<const Settings> Compile(const pt::ptree& config)
 		{
 			if (dialect != Concrete && dialect != ConcreteSet)
 				throw Fault("ConfigModify", "Unsupported metadata topic dialect");
-			std::vector<std::pair<std::vector<std::string>, bool>> paths;
-			std::istringstream alternatives(expression);
-			std::string part;
-			while (std::getline(alternatives, part, '|'))
+			std::vector<event::TopicRule> rules;
+			try
 			{
-				auto first = part.find_first_not_of(" \r\n\t");
-				auto last = part.find_last_not_of(" \r\n\t");
-				if (first == std::string::npos)
-					throw Fault("ConfigModify", "Empty topic alternative");
-				part = part.substr(first, last - first + 1);
-				bool subtree = part.ends_with("//.");
-				if ((subtree || !paths.empty()) && dialect == Concrete)
-					throw Fault("ConfigModify", "Concrete requires one exact topic path");
-				if (subtree)
-					part.resize(part.size() - 3);
-				paths.emplace_back(topic(part, ns), subtree);
+				rules = event::ParseTopicExpression(expression, ns, dialect == ConcreteSet);
 			}
-			if (expression.ends_with('|') || paths.empty())
-				throw Fault("ConfigModify", "Invalid topic expression");
-			tests.push_back([paths](const auto& message, const auto& sourceNamespaces) {
+			catch (const std::invalid_argument& error)
+			{
+				throw Fault("ConfigModify", error.what());
+			}
+			tests.push_back([rules = std::move(rules)](const auto& message, const auto& sourceNamespaces) {
 				try
 				{
-					auto actual = topic(message.topic, sourceNamespaces);
-					return std::ranges::any_of(paths, [&](const auto& rule) {
-						return actual.size() >= rule.first.size() && (rule.second || actual.size() == rule.first.size()) &&
-									 std::equal(rule.first.begin(), rule.first.end(), actual.begin());
-					});
+					return event::MatchesTopic(rules, event::ResolveTopicPath(message.topic, sourceNamespaces));
 				}
-				catch (const Fault&)
+				catch (const std::invalid_argument&)
 				{
 					return false;
 				}

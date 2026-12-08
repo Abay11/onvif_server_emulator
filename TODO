@@ -3,4 +3,5 @@ OSD (Time, PTZ status, Ptz Preset)
 PTZ operations
 IO manipulation
 Custom rules editor/contructor
+Events
 Core dump save

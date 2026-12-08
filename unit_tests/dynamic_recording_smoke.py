@@ -16,11 +16,16 @@ import time
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
-from event_delivery_smoke import A, T, W, call as event_call, pull
+from lxml import etree
+
+from event_delivery_smoke import (
+    A, CONCRETE_SET, E, S, T, TOPICS, W, call as event_call,
+    check_filter_dialects, check_filter_faults, pull, topic_filter,
+)
 from network_smoke import Rtsp
 from recording_storage_smoke import (
     ROOT, SERVICE, TT, Soap, coverage, field, find_recordings, job_mode, page, recording_page,
-    replay_uri, rtsp_clock, running, search, selectors, topic, values,
+    replay_uri, request, rtsp_clock, running, search, selectors, topic, values,
 )
 
 VIDEO_MAPPING = "<tt:Tracks><tt:SourceTag>Video</tt:SourceTag><tt:Destination>VIDEO001</tt:Destination></tt:Tracks>"
@@ -413,6 +418,157 @@ def check_receiver_loss(soap, binary, config, directory):
     print("PASS Receiver detects source shutdown, reconnects, and cleans up after cascading deletion")
 
 
+@contextmanager
+def subscribed(endpoint, *topics):
+    expression = " | ".join(f"topic:RecordingConfig/{name}" for name in topics)
+    body = topic_filter(expression, CONCRETE_SET) if len(topics) > 1 else topic_filter(expression)
+    response = event_call(endpoint, "CreatePullPointSubscription", body, parse=etree.fromstring)
+    address = response.findtext(f".//{{{A}}}Address")
+    try:
+        yield address
+    finally:
+        event_call(address, "Unsubscribe")
+
+
+def source_items(node):
+    items = node.findall(f"{{{T}}}Source/{{{T}}}SimpleItem")
+    result = {item.get("Name"): item.get("Value") for item in items}
+    assert len(result) == len(items)
+    return result
+
+
+def event_message(notification, name):
+    topic_node, = notification.findall(f"{{{W}}}Topic")
+    assert topic_node.text == f"tns1:RecordingConfig/{name}", topic_node.text
+    message, = notification.findall(f"{{{W}}}Message/{{{T}}}Message")
+    return message
+
+
+def event_messages(soap, address, limit=1):
+    envelope = event_call(address, "PullMessages", f"<e:Timeout>PT1S</e:Timeout><e:MessageLimit>{limit}</e:MessageLimit>",
+                          parse=etree.fromstring)
+    response, = envelope.find(f"{{{S}}}Body")
+    soap.service["event"].validate(etree.tostring(response))
+    messages = response.findall(f"{{{W}}}NotificationMessage")
+    assert len(messages) <= limit
+    return messages
+
+
+def config_payload(soap, notification, name, tokens, committed):
+    message = event_message(notification, name)
+    assert message.get("PropertyOperation") is None
+    assert source_items(message) == tokens
+    data, = message.findall(f"{{{T}}}Data")
+    item, = list(data)
+    assert item.tag == f"{{{T}}}ElementItem" and item.attrib == {"Name": "Configuration"}
+    payload, = list(item)
+    type_name = f"{{{T}}}{name}"
+    assert payload.tag == type_name
+    # ElementItem's lax wildcard cannot enforce this local element's named type.
+    soap.service["recording"].maps.types[type_name].validate(payload)
+
+    def contents(element):
+        return element.attrib, element.text or "", [(child.tag, contents(child)) for child in element]
+
+    assert contents(payload) == contents(committed), (etree.tostring(payload), etree.tostring(committed))
+
+
+def check_config_events(soap, endpoint):
+    with subscribed(endpoint, "RecordingConfiguration", "TrackConfiguration") as address:
+        token = create(soap, "Configuration events")
+        recording = field("RecordingToken", token)
+        track = recording + field("TrackToken", "VIDEO001")
+        record(soap, "SetRecordingConfiguration", recording + configuration("Updated events", "PT10.25S"))
+        record(soap, "SetTrackConfiguration", track + track_config("Audio", "renamed"))
+        for name, argument, tokens in (
+                ("RecordingConfiguration", recording, {"RecordingToken": token}),
+                ("TrackConfiguration", track, {"RecordingToken": token, "TrackToken": "VIDEO001"})):
+            committed, = record(soap, f"Get{name}", argument)
+            notification, = event_messages(soap, address)
+            config_payload(soap, notification, name, tokens, committed)
+        assert not event_messages(soap, address)
+        record(soap, "DeleteRecording", recording)
+    print("PASS filtered recording and track configuration payloads and pinned types")
+
+
+def check_lifecycle_events(soap, endpoint):
+    names = {"CreateRecording", "CreateTrack", "DeleteRecording", "DeleteTrack"}
+
+    def expect(address, token, *events):
+        actual = []
+        for _ in events:
+            notification, = event_messages(soap, address)
+            name = notification.findtext(f"{{{W}}}Topic").rsplit("/", 1)[-1]
+            assert name in names
+            message = event_message(notification, name)
+            assert message.get("PropertyOperation") is None
+            tokens = source_items(message)
+            assert tokens.pop("RecordingToken") == token
+            assert set(tokens) == ({"TrackToken"} if name.endswith("Track") else set())
+            actual.append((name, tokens.get("TrackToken", "")))
+        assert sorted(actual) == sorted(events)
+        assert not event_messages(soap, address), "Duplicate lifecycle event"
+
+    with subscribed(endpoint, *sorted(names)) as lifecycle, subscribed(endpoint, "DeleteTrackData") as data:
+        token = create(soap, "Lifecycle events")
+        recording = field("RecordingToken", token)
+        expect(lifecycle, token, ("CreateRecording", ""), ("CreateTrack", "VIDEO001"),
+               ("CreateTrack", "AUDIO001"), ("CreateTrack", "META001"))
+        first, _ = create_job(soap, token, 1, "Active", source("Profile", "ProfileToken0", VIDEO_MAPPING))
+        wait_for(lambda: job_state(soap, first), "Active")
+        captured = datetime.now(timezone.utc).isoformat()
+        wait_for(lambda: "VIDEO001" in values(coverage(soap, token, captured), "TrackToken"), True)
+        job_mode(soap, first, "Idle")
+        info, = soap("GetRecordingInformation", recording)
+        video, = [track for track in info.findall(f"{{{T}}}Track") if values(track, "TrackToken") == ["VIDEO001"]]
+        expected_times = {"StartTime": values(video, "DataFrom")[0], "EndTime": values(video, "DataTo")[0]}
+        record(soap, "DeleteRecordingJob", field("JobToken", first))
+        record(soap, "DeleteTrack", recording + field("TrackToken", "VIDEO001"))
+        expect(lifecycle, token, ("DeleteTrack", "VIDEO001"))
+        notification, = event_messages(soap, data)
+        message = event_message(notification, "DeleteTrackData")
+        assert message.get("PropertyOperation") is None
+        assert source_items(message) == {"RecordingToken": token, "TrackToken": "VIDEO001"}
+        items = message.findall(f"{{{T}}}Data/{{{T}}}SimpleItem")
+        assert len(items) == 2 and {item.get("Name"): item.get("Value") for item in items} == expected_times
+        assert not event_messages(soap, data)
+
+        created = record(soap, "CreateTrack", recording + track_config("Video", "Replacement"))
+        replacement, = values(created, "TrackToken")
+        expect(lifecycle, token, ("CreateTrack", replacement))
+        record(soap, "DeleteRecording", recording)
+        expect(lifecycle, token, ("DeleteRecording", ""), ("DeleteTrack", replacement),
+               ("DeleteTrack", "AUDIO001"), ("DeleteTrack", "META001"))
+        assert not event_messages(soap, data), "Track-data deletion requires recorded coverage"
+    print("PASS direct and implicit recording/track lifecycle and track-data deletion with MessageLimit=1")
+
+
+def check_event_descriptions(properties):
+    corrections = {
+        "RecordingConfiguration": {"RecordingToken": "tt:RecordingReference"},
+        "TrackConfiguration": {"RecordingToken": "tt:RecordingReference", "TrackToken": "tt:TrackReference"},
+        "RecordingJobConfiguration": {"RecordingJobToken": "tt:RecordingJobReference"},
+        "DeleteTrackData": {"RecordingToken": "tt:RecordingReference", "TrackToken": "tt:TrackReference"},
+    }
+    recordings, = properties.findall(f".//{{{TOPICS}}}RecordingConfig")
+    for name, tokens in corrections.items():
+        description, = recordings.findall(f"{name}/{{{T}}}MessageDescription")
+        assert description.get("IsProperty") == "false"
+        fields = description.findall(f"{{{T}}}Source/{{{T}}}SimpleItemDescription")
+        assert len(fields) == len(tokens)
+        assert {field.get("Name"): field.get("Type") for field in fields} == tokens
+        data, = description.findall(f"{{{T}}}Data")
+        if name == "DeleteTrackData":
+            assert len(data) == 2
+            assert [(item.tag, dict(item.attrib)) for item in data] == [
+                (f"{{{T}}}SimpleItemDescription", {"Name": name, "Type": "xsd:dateTime"})
+                for name in ("StartTime", "EndTime")]
+        else:
+            item, = list(data)
+            assert item.tag == f"{{{T}}}ElementItemDescription"
+            assert item.attrib == {"Name": "Configuration", "Type": f"tt:{name}"}
+
+
 def job_state_payload(soap, message):
     node, = message.findall(f".//{{{T}}}Message")
     data, = node.findall(f"{{{T}}}Data")
@@ -483,20 +639,29 @@ def check_events(soap, subscription):
     print("PASS PullPoint lifecycle, synchronization, failed mutation, credential-safe Receiver events and unresolved scope")
 
 
-def check_filtered_job_events(soap, endpoint):
+def failed_job_update(soap, body):
+    namespace = SERVICE["recording"]
+    operation = "SetRecordingJobConfiguration"
+    payload = (f'<s:Envelope xmlns:s="{S}" xmlns:t="{namespace}" xmlns:tt="{T}">'
+               f'<s:Body><t:{operation}>{body}</t:{operation}></s:Body></s:Envelope>').encode()
+    soap.service["recording"].validate(etree.tostring(etree.fromstring(payload).find(f"{{{S}}}Body")[0]))
+    status, _, response = request("http", 8080, "/onvif/recording_service", payload,
+                                  {"Content-Type": f'application/soap+xml; action="{namespace}/{operation}"'})
+    assert status == 500, (status, response)
+    envelope = etree.fromstring(response)
+    soap.fault.assertValid(envelope)
+    assert envelope.findtext(f".//{{{S}}}Fault/{{{S}}}Code/{{{S}}}Value") == "s:Receiver"
+
+
+def check_filtered_job_events(soap, endpoint, archive):
     token = create(soap, "Filtered job states")
     profile = "ProfileToken0"
     first, _ = create_job(soap, token, 1, "Idle", source("Profile", profile, VIDEO_MAPPING))
     control, _ = create_job(soap, token, 0, "Idle", source("Profile", profile, VIDEO_MAPPING))
-    name = "tns1:RecordingConfig/JobState"
-    response = event_call(endpoint, "CreatePullPointSubscription")
-    subscription = response.findtext(f".//{{{A}}}Address")
-
-    def received():
+    def received(subscription):
         results = []
-        for message in pull(subscription):
-            if message.findtext(f"{{{W}}}Topic") != name:
-                continue
+        for message in event_messages(soap, subscription):
+            assert event_message(message, "JobState") is not None
             node, payload = job_state_payload(soap, message)
             job_item, = node.findall(f"{{{T}}}Source/{{{T}}}SimpleItem")
             state_item, = node.findall(f"{{{T}}}Data/{{{T}}}SimpleItem")
@@ -516,36 +681,60 @@ def check_filtered_job_events(soap, endpoint):
             results.append((job, node.get("PropertyOperation"), state))
         return results
 
-    def expect(*entries):
+    def expect(subscription, *entries):
         seen = []
         end = time.monotonic() + 8
         while not all(entry in seen for entry in entries) and time.monotonic() < end:
-            seen.extend(received())
+            seen.extend(received(subscription))
         assert sorted(seen) == sorted(entries), (seen, entries)
 
-    try:
+    with subscribed(endpoint, "JobState") as subscription:
         snapshot = ((first, "Initialized", "Idle"), (control, "Initialized", "Idle"))
-        expect(*snapshot)
+        expect(subscription, *snapshot)
         event_call(subscription, "SetSynchronizationPoint")
-        expect(*snapshot)
+        expect(subscription, *snapshot)
         print("PASS 2-1-28 filtered JobState initialization and synchronization")
 
         job_mode(soap, first, "Active")
-        expect((first, "Changed", "Active"))
-        job_mode(soap, first, "Idle")
-        expect((first, "Changed", "Idle"))
-        print("PASS 2-1-29 filtered JobState start and Idle transitions")
+        expect(subscription, (first, "Changed", "Active"))
+        with subscribed(endpoint, "RecordingJobConfiguration") as configs:
+            job = field("JobToken", first)
+            location = source("Profile", profile, VIDEO_MAPPING)
+            update = job + job_config(token, 1, "Idle", location)
+            committed, = record(soap, "SetRecordingJobConfiguration", update)
+            assert values(committed, "Mode") == ["Idle"]
+            expect(subscription, (first, "Changed", "Idle"))
+            notification, = event_messages(soap, configs)
+            config_payload(soap, notification, "RecordingJobConfiguration", {"RecordingJobToken": first}, committed)
+
+            record(soap, "SetRecordingJobConfiguration", update)
+            record(soap, "SetRecordingJobConfiguration", job + job_config("missing", 1, "Active", location),
+                   fault="BadConfiguration", status=400)
+
+            # A directory at the JSON path prevents atomic replacement even when the server runs as root.
+            saved = archive.with_suffix(".backup")
+            archive.rename(saved)
+            try:
+                archive.mkdir()
+                failed_job_update(soap, job + job_config(token, 1, "Active", location))
+            finally:
+                if archive.is_dir():
+                    archive.rmdir()
+                saved.rename(archive)
+            assert job_state(soap, first) == "Idle"
+            assert values(record(soap, "GetRecordingJobConfiguration", job), "Mode") == ["Idle"]
+            assert not event_messages(soap, configs)
+            assert received(subscription) == []
+        print("PASS independent JobState and job configuration events, idempotent retry and failed commits")
 
         job_mode(soap, first, "Active")
-        expect((first, "Changed", "Active"))
+        expect(subscription, (first, "Changed", "Active"))
         record(soap, "DeleteRecordingJob", field("JobToken", first))
-        expect((first, "Deleted", "Active"))
+        expect(subscription, (first, "Deleted", "Active"))
         event_call(subscription, "SetSynchronizationPoint")
-        expect((control, "Initialized", "Idle"))
-        assert received() == []
+        expect(subscription, (control, "Initialized", "Idle"))
+        assert received(subscription) == []
         print("PASS 2-1-30 JobState deletion carries the last state and disappears from synchronization")
-    finally:
-        event_call(subscription, "Unsubscribe")
     record(soap, "DeleteRecording", field("RecordingToken", token))
 
 
@@ -656,6 +845,11 @@ def main():
             check_profile_priority(soap)
             endpoint = "http://127.0.0.1:8080/onvif/event_service"
             properties = soap("GetEventProperties", service="event")
+            check_filter_dialects(properties)
+            check_filter_faults(endpoint, schema=soap.fault)
+            check_event_descriptions(properties)
+            check_config_events(soap, endpoint)
+            check_lifecycle_events(soap, endpoint)
             names = {node.tag.rsplit("}", 1)[-1] for node in properties.iter()}
             assert {"RecordingConfig", "JobState", "Receiver", "ChangeState", "ConnectionFailed"} <= names
             for name, field_name, field_type in (
@@ -676,7 +870,7 @@ def main():
                 check_events(soap, subscription)
             finally:
                 event_call(subscription, "Unsubscribe")
-            check_filtered_job_events(soap, endpoint)
+            check_filtered_job_events(soap, endpoint, config / "recording_archive.json")
             for transport in ("UDP", "RTSP", "HTTP"):
                 check_receiver_priority(soap, transport)
             check_receiver_lifecycle(soap)
@@ -689,7 +883,23 @@ def main():
 
         settings["advertised"]["rtsp_port"] = 18554
         common.write_text(json.dumps(settings))
+        event_settings["GetEventProperties"]["ReadResponseFromFile"] = True
+        event_config.write_text(json.dumps(event_settings))
+        response_file = config / event_settings["GetEventProperties"]["ResponseFilePath"]
+        legacy_properties = response_file.read_text().replace(
+            "<ns12:MessageContentFilterDialect/>",
+            "<ns12:MessageContentFilterDialect>urn:legacy</ns12:MessageContentFilterDialect>")
+        response_file.write_text(legacy_properties)
         with running(args.binary, config, path / "advertised-override.log"):
+            static_properties = soap("GetEventProperties", service="event")
+            check_filter_dialects(static_properties)
+            topic_set = f"{{http://docs.oasis-open.org/wsn/t-1}}TopicSet"
+            parser = etree.XMLParser(remove_blank_text=True)
+            served = etree.fromstring(etree.tostring(static_properties), parser).find(topic_set)
+            configured = etree.fromstring(legacy_properties.encode(), parser).find(f".//{topic_set}")
+            assert etree.tostring(served, method="c14n", exclusive=True) == etree.tostring(
+                configured, method="c14n", exclusive=True)
+            print("PASS configured static EventProperties dialect normalization and preserved topic set")
             check_default_receiver_priority(soap, 18554)
 
 

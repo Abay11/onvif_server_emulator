@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../HttpServerFwd.h"
+#include "../utility/EventService.h"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/property_tree/ptree_fwd.hpp>
@@ -41,6 +42,9 @@ struct EventGeneratorRegistration
 	EventGeneratorFactory create;
 	EventTopicDescription description;
 };
+
+TopicPredicate ParsePullPointTopicFilter(const boost::property_tree::ptree& request,
+		const std::map<std::string, std::string>& topic_namespaces, const std::vector<std::string>& supported_topics);
 
 void init_service(HttpServer& /*srv*/, const osrv::ServerConfigs& /*configs*/, const std::string& /*configs_path*/,
 									ILogger& /*logger*/, const std::shared_ptr<EventSource>& source,

@@ -49,10 +49,10 @@ NotificationMessage Message(const Change& change)
 	switch (change.kind)
 	{
 	case Kind::RecordingConfiguration:
-		element("Configuration", "tt:Configuration", RecordingConfigurationXml(*change.configuration));
+		element("Configuration", "tt:RecordingConfiguration", RecordingConfigurationXml(*change.configuration));
 		break;
 	case Kind::TrackConfiguration:
-		element("Configuration", "tt:Configuration", RecordingTrackConfigurationXml(*change.trackConfiguration));
+		element("Configuration", "tt:TrackConfiguration", RecordingTrackConfigurationXml(*change.trackConfiguration));
 		break;
 	case Kind::DeleteTrackData:
 		message.data_simple_items = {{"StartTime", RecordingUtc(change.deleted->start)},
@@ -60,7 +60,7 @@ NotificationMessage Message(const Change& change)
 		break;
 	case Kind::JobConfiguration:
 		message.source_item_descriptions.emplace_back("RecordingJobToken", change.identity);
-		element("Configuration", "tt:Configuration", RecordingJobConfigurationXml(*change.job));
+		element("Configuration", "tt:RecordingJobConfiguration", RecordingJobConfigurationXml(*change.job));
 		break;
 	case Kind::JobState:
 		message.source_item_descriptions.emplace_back("RecordingJobToken", change.identity);

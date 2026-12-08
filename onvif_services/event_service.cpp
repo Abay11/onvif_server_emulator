@@ -21,7 +21,10 @@
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 
+#include <boost/algorithm/string/trim.hpp>
+
 #include <map>
+#include <set>
 #include <vector>
 #include <format>
 
@@ -55,6 +58,162 @@ namespace event
 static std::vector<utility::http::HandlerSP> handlers;
 static std::vector<EventTopicDescription> additional_event_topics;
 
+static std::vector<std::string> supported_topics;
+
+namespace
+{
+constexpr char SoapNamespace[] = "http://www.w3.org/2003/05/soap-envelope";
+constexpr char EventsNamespace[] = "http://www.onvif.org/ver10/events/wsdl";
+constexpr char NotificationNamespace[] = "http://docs.oasis-open.org/wsn/b-2";
+using Namespaces = std::map<std::string, std::string>;
+const pt::ptree Empty;
+
+void AddBindings(const pt::ptree& element, Namespaces& scope)
+{
+	for (const auto& [name, value] : element.get_child("<xmlattr>", Empty))
+		if (name == "xmlns")
+			scope[""] = value.data();
+		else if (name.starts_with("xmlns:"))
+			scope[name.substr(6)] = value.data();
+}
+
+std::pair<std::string, std::string> ElementName(const std::string& name, const Namespaces& scope)
+{
+	const auto colon = name.find(':');
+	const auto binding = scope.find(colon == std::string::npos ? "" : name.substr(0, colon));
+	return {binding == scope.end() ? "" : binding->second, name.substr(colon == std::string::npos ? 0 : colon + 1)};
+}
+
+template <typename Tree>
+Tree* FindElement(Tree& parent, const char* uri, const char* local, Namespaces& scope)
+{
+	Tree* found = nullptr;
+	auto inherited = scope;
+	for (auto& [name, node] : parent)
+	{
+		auto child_scope = inherited;
+		AddBindings(node, child_scope);
+		if (ElementName(name, child_scope) != std::pair<std::string, std::string>{uri, local})
+			continue;
+		if (found)
+			throw SubscriptionFault("wsnt:InvalidFilterFault", std::string("Duplicate ") + local, {{uri, local}});
+		found = &node;
+		scope = std::move(child_scope);
+	}
+	return found;
+}
+void SetFilterDialects(pt::ptree& response, const Namespaces& scope)
+{
+	for (auto child = response.begin(); child != response.end();)
+	{
+		auto child_scope = scope;
+		AddBindings(child->second, child_scope);
+		auto [uri, local] = ElementName(child->first, child_scope);
+		if ((uri == NotificationNamespace && local == "TopicExpressionDialect") ||
+				(uri == EventsNamespace && (local == "MessageContentFilterDialect" || local == "ProducerPropertiesFilterDialect")))
+			child = response.erase(child);
+		else
+			++child;
+	}
+	auto position = std::find_if(response.begin(), response.end(), [&](const auto& field) {
+		auto child_scope = scope;
+		AddBindings(field.second, child_scope);
+		return ElementName(field.first, child_scope) ==
+				std::pair<std::string, std::string>{EventsNamespace, "MessageContentSchemaLocation"};
+	});
+	for (const auto* dialect : {ConcreteTopicDialect, ConcreteSetTopicDialect})
+	{
+		pt::ptree element(dialect);
+		element.put("<xmlattr>.xmlns:wsnt", NotificationNamespace);
+		response.insert(position, {"wsnt:TopicExpressionDialect", std::move(element)});
+	}
+	pt::ptree empty_content_dialect;
+	empty_content_dialect.put("<xmlattr>.xmlns:tev", EventsNamespace);
+	response.insert(position, {"tev:MessageContentFilterDialect", std::move(empty_content_dialect)});
+}
+} // namespace
+
+TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespaces& topic_namespaces,
+		const std::vector<std::string>& topics)
+{
+	Namespaces scope;
+	const auto* envelope = FindElement(request, SoapNamespace, "Envelope", scope);
+	const auto* body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope) : nullptr;
+	const auto* operation = body ? FindElement(*body, EventsNamespace, "CreatePullPointSubscription", scope) : nullptr;
+	if (!operation)
+		throw SubscriptionFault("wsnt:InvalidFilterFault", "Invalid CreatePullPointSubscription element",
+				{{EventsNamespace, "CreatePullPointSubscription"}});
+	auto filter_scope = scope;
+	const auto* filter = FindElement(*operation, EventsNamespace, "Filter", filter_scope);
+	for (const auto& [name, node] : *operation)
+	{
+		auto child_scope = scope;
+		AddBindings(node, child_scope);
+		auto expanded = ElementName(name, child_scope);
+		if (expanded.second == "Filter" && &node != filter)
+			throw SubscriptionFault("wsnt:InvalidFilterFault", "Invalid Filter namespace", {expanded});
+	}
+	if (!filter)
+		return {};
+
+	struct Expression
+	{
+		const pt::ptree& node;
+		Namespaces scope;
+	};
+	std::vector<Expression> expressions;
+	std::vector<std::pair<std::string, std::string>> unsupported;
+	for (const auto& [name, node] : *filter)
+	{
+		if (name == "<xmlattr>" || name == "<xmlcomment>")
+			continue;
+		auto scope = filter_scope;
+		AddBindings(node, scope);
+		auto expanded = ElementName(name, scope);
+		if (expanded == std::pair<std::string, std::string>{NotificationNamespace, "TopicExpression"})
+			expressions.push_back({node, std::move(scope)});
+		else
+			unsupported.push_back(std::move(expanded));
+	}
+	if (!unsupported.empty())
+		throw SubscriptionFault("wsnt:InvalidFilterFault", "Unsupported filter elements", std::move(unsupported));
+	if (!boost::trim_copy(filter->data()).empty())
+		throw SubscriptionFault("wsnt:InvalidFilterFault", "Filter expressions must be elements", {{EventsNamespace, "Filter"}});
+	if (expressions.empty())
+		return {};
+
+	std::vector<std::vector<TopicRule>> filters;
+	for (const auto& [expression, scope] : expressions)
+	{
+		const auto dialect = boost::trim_copy(expression.get<std::string>("<xmlattr>.Dialect", ""));
+		if (dialect != ConcreteTopicDialect && dialect != ConcreteSetTopicDialect)
+			throw SubscriptionFault("wsnt:TopicExpressionDialectUnknownFault", "Unsupported topic expression dialect");
+
+		try
+		{
+			for (const auto& [name, node] : expression)
+				if (name != "<xmlattr>" && name != "<xmlcomment>")
+					throw std::invalid_argument("TopicExpression must contain a text expression");
+			filters.push_back(ParseTopicExpression(expression.data(), scope, dialect == ConcreteSetTopicDialect));
+		}
+		catch (const std::invalid_argument& error)
+		{
+			throw SubscriptionFault("wsnt:InvalidTopicExpressionFault", error.what());
+		}
+	}
+
+	std::set<std::string> selected;
+	for (const auto& topic : topics)
+	{
+		const auto path = ResolveTopicPath(topic, topic_namespaces);
+		if (std::ranges::all_of(filters, [&](const auto& rules) { return MatchesTopic(rules, path); }))
+			selected.insert(topic);
+	}
+	if (selected.empty())
+		throw SubscriptionFault("wsnt:TopicNotSupportedFault", "Topic expression selects no supported topic");
+	return [selected = std::move(selected)](const std::string& topic) { return selected.contains(topic); };
+}
+
 void do_handler_request(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request);
 
 // PullPoint handlers
@@ -67,9 +226,8 @@ struct CreatePullPointSubscriptionHandler : public utility::http::RequestHandler
 
 	OVERLOAD_REQUEST_HANDLER
 	{
-		// TODO: Handler filters
-
-		pt::ptree analytics_configs;
+		auto predicate = ParsePullPointTopicFilter(exns::to_ptree(request->content.string()), XML_NAMESPACES,
+				supported_topics);
 		auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
 
 		envelope_tree.add("s:Header.wsa:Action",
@@ -79,7 +237,7 @@ struct CreatePullPointSubscriptionHandler : public utility::http::RequestHandler
 		std::string sub_ref = server_configs->PullPointAddress(
 			EVENT_CONFIGS_TREE.get<unsigned short>("PullPoint.Port"), use_http_port);
 
-		auto pullpoint = notifications_manager->CreatePullPoint();
+		auto pullpoint = notifications_manager->CreatePullPoint(std::move(predicate));
 		sub_ref += pullpoint->GetSubscriptionReference();
 
 		pt::ptree response_node;
@@ -240,10 +398,18 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 			if (!event_file.is_open())
 				throw std::runtime_error("Couldn't read specified response file: " + response_filename);
 
-			std::string read_configs((std::istreambuf_iterator<char>(event_file)), (std::istreambuf_iterator<char>()));
-			event_file.close();
-
-			std::swap(response_body, read_configs);
+			pt::ptree document;
+			pt::read_xml(event_file, document, pt::xml_parser::no_concat_text);
+			Namespaces scope;
+			auto* envelope = FindElement(document, SoapNamespace, "Envelope", scope);
+			auto* body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope) : nullptr;
+			auto* properties = body ? FindElement(*body, EventsNamespace, "GetEventPropertiesResponse", scope) : nullptr;
+			if (!properties)
+				throw std::runtime_error("Invalid GetEventProperties response file: " + response_filename);
+			SetFilterDialects(*properties, scope);
+			std::ostringstream xml;
+			pt::write_xml(xml, document);
+			response_body = xml.str();
 		}
 		else
 		{
@@ -322,13 +488,8 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 				response_tree.add_child("wstop:TopicSet." + serializer.Path(), serializer.Ptree());
 			}
 
-			response_tree.add("wsnt:TopicExpressionDialect", "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet");
-			response_tree.add("wsnt:TopicExpressionDialect",
-												"http://docs.oasis-open.org/wsnt/t-1/TopicExpression/ConcreteSet");
-			response_tree.add("wsnt:TopicExpressionDialect", "http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete");
-			response_tree.add("tet:MessageContentFilterDialect",
-												"http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter");
 			response_tree.add("tet:MessageContentSchemaLocation", "http://www.onvif.org/onvif/ver10/schema/onvif.xsd");
+			SetFilterDialects(response_tree, XML_NAMESPACES);
 
 			envelope_tree.add_child("s:Body.tet:GetEventPropertiesResponse", response_tree);
 
@@ -412,6 +573,11 @@ void do_handler_request(std::shared_ptr<HttpServer::Response> response, std::sha
 
 			utility::auth::Reject(*response, *server_configs, e);
 		}
+		catch (const SubscriptionFault& fault)
+		{
+			response->write(SimpleWeb::StatusCode::server_error_internal_server_error, serialize_subscription_fault(fault, true),
+					{{"Content-Type", "application/soap+xml; charset=utf-8"}});
+		}
 		catch (const std::exception& e)
 		{
 			log_->Error("A server's error occured in DeviceService while processing: " + method + ". Info: " + e.what());
@@ -465,6 +631,7 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 			EVENT_CONFIGS_TREE.get<int>("DigitalInputsAlarm.EventGenerationTimeout", 30),
 			EVENT_CONFIGS_TREE.get<std::string>("DigitalInputsAlarm.Topic"), notifications_manager->GetIoContext(), *log_));
 	di_event_generator->SetDigitalInputsList(server_configs->digital_inputs_);
+	supported_topics.push_back(di_event_generator->Topic());
 	notifications_manager->AddGenerator(di_event_generator);
 
 	const pt::ptree empty;
@@ -477,6 +644,7 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 		videoSources.push_back(video);
 		auto attach = [&](std::shared_ptr<IEventGenerator> generator) {
 			generator->SetVideoSource(video);
+			supported_topics.push_back(generator->Topic());
 			notifications_manager->AddGenerator(std::move(generator));
 		};
 		attach(std::make_shared<MotionAlarmEventGenerator>(video,
@@ -507,6 +675,8 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	}
 	for (const auto& registration : generators)
 		additional_event_topics.push_back(registration.description);
+	// Recording history notifications are provided by the Recording Search service.
+	const auto dynamic_topic_begin = additional_event_topics.size();
 	additional_event_topics.push_back({"tns1:RecordingHistory/Recording/State",
 		{{"RecordingToken", "tt:ReferenceToken"}}, {{"IsRecording", "xsd:boolean"}}, true, {}});
 	additional_event_topics.push_back({"tns1:RecordingHistory/Track/State",
@@ -518,6 +688,11 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 		additional_event_topics.insert(additional_event_topics.end(), topics.begin(), topics.end());
 		ConnectRecordingEvents(server_configs->archive, source, server_configs->receiver_enabled);
 	}
+
+	for (auto index = dynamic_topic_begin; index < additional_event_topics.size(); ++index)
+		supported_topics.push_back(additional_event_topics[index].topic);
+	std::ranges::sort(supported_topics);
+	supported_topics.erase(std::unique(supported_topics.begin(), supported_topics.end()), supported_topics.end());
 
 	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection",
 		"tt:MotionRegionDetector", "tt:LineDetector", "tt:LineCounting", "tt:FieldDetector",

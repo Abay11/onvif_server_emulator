@@ -86,10 +86,12 @@ struct Fixture
 	std::shared_ptr<EventSource> source = std::make_shared<EventSource>(logger, journal, controls);
 	std::shared_ptr<Generator> property = std::make_shared<Generator>(source->GetIoContext(), logger);
 	std::shared_ptr<Generator> transient = std::make_shared<Generator>(source->GetIoContext(), logger, false);
-	Fixture()
+	explicit Fixture(EventSource::PropertySnapshot snapshot = {})
 	{
 		source->AddGenerator(property);
 		source->AddGenerator(transient);
+		if (snapshot)
+			source->AddPropertySnapshot(std::move(snapshot));
 		source->Run();
 	}
 	void Emit(NotificationMessage message)
@@ -105,6 +107,17 @@ struct Fixture
 													nullptr, 0, limit);
 		});
 		return result.get();
+	}
+};
+struct FilteredSnapshotFixture : Fixture
+{
+	FilteredSnapshotFixture() : Fixture([] {
+		auto excluded = Message();
+		excluded.topic = "tns1:RecordingConfig/JobState";
+		excluded.property_operation = "Initialized";
+		return std::vector{excluded};
+	})
+	{
 	}
 };
 } // namespace
@@ -476,6 +489,69 @@ BOOST_AUTO_TEST_CASE(manual_rule_step_is_scoped_and_respects_rule_and_parent_gat
 	controls->Set("rules", false);
 	BOOST_CHECK_THROW(source->GenerateOnce("tt:Test", "A", "one"), std::runtime_error);
 	BOOST_TEST(client->Take(100).messages.empty());
+}
+
+
+BOOST_FIXTURE_TEST_CASE(filtered_subscriptions_skip_backlog_and_excluded_snapshots_during_recovery, FilteredSnapshotFixture)
+{
+	auto excluded = Message();
+	excluded.topic = "tns1:RecordingConfig/JobState";
+	auto filtered = source->Subscribe({1, 4096}, true, [topic = Message().topic](const auto& candidate) {
+		return candidate == topic;
+	});
+	auto all = source->Subscribe();
+	auto initial = filtered->Take(1);
+	BOOST_REQUIRE_EQUAL(initial.messages.size(), 1);
+	BOOST_TEST(initial.messages.front()->topic == Message().topic);
+	BOOST_TEST(initial.dropped == 0u);
+	BOOST_TEST(all->Take(10).messages.size() == 2u);
+
+	Emit(Message("transient", false));
+	for (int index = 0; index < 3; ++index)
+		Emit(excluded);
+	source->Synchronize(filtered);
+	auto backlog = filtered->Take(1);
+	BOOST_REQUIRE_EQUAL(backlog.messages.size(), 1);
+	BOOST_TEST(backlog.messages.front()->data_value == "transient");
+	BOOST_TEST(backlog.dropped == 0u);
+	BOOST_TEST(backlog.needs_synchronization);
+
+	Emit(Message("old"));
+	Emit(Message("new"));
+	BOOST_TEST(filtered->Take(1).dropped == 1u);
+	source->Synchronize(filtered);
+	auto recovered = filtered->Take(1);
+	BOOST_REQUIRE_EQUAL(recovered.messages.size(), 1);
+	BOOST_TEST(recovered.messages.front()->topic == Message().topic);
+	BOOST_TEST(recovered.messages.front()->property_operation == "Initialized");
+	BOOST_TEST(recovered.dropped == 0u);
+	BOOST_TEST(!recovered.needs_synchronization);
+}
+
+BOOST_FIXTURE_TEST_CASE(filtered_pull_waits_for_matching_traffic_after_renewal, Fixture)
+{
+	NotificationsManager manager(logger, {}, source);
+	auto point = manager.CreatePullPoint([topic = Message().topic](const auto& candidate) {
+		return candidate == topic;
+	});
+	BOOST_REQUIRE_EQUAL(Pull(point, 1).size(), 1);
+	std::promise<std::deque<NotificationMessage>> promise;
+	auto result = promise.get_future();
+	source->Invoke([&]() {
+		point->Renew([] {});
+		point->PullMessages([&](const auto&, auto&& messages, const auto&) { promise.set_value(std::move(messages)); },
+				nullptr, 2, 1);
+	});
+	auto excluded = Message("excluded");
+	excluded.topic = "tns1:RecordingConfig/CreateRecording";
+	Emit(excluded);
+	source->Invoke([] {});
+	BOOST_CHECK(result.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+	Emit(Message("matching"));
+	auto received = result.get();
+	BOOST_REQUIRE_EQUAL(received.size(), 1);
+	BOOST_TEST(received.front().data_value == "matching");
+	BOOST_TEST(Pull(point).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

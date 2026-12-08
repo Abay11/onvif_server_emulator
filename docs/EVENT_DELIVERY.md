@@ -78,13 +78,38 @@ property snapshot and embedded image notifications.
   when its subscription closes. Invalid/removed references also receive this
   typed fault.
 
-The simulation uses `PullPoint.Timeout` instead of the client's
-Timeout, does not implement subscription topic/content filters or ChangedOnly,
-and does not honor requested InitialTerminationTime/Renew TerminationTime. The
-fixed lease is an explicit simulation limitation; it is not full ONVIF subscription
-lifetime compliance. RTSP event filtering is supported independently through
-[Media/Media2 metadata configuration](RTSP_METADATA.md#supported-settings-and-filters);
-those filters do not change PullPoint subscriptions.
+### Topic filters
+
+Omit the Filter or send an empty Filter to receive all available topics. To limit
+delivery, add a `wsnt:TopicExpression` under `tev:Filter` in
+`CreatePullPointSubscription`. If the filter contains several topic
+expressions, an event must match all of them. Declare any topic prefixes in
+scope on the expression element. Namespace URI and path determine a match,
+so clients can choose their own prefixes.
+
+- WS-Topics Concrete selects one exact path, such as
+  `camera:RecordingConfig/JobState`.
+- ONVIF ConcreteSet supports exact paths, alternatives separated by `|`, and
+  inclusive subtrees. For example, `camera:RecordingConfig//.` selects supported
+  topics under that path, including the path itself if it is a supported topic.
+- The same selection applies to creation, live notifications, explicit
+  synchronization and recovery after overflow. Renewal retains the selection.
+  Excluded notifications consume no queue slots or pull limit and leave a pending
+  pull waiting for matching traffic. Snapshots defer entries when inserting them
+  would evict a queued transient notification.
+- An unsupported dialect returns `TopicExpressionDialectUnknownFault`, malformed
+  syntax returns `InvalidTopicExpressionFault`, and a valid expression with no
+  supported topics returns `TopicNotSupportedFault`. Unsupported filter
+  elements return `InvalidFilterFault` with their QNames. Rejected requests
+  allocate no PullPoint.
+- Generated and configured-file `GetEventProperties` responses advertise
+  Concrete and ConcreteSet and a single empty message-content filter URI.
+
+The simulation uses the configured `PullPoint.Timeout` in place of the requested
+timeout. It uses a fixed lease for subscription creation and renewal. Message
+content filters and ChangedOnly are unsupported. Media/Media2 metadata
+configuration controls RTSP filters independently.
+[Media/Media2 metadata filters](RTSP_METADATA.md#supported-settings-and-filters)
 
 ## XML contract and references
 
@@ -99,15 +124,16 @@ the RTSP adapter captures those bindings before preparing its media instance.
 XML escaping and structured ElementItem trees are preserved. An unset legacy
 data_name no longer produces an unnamed SimpleItem.
 
-Use the pinned [ONVIF 24.12 release](https://github.com/onvif/specs/tree/d7f3684501c4a6d58f879e72e1e3322c120f95e6)
-documented in the [contract cache guide](../experiments/rtsp_metadata/README.md#pinned-contract): Core Event Handling
-(PullMessages and SetSynchronizationPoint), Streaming metadata RTP/container,
-`wsdl/ver10/events/wsdl/event.wsdl`, `wsdl/ver10/schema/metadatastream.xsd`,
-`onvif.xsd`, `common.xsd` and their imports. The typed fault details use imported
-WS-Notification/WS-Resource/WS-BaseFault definitions. Additional binding references
-are [WS-BaseNotification 1.3](https://docs.oasis-open.org/wsn/wsn-ws_base_notification-1.3-spec-os.htm)
-and [WS-BaseFaults 1.2](https://docs.oasis-open.org/wsrf/wsrf-ws_base_faults-1.2-spec-os.pdf).
-No third-party specification/schema text is copied into this document.
+PullPoint topic selection and discovery use ONVIF Core 26.06 §§9.6.3 and 9.7.
+Core §9.9 specifies the Events fault action and HTTP status. The
+Events WSDL and its WS-BaseNotification, WS-Topics and WS-BaseFaults imports
+define the SOAP operation and fault details. The June 2026 validation cache
+pins the definitions used by the Recording Control event smoke test.
+[Core 26.06](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf),
+[Metadata validation cache](../experiments/rtsp_metadata/README.md#pinned-contract),
+[June 2026 cache](NVR_PROTOCOL.md),
+[WS-Topics 1.3](https://docs.oasis-open.org/wsn/wsn-ws_topics-1.3-spec-os.htm),
+[WS-BaseNotification 1.3](https://docs.oasis-open.org/wsn/wsn-ws_base_notification-1.3-spec-os.htm)
 
 ## Validation
 

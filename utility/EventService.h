@@ -2,6 +2,8 @@
 
 #include "boost/property_tree/ptree_fwd.hpp"
 
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -12,6 +14,22 @@ using StringPairsList_t = std::vector<std::pair<std::string, std::string>>;
 
 namespace osrv::event
 {
+
+inline constexpr char ConcreteTopicDialect[] = "http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete";
+inline constexpr char ConcreteSetTopicDialect[] = "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet";
+
+using TopicPredicate = std::function<bool(const std::string&)>;
+using TopicPath = std::vector<std::pair<std::string, std::string>>;
+struct TopicRule
+{
+	TopicPath path;
+	bool subtree;
+};
+
+TopicPath ResolveTopicPath(const std::string& path, const std::map<std::string, std::string>& namespaces);
+std::vector<TopicRule> ParseTopicExpression(const std::string& expression,
+		const std::map<std::string, std::string>& namespaces, bool concrete_set);
+bool MatchesTopic(const std::vector<TopicRule>& rules, const TopicPath& topic);
 
 class EventPropertiesSerializer
 {

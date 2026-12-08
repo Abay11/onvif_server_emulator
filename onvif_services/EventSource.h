@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../onvif/Notification.h"
+#include "../utility/EventService.h"
 
 #include <boost/asio.hpp>
 #include <boost/signals2/connection.hpp>
@@ -48,8 +49,8 @@ public:
 
 private:
 	friend class EventSource;
-	explicit EventSubscription(EventQueueLimits limits);
-	bool Enqueue(NotificationPtr message, std::size_t bytes);
+	EventSubscription(EventQueueLimits limits, TopicPredicate predicate);
+	bool Enqueue(NotificationPtr message, std::size_t bytes, bool snapshot = false);
 	void Wake();
 	void MarkSynchronized();
 	struct Entry
@@ -58,6 +59,7 @@ private:
 		std::size_t bytes;
 	};
 	EventQueueLimits limits_;
+	const TopicPredicate predicate_;
 	mutable std::mutex mutex_;
 	std::deque<Entry> messages_;
 	std::size_t bytes_ = 0;
@@ -73,7 +75,8 @@ class IEventSource
 {
 public:
 	virtual ~IEventSource() = default;
-	virtual std::shared_ptr<EventSubscription> Subscribe(EventQueueLimits limits = {}, bool initial_state = true) = 0;
+	virtual std::shared_ptr<EventSubscription> Subscribe(EventQueueLimits limits = {}, bool initial_state = true,
+			TopicPredicate predicate = {}) = 0;
 	virtual void Synchronize(const std::shared_ptr<EventSubscription>& subscription) = 0;
 	virtual std::map<std::string, std::string> Namespaces()
 	{
@@ -103,7 +106,8 @@ public:
 	void Run();
 	void SetNamespaces(std::map<std::string, std::string> namespaces);
 	std::map<std::string, std::string> Namespaces() override;
-	std::shared_ptr<EventSubscription> Subscribe(EventQueueLimits limits = {}, bool initial_state = true) override;
+	std::shared_ptr<EventSubscription> Subscribe(EventQueueLimits limits = {}, bool initial_state = true,
+			TopicPredicate predicate = {}) override;
 	void Synchronize(const std::shared_ptr<EventSubscription>& subscription) override;
 	boost::asio::io_context& GetIoContext();
 
