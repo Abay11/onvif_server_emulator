@@ -489,6 +489,66 @@ BOOST_AUTO_TEST_CASE(receiver_soap_discovery_persistence_and_access)
 		"ter:UnknownToken");
 }
 
+BOOST_AUTO_TEST_CASE(receiver_soap_preserves_scoped_ipv6_configuration)
+{
+	RecordingFixture fixture;
+	std::string token;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, false, false, [&](auto& server) {
+		fixture.Configure(server);
+		auto& configs = *server.GetServerConfigs();
+		configs.receiver_enabled = true;
+		token = configs.archive->CreateReceiver({"NeverConnect", "rtsp://127.0.0.1:8554/source", "RTSP"}).token;
+	});
+	const auto call = [&](const std::string& action, const std::string& args, const std::string& status = "200") {
+		return RecordingBody(endpoint.Receiver(action, "<r:" + action + ">" + args + "</r:" + action + ">"), status);
+	};
+	const auto argument = "<r:ReceiverToken>" + token + "</r:ReceiverToken>";
+	const std::string unbracketedUri = "rtsp://fe80::123a:c497:c7a3:53a6%10:8555/G711_Stream1";
+	const std::string normalizedUri = "rtsp://[fe80::123a:c497:c7a3:53a6%2510]:8555/G711_Stream1";
+	const auto scopedConfig = [](const std::string& uri) {
+		return "<r:Configuration><Mode xmlns='http://www.onvif.org/ver10/schema'>AlwaysConnect</Mode>"
+			"<MediaUri xmlns='http://www.onvif.org/ver10/schema'>" + uri +
+			"</MediaUri><StreamSetup xmlns='http://www.onvif.org/ver10/schema'><Stream>RTP-Unicast</Stream>"
+			"<Transport><Protocol>RTSP</Protocol></Transport></StreamSetup></r:Configuration>";
+	};
+	const auto read = [&] {
+		return call("GetReceiver", argument).get_child("trv:GetReceiverResponse.trv:Receiver.tt:Configuration");
+	};
+	BOOST_CHECK(call("ConfigureReceiver", argument + scopedConfig(unbracketedUri))
+		.get_child("trv:ConfigureReceiverResponse").empty());
+	const auto scoped = read();
+	BOOST_CHECK_EQUAL(scoped.get<std::string>("tt:MediaUri"), normalizedUri);
+	BOOST_CHECK_EQUAL(scoped.get<std::string>("tt:Mode"), "AlwaysConnect");
+	BOOST_CHECK_EQUAL(scoped.get<std::string>("tt:StreamSetup.tt:Stream"), "RTP-Unicast");
+	BOOST_CHECK_EQUAL(scoped.get<std::string>("tt:StreamSetup.tt:Transport.tt:Protocol"), "RTSP");
+	const auto receivers = call("GetReceivers", "");
+	BOOST_CHECK_EQUAL(receivers.get<std::string>(
+		"trv:GetReceiversResponse.trv:Receivers.tt:Configuration.tt:MediaUri"), normalizedUri);
+	for (const auto* invalidUri : {"rtsp://fe80::gg%10:8555/stream", "rtsp://[fe80:::1]:8555/stream",
+		"rtsp://fe80::1%eth0:8555/stream", "rtsp://fe80::1%:8555/stream", "rtsp://fe80::1%0:8555/stream",
+		"rtsp://fe80::1%4294967296:8555/stream", "rtsp://fe80::1%10:abc/stream",
+		"rtsp://fe80::1%10:0/stream", "rtsp://fe80::1%10:65536/stream", "rtsp://fe80::1%10:/stream"})
+	{
+		BOOST_TEST_CONTEXT(invalidUri)
+		{
+			const auto fault = call("ConfigureReceiver", argument + scopedConfig(invalidUri), "400");
+			BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Value"), "s:Sender");
+			BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgVal");
+			BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:BadConfiguration");
+			BOOST_CHECK(read() == scoped);
+		}
+	}
+	osrv::RecordingArchive reloaded(fixture.archivePath.string());
+	BOOST_CHECK_EQUAL(reloaded.GetReceiver(token).configuration.uri, unbracketedUri);
+	BOOST_CHECK(call("ConfigureReceiver", argument + scopedConfig(normalizedUri))
+		.get_child("trv:ConfigureReceiverResponse").empty());
+	BOOST_CHECK(read() == scoped);
+
+	const auto created = call("CreateReceiver", scopedConfig(unbracketedUri));
+	BOOST_CHECK_EQUAL(created.get<std::string>(
+		"trv:CreateReceiverResponse.trv:Receiver.tt:Configuration.tt:MediaUri"), normalizedUri);
+}
+
 BOOST_AUTO_TEST_CASE(recording_job_soap_returns_configuration_and_preempts_seeded_track)
 {
 	RecordingFixture fixture;
@@ -524,6 +584,68 @@ BOOST_AUTO_TEST_CASE(recording_job_soap_returns_configuration_and_preempts_seede
 	BOOST_CHECK(call("DeleteRecordingJob", argument(seed.jobToken)).get_child("trc:DeleteRecordingJobResponse").empty());
 	const auto deleted = call("GetRecordingJobState", argument(seed.jobToken), "400");
 	BOOST_CHECK_EQUAL(deleted.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:NoRecordingJob");
+}
+
+BOOST_AUTO_TEST_CASE(recording_job_soap_configures_automatic_receivers_on_create_and_set)
+{
+	RecordingFixture fixture;
+	std::string recording;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, false, false, [&](auto& server) {
+		fixture.Configure(server);
+		auto& configs = *server.GetServerConfigs();
+		configs.receiver_enabled = true;
+		configs.ipv4_address_ = "0.0.0.0";
+		configs.rtsp_port_ = "8557";
+		configs.advertised_rtsp_port_ = 18557;
+		recording = configs.archive->CreateRecording({});
+	});
+	const auto jobCall = [&](const std::string& action, const std::string& args) {
+		return RecordingBody(endpoint.Recording(action, "<r:" + action + ">" + args + "</r:" + action + ">"), "200")
+			.get_child("trc:" + action + "Response");
+	};
+	const auto receiverCall = [&](const std::string& action, const std::string& token,
+								  const std::string& config = "", const std::string& status = "200") {
+		return RecordingBody(endpoint.Receiver(action, "<r:" + action + "><r:ReceiverToken>" + token +
+			"</r:ReceiverToken>" + config + "</r:" + action + ">"), status);
+	};
+	const auto sourceToken = [](const boost::property_tree::ptree& response) {
+		const auto& source = response.get_child("trc:JobConfiguration.tt:Source");
+		BOOST_CHECK(!source.get_child_optional("tt:AutoCreateReceiver"));
+		BOOST_CHECK_EQUAL(source.get<std::string>("tt:SourceToken.<xmlattr>.Type"),
+			"http://www.onvif.org/ver10/schema/Receiver");
+		return source.get<std::string>("tt:SourceToken.tt:Token");
+	};
+	const std::string configuration = "<r:JobConfiguration><tt:RecordingToken>" + recording +
+		"</tt:RecordingToken><tt:Mode>Idle</tt:Mode><tt:Priority>1</tt:Priority>"
+		"<tt:Source><tt:AutoCreateReceiver>true</tt:AutoCreateReceiver></tt:Source></r:JobConfiguration>";
+	const auto created = jobCall("CreateRecordingJob", configuration);
+	const auto argument = "<r:JobToken>" + created.get<std::string>("trc:JobToken") + "</r:JobToken>";
+	const auto initial = sourceToken(created);
+	const auto read = [&](const std::string& token) {
+		return receiverCall("GetReceiver", token).get_child("trv:GetReceiverResponse.trv:Receiver.tt:Configuration");
+	};
+	const auto checkDefault = [&](const std::string& token, const std::string& address) {
+		const auto config = read(token);
+		BOOST_CHECK_EQUAL(config.get<std::string>("tt:Mode"), "AutoConnect");
+		BOOST_CHECK_EQUAL(config.get<std::string>("tt:MediaUri"), address + ":8557/Live&HighStream");
+		BOOST_CHECK_EQUAL(config.get<std::string>("tt:StreamSetup.tt:Stream"), "RTP-Unicast");
+		BOOST_CHECK_EQUAL(config.get<std::string>("tt:StreamSetup.tt:Transport.tt:Protocol"), "RTSP");
+	};
+	checkDefault(initial, "rtsp://127.0.0.1");
+	endpoint.server->GetServerConfigs()->ipv4_address_ = "127.0.0.2";
+	const auto replacement = sourceToken(jobCall("SetRecordingJobConfiguration", argument + configuration));
+	BOOST_CHECK_NE(initial, replacement);
+	checkDefault(replacement, "rtsp://127.0.0.2");
+	BOOST_CHECK_EQUAL(sourceToken(jobCall("GetRecordingJobConfiguration", argument)), replacement);
+	BOOST_CHECK_EQUAL(receiverCall("GetReceiver", initial, "", "400").get<std::string>(
+		"s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:UnknownToken");
+	receiverCall("ConfigureReceiver", replacement, "<r:Configuration><tt:Mode>NeverConnect</tt:Mode>"
+		"<tt:MediaUri>rtsp://127.0.0.1:8555/explicit</tt:MediaUri><tt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>"
+		"<tt:Transport><tt:Protocol>UDP</tt:Protocol></tt:Transport></tt:StreamSetup></r:Configuration>");
+	BOOST_CHECK_EQUAL(read(replacement).get<std::string>("tt:MediaUri"), "rtsp://127.0.0.1:8555/explicit");
+	jobCall("DeleteRecordingJob", argument);
+	BOOST_CHECK_EQUAL(receiverCall("GetReceiver", replacement, "", "400").get<std::string>(
+		"s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:UnknownToken");
 }
 
 BOOST_AUTO_TEST_CASE(replay_session_timeout_duration)

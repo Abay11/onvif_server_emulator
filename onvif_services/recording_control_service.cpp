@@ -169,6 +169,13 @@ bool ActiveMode(std::string mode, bool setting)
 	return false;
 }
 
+std::optional<std::string> DefaultReceiverUri(const ServerConfigs& configs)
+{
+	if (configs.receiver_enabled)
+		return configs.LocalRtspAddress() + "Live&HighStream";
+	return std::nullopt;
+}
+
 Archive::JobRecord ReadJob(ArgumentReader config)
 {
 	config.Contents();
@@ -439,7 +446,7 @@ private:
 		{
 			auto config = ReadJob(args.Required("JobConfiguration", Namespace));
 			args.Finish();
-			const auto job = archive.CreateJob(std::move(config), server_.GetServerConfigs()->receiver_enabled);
+			const auto job = archive.CreateJob(std::move(config), DefaultReceiverUri(*server_.GetServerConfigs()));
 			result.put("trc:JobToken", job.token);
 			result.put_child("trc:JobConfiguration", JobConfiguration(job));
 		}
@@ -451,7 +458,7 @@ private:
 				auto config = ReadJob(args.Required("JobConfiguration", Namespace));
 				args.Finish();
 				result.put_child("trc:JobConfiguration", JobConfiguration(archive.SetJobConfiguration(
-					token, std::move(config), server_.GetServerConfigs()->receiver_enabled)));
+					token, std::move(config), DefaultReceiverUri(*server_.GetServerConfigs()))));
 			}
 			else if (operation == "SetRecordingJobMode")
 			{

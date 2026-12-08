@@ -214,25 +214,17 @@ struct Connection
 		if (!source)
 			return false;
 		const auto& config = receiver.configuration;
-		const auto uri = ReceiverGstreamerUri(config.uri, config.transport);
-		const auto parsed = std::unique_ptr<GUri, decltype(&g_uri_unref)>(
-			g_uri_parse(uri.c_str(), static_cast<GUriFlags>(G_URI_FLAGS_ENCODED | G_URI_FLAGS_HAS_PASSWORD), nullptr), g_uri_unref);
-		if (!parsed)
+		const auto target = ResolveReceiverTarget(config.uri, config.transport);
+		if (!target)
 		{
 			gst_object_unref(source);
 			return false;
 		}
-		const auto location = std::unique_ptr<gchar, decltype(&g_free)>(
-			g_uri_to_string_partial(parsed.get(), G_URI_HIDE_USERINFO), g_free);
-		const auto username = std::unique_ptr<gchar, decltype(&g_free)>(
-			g_uri_get_user(parsed.get()) ? g_uri_unescape_string(g_uri_get_user(parsed.get()), nullptr) : nullptr, g_free);
-		const auto password = std::unique_ptr<gchar, decltype(&g_free)>(
-			g_uri_get_password(parsed.get()) ? g_uri_unescape_string(g_uri_get_password(parsed.get()), nullptr) : nullptr,
-			g_free);
 		const auto protocol = config.transport == "UDP" ? GST_RTSP_LOWER_TRANS_UDP : GST_RTSP_LOWER_TRANS_TCP;
-		g_object_set(source, "location", location.get(), "protocols", protocol, "tcp-timeout", guint64{3000000},
+		g_object_set(source, "location", target->location.c_str(), "protocols", protocol, "tcp-timeout", guint64{3000000},
 			"timeout", guint64{0}, "teardown-timeout", guint64{0}, "latency", guint{100}, "ignore-x-server-reply", TRUE,
-			"user-id", username.get(), "user-pw", password.get(), nullptr);
+			"user-id", target->username ? target->username->c_str() : nullptr,
+			"user-pw", target->password ? target->password->c_str() : nullptr, nullptr);
 		g_signal_connect(source, "on-sdp", G_CALLBACK(OnSdp), this);
 		g_signal_connect(source, "pad-added", G_CALLBACK(OnPad), this);
 		gst_bin_add(GST_BIN(pipeline), source);

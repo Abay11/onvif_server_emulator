@@ -274,6 +274,38 @@ request automatic creation and receive a Receiver token in their configuration.
 Jobs can share a Receiver. The archive removes automatically created Receivers
 when their last job reference disappears.
 
+When a job requests automatic creation without a source token, the emulator
+initializes the Receiver in `AutoConnect` mode with unicast RTP interleaved
+over RTSP/TCP. The URI points to the built-in synthetic `/Live&HighStream`
+mount. It uses the configured local RTSP listening port and bind IPv4 address,
+with `127.0.0.1` for a wildcard bind. Advertised addresses and port overrides
+do not affect this local connection.
+
+The emulator saves the initial URI with the Receiver and the job. Use the
+returned Receiver token in `ConfigureReceiver` to replace the URI and
+transport or to update a saved URI after a change to the listener. Existing
+Receivers keep their saved configuration on reload. For a legacy Receiver
+with an empty URI, configure a reachable source before starting the job.
+
+For scoped IPv6 link-local sources, the emulator accepts and saves an
+unbracketed RTSP URI such as `rtsp://fe80::1234%10:8555/stream`. Receiver SOAP
+responses and the RTSP client use the bracketed form with an escaped zone
+delimiter, `rtsp://[fe80::1234%2510]:8555/stream`. The numeric zone is the
+interface index in the emulator's
+Linux network namespace. A Windows, WSL, or container interface can have a
+different index. Use the interface on the same link as the source. A valid
+configuration is saved even if the scope cannot be resolved or the stream
+cannot be reached. The Receiver reports the failure through its connection
+state and the Event service.
+
+To exercise local link-local ingest, use the development container's Python
+GStreamer bindings and pass `--ipv6-interface <interface>` to
+`unit_tests/dynamic_recording_smoke.py`. The chosen interface must have a usable
+IPv6 link-local address in the container. The test starts its own IPv6 RTSP
+producer on that link. In a disposable Docker bridge container, IPv6 can be
+enabled on the container interface using the network endpoint option
+`--network 'name=bridge,driver-opt=com.docker.network.endpoint.sysctls=net.ipv6.conf.IFNAME.disable_ipv6=0'`.
+
 Use unicast `UDP` for RTP/UDP, `RTSP` for direct interleaved TCP, or `HTTP`
 for RTSP tunneled over HTTP/TCP. The HTTP transport also accepts an HTTPS URI
 with certificates trusted by the emulator. Incoming JPEG, H.264 and H.265

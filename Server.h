@@ -79,6 +79,7 @@ struct ServerConfigs
 	std::string HttpAddress() const;
 	std::string HttpsAddress() const;
 	std::string RtspAddress() const;
+	std::string LocalRtspAddress() const;
 	std::string PullPointAddress(unsigned short listen_port, bool use_http_port) const;
 
 	std::vector<osrv::auth::UserAccount> system_users_;

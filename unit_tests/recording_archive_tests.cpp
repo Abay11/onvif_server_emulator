@@ -413,6 +413,7 @@ BOOST_AUTO_TEST_CASE(recording_jobs_release_automatic_receivers_only_after_the_l
 {
 	using Archive = RecordingArchive;
 	using Transfer = Archive::Transfer;
+	const std::string uri = "rtsp://127.0.0.1:8554/Live&HighStream";
 	ArchiveFile fixture;
 	auto now = Archive::Time{10s};
 	Archive archive(fixture.path.string(), [&] { return now; });
@@ -420,10 +421,21 @@ BOOST_AUTO_TEST_CASE(recording_jobs_release_automatic_receivers_only_after_the_l
 	Archive::JobRecord low;
 	low.recording = recording;
 	low.sources = {{Archive::JobSource::Kind::Receiver, "", {{"Video", "VIDEO001"}}, true}};
-	low = archive.CreateJob(low, true);
+	low = archive.CreateJob(low, uri);
 	const auto receiver = low.sources.front().token;
 	BOOST_CHECK(!low.sources.front().autoCreate);
 	BOOST_CHECK(archive.GetReceiver(receiver).automatic);
+	{
+		Archive saved(fixture.path.string());
+		BOOST_CHECK_EQUAL(saved.GetJob(low.token).sources.front().token, receiver);
+		const auto config = saved.GetReceiver(receiver).configuration;
+		BOOST_CHECK_EQUAL(config.mode, "AutoConnect");
+		BOOST_CHECK_EQUAL(config.uri, uri);
+		BOOST_CHECK_EQUAL(config.transport, "RTSP");
+	}
+	const std::string explicitUri = "rtsp://127.0.0.1:8555/explicit";
+	archive.ConfigureReceiver(receiver, {"AutoConnect", explicitUri, "UDP"});
+	BOOST_CHECK_EQUAL(archive.GetReceiver(receiver).configuration.uri, explicitUri);
 	archive.SetJobMode(low.token, true);
 	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Error);
 	auto record = archive.GetReceiver(receiver);
@@ -434,7 +446,7 @@ BOOST_AUTO_TEST_CASE(recording_jobs_release_automatic_receivers_only_after_the_l
 	high.active = true;
 	high.priority = 2;
 	now += 2s;
-	high = archive.CreateJob(high, true);
+	high = archive.CreateJob(high, uri);
 	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Idle);
 	BOOST_CHECK(archive.GetJobState(high.token).state == Transfer::Active);
 	BOOST_CHECK_THROW(archive.DeleteReceiver(receiver), Archive::Fault);
@@ -442,15 +454,32 @@ BOOST_AUTO_TEST_CASE(recording_jobs_release_automatic_receivers_only_after_the_l
 	archive.DeleteJob(high.token);
 	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Active);
 	BOOST_REQUIRE_EQUAL(archive.Receivers().size(), 1);
-	archive.SetReceiverMode(receiver, "NeverConnect");
+	archive.ConfigureReceiver(receiver, {"AutoConnect", "rtsp://127.0.0.1:8556/replacement", "RTSP"});
+	const auto replacement = archive.GetReceiver(receiver);
 	BOOST_CHECK(!archive.SetReceiverMedia(receiver, record.revision, remote));
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Error);
+	auto newMedia = remote;
+	newMedia.video.put("Resolution.Width", 640);
+	BOOST_REQUIRE(archive.SetReceiverMedia(receiver, replacement.revision, newMedia));
+	now += 2s;
+	BOOST_CHECK(!archive.SetReceiverMedia(receiver, record.revision, remote));
+	BOOST_CHECK(!archive.SetReceiverMedia(receiver, record.revision, std::nullopt));
+	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Active);
+	const auto view = archive.Recording(recording);
+	BOOST_REQUIRE(view);
+	const auto& history = view->tracks.at("VIDEO001").history;
+	BOOST_REQUIRE_GE(history.size(), 2);
+	BOOST_CHECK_EQUAL(history.front().source->video.get<int>("Resolution.Width"), 1280);
+	BOOST_CHECK_EQUAL(history.back().source->video.get<int>("Resolution.Width"), 640);
+	archive.SetReceiverMode(receiver, "NeverConnect");
+	BOOST_CHECK(!archive.SetReceiverMedia(receiver, replacement.revision, newMedia));
 	BOOST_CHECK(archive.GetJobState(low.token).state == Transfer::Error);
 	archive.DeleteJob(low.token);
 	BOOST_CHECK(archive.Receivers().empty());
 
 	const auto manual = archive.CreateReceiver({});
 	low.sources.front().token = manual.token;
-	low = archive.CreateJob(low, true);
+	low = archive.CreateJob(low, uri);
 	archive.DeleteRecording(recording);
 	BOOST_CHECK_EQUAL(archive.GetReceiver(manual.token).token, manual.token);
 	BOOST_CHECK_THROW(archive.GetJob(low.token), Archive::Fault);

@@ -214,8 +214,9 @@ public:
 	void SetTrackDescription(std::string_view token, std::string_view track, std::string description);
 	void DeleteTrack(std::string_view token, std::string_view track);
 	void SetProfiles(std::vector<Source> sources);
-	JobRecord CreateJob(JobRecord job, bool receiverEnabled = false);
-	JobRecord SetJobConfiguration(std::string_view token, JobRecord job, bool receiverEnabled = false);
+	JobRecord CreateJob(JobRecord job, const std::optional<std::string>& defaultReceiverUri = std::nullopt);
+	JobRecord SetJobConfiguration(std::string_view token, JobRecord job,
+								  const std::optional<std::string>& defaultReceiverUri = std::nullopt);
 	void DeleteJob(std::string_view token);
 	std::vector<JobRecord> Jobs();
 	JobRecord GetJob(std::string_view token);
@@ -285,7 +286,7 @@ private:
 	static bool Prune(RecordingRecord& recording, Time now);
 	static JobRecord& RequireJob(State& state, std::string_view token);
 	static std::size_t CountJobs(const State& state, std::string_view recording);
-	static void ValidateJob(State& state, JobRecord& job, bool receiverEnabled);
+	static void ValidateJob(State& state, JobRecord& job, const std::optional<std::string>& defaultReceiverUri);
 	static std::shared_ptr<const Source> FindSource(const State& state, const JobSource& source,
 													std::string_view type = {}, std::string_view tag = {});
 	static bool AssignReceiverTracks(State& state, std::string_view receiver);

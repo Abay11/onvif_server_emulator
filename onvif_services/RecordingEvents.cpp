@@ -40,19 +40,19 @@ NotificationMessage Message(const Change& change)
 	if (!change.track.empty())
 		message.source_item_descriptions.emplace_back("TrackToken", change.track);
 
-	const auto element = [&](const char* name, const boost::property_tree::ptree& value) {
+	const auto element = [&](const char* name, const char* qualifiedName, const boost::property_tree::ptree& value) {
 		boost::property_tree::ptree item;
 		item.put("<xmlattr>.Name", name);
-		item.put_child(std::string("tt:") + name, value);
+		item.put_child(qualifiedName, value);
 		message.data_element_items.push_back(std::move(item));
 	};
 	switch (change.kind)
 	{
 	case Kind::RecordingConfiguration:
-		element("Configuration", RecordingConfigurationXml(*change.configuration));
+		element("Configuration", "tt:Configuration", RecordingConfigurationXml(*change.configuration));
 		break;
 	case Kind::TrackConfiguration:
-		element("Configuration", RecordingTrackConfigurationXml(*change.trackConfiguration));
+		element("Configuration", "tt:Configuration", RecordingTrackConfigurationXml(*change.trackConfiguration));
 		break;
 	case Kind::DeleteTrackData:
 		message.data_simple_items = {{"StartTime", RecordingUtc(change.deleted->start)},
@@ -60,12 +60,12 @@ NotificationMessage Message(const Change& change)
 		break;
 	case Kind::JobConfiguration:
 		message.source_item_descriptions.emplace_back("RecordingJobToken", change.identity);
-		element("Configuration", RecordingJobConfigurationXml(*change.job));
+		element("Configuration", "tt:Configuration", RecordingJobConfigurationXml(*change.job));
 		break;
 	case Kind::JobState:
 		message.source_item_descriptions.emplace_back("RecordingJobToken", change.identity);
 		message.data_simple_items.emplace_back("State", RecordingTransferName(change.jobState->state));
-		element("Information", RecordingJobStateXml(*change.job, *change.jobState));
+		element("Information", "tt:RecordingJobStateInformation", RecordingJobStateXml(*change.job, *change.jobState));
 		break;
 	case Kind::ReceiverState:
 	case Kind::ReceiverFailure:

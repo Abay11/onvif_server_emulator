@@ -7,6 +7,10 @@
 #include <boost/property_tree/xml_parser.hpp>
 #include <glib.h>
 
+#include <arpa/inet.h>
+#include <net/if.h>
+
+#include <charconv>
 #include <sstream>
 
 namespace osrv
@@ -19,9 +23,121 @@ using utility::soap::ArgumentReader;
 using utility::soap::TypesNamespace;
 const auto& Namespace = SERVICE_URI::RECEIVER;
 
-std::unique_ptr<GUri, decltype(&g_uri_unref)> ParseUri(std::string_view uri)
+using Uri = std::unique_ptr<GUri, decltype(&g_uri_unref)>;
+using GString = std::unique_ptr<gchar, decltype(&g_free)>;
+constexpr auto UriFlags = static_cast<GUriFlags>(G_URI_FLAGS_ENCODED | G_URI_FLAGS_HAS_PASSWORD);
+
+template<typename Number>
+bool ReadPositiveDecimal(std::string_view text, Number& number)
 {
-	return {g_uri_parse(std::string(uri).c_str(), G_URI_FLAGS_ENCODED, nullptr), g_uri_unref};
+	const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+	return error == std::errc{} && end == text.data() + text.size() && number != 0;
+}
+
+std::string NormalizeUri(std::string_view uri)
+{
+	const auto scheme = uri.find("://");
+	if (scheme == std::string_view::npos)
+		return {};
+	const auto start = scheme + 3;
+	const auto authority = uri.substr(start, uri.find_first_of("/?#", start) - start);
+	const auto userInfo = authority.rfind('@');
+	const auto hostStart = userInfo == std::string_view::npos ? 0 : userInfo + 1;
+	const auto host = authority.substr(hostStart);
+	if (host.ends_with(':'))
+		return {};
+	if (host.starts_with('[') || std::ranges::count(host, ':') < 2)
+		return std::string(uri);
+
+	// The Recording Control test tool sends an unbracketed IPv6 address with a numeric zone and port.
+	const auto zone = host.find('%');
+	const auto port = host.rfind(':');
+	if (zone == std::string_view::npos || port <= zone)
+		return {};
+	unsigned int index = 0;
+	unsigned short portNumber = 0;
+	const std::string address(host.substr(0, zone));
+	in6_addr binary{};
+	if (inet_pton(AF_INET6, address.c_str(), &binary) != 1 || !IN6_IS_ADDR_LINKLOCAL(&binary) ||
+		!ReadPositiveDecimal(host.substr(zone + 1, port - zone - 1), index) ||
+		!ReadPositiveDecimal(host.substr(port + 1), portNumber))
+		return {};
+	return std::string(uri.substr(0, start + hostStart)) + "[" + address + "%25" + std::to_string(index) +
+		"]" + std::string(host.substr(port)) + std::string(uri.substr(start + authority.size()));
+}
+
+std::string_view ScopeZone(std::string_view host)
+{
+	const auto delimiter = host.find('%');
+	if (host.find(':') == std::string_view::npos || delimiter == std::string_view::npos)
+		return {};
+	return host.substr(delimiter + 1);
+}
+
+bool NumericZone(std::string_view zone)
+{
+	return std::ranges::all_of(zone, [](char c) { return g_ascii_isdigit(c); });
+}
+
+Uri ParseUri(std::string_view uri)
+{
+	if (uri.empty() || uri.size() > MaximumReceiverUriLength ||
+		std::ranges::any_of(uri, [](char value) { return g_ascii_isspace(value) || g_ascii_iscntrl(value); }))
+		return {nullptr, g_uri_unref};
+	const auto normalized = NormalizeUri(uri);
+	Uri parsed{g_uri_parse(normalized.c_str(), UriFlags, nullptr), g_uri_unref};
+	if (!parsed || !g_uri_get_host(parsed.get()) || !*g_uri_get_host(parsed.get()) ||
+		g_uri_get_fragment(parsed.get()) || g_uri_get_port(parsed.get()) == 0)
+		return {nullptr, g_uri_unref};
+	if (const auto zone = ScopeZone(g_uri_get_host(parsed.get())); !zone.empty())
+	{
+		unsigned int index = 0;
+		if (NumericZone(zone) ? !ReadPositiveDecimal(zone, index) :
+			!std::ranges::all_of(zone, [](char c) { return g_ascii_isalnum(c) || c == '_' || c == '.' || c == '-'; }))
+			return {nullptr, g_uri_unref};
+	}
+	return parsed;
+}
+
+bool RtspScheme(std::string_view scheme)
+{
+	return scheme == "rtsp" || scheme == "rtsps";
+}
+
+bool ValidTransportUri(GUri* uri, std::string_view transport)
+{
+	const std::string_view scheme = g_uri_get_scheme(uri);
+	return RtspScheme(scheme) || (transport == "HTTP" && (scheme == "http" || scheme == "https"));
+}
+
+std::string RenderUri(GUri* uri, const char* scheme, int port, const char* query)
+{
+	std::string host = g_uri_get_host(uri);
+	if (const auto zone = host.find('%'); host.find(':') != std::string::npos && zone != std::string::npos)
+		host.replace(zone, 1, "%25");
+	const GString rendered{g_uri_join(UriFlags, scheme, nullptr, host.c_str(), port, g_uri_get_path(uri), query, nullptr),
+		g_free};
+	return rendered ? rendered.get() : "";
+}
+
+bool LocalScopeExists(std::string_view host)
+{
+	const auto zone = ScopeZone(host);
+	if (zone.empty())
+		return true;
+	if (NumericZone(zone))
+	{
+		unsigned int index = 0;
+		char name[IF_NAMESIZE];
+		return ReadPositiveDecimal(zone, index) && if_indextoname(index, name);
+	}
+	return if_nametoindex(std::string(zone).c_str()) != 0;
+}
+
+std::optional<std::string> DecodeCredential(const char* value)
+{
+	const GString decoded{value ? g_uri_unescape_string(value, nullptr) : nullptr, g_free};
+	return decoded ? std::optional<std::string>{decoded.get()} : std::nullopt;
 }
 
 bool ValidMode(std::string_view mode)
@@ -52,7 +168,8 @@ Archive::ReceiverRecord::Configuration ReadConfiguration(ArgumentReader config)
 	if (!ValidMode(result.mode) || stream != "RTP-Unicast" ||
 		(result.transport != "UDP" && result.transport != "RTSP" && result.transport != "HTTP"))
 		BadConfiguration("Unsupported Receiver mode or transport");
-	if (ReceiverGstreamerUri(result.uri, result.transport).empty())
+	const auto uri = ParseUri(result.uri);
+	if (!uri || !ValidTransportUri(uri.get(), result.transport))
 		BadConfiguration("Invalid Receiver media URI");
 	return result;
 }
@@ -62,7 +179,7 @@ Tree ReceiverXml(const Archive::ReceiverRecord& receiver)
 	Tree item, config;
 	item.put("tt:Token", receiver.token);
 	config.put("tt:Mode", receiver.configuration.mode);
-	config.put("tt:MediaUri", receiver.configuration.uri);
+	config.put("tt:MediaUri", NormalizeUri(receiver.configuration.uri));
 	config.put("tt:StreamSetup.tt:Stream", "RTP-Unicast");
 	config.put("tt:StreamSetup.tt:Transport.tt:Protocol", receiver.configuration.transport);
 	item.put_child("tt:Configuration", config);
@@ -193,33 +310,25 @@ std::string ReceiverPublicUri(std::string_view uri)
 	if (!parsed)
 		return {};
 	// User information and opaque query parameters may contain credentials.
-	const auto safe = std::unique_ptr<gchar, decltype(&g_free)>(
-		g_uri_to_string_partial(parsed.get(), static_cast<GUriHideFlags>(G_URI_HIDE_USERINFO | G_URI_HIDE_QUERY)), g_free);
-	return safe ? safe.get() : "";
+	return RenderUri(parsed.get(), g_uri_get_scheme(parsed.get()), g_uri_get_port(parsed.get()), nullptr);
 }
 
-std::string ReceiverGstreamerUri(std::string_view uri, std::string_view transport)
+std::optional<ReceiverTarget> ResolveReceiverTarget(std::string_view uri, std::string_view transport)
 {
-	if (uri.empty() || uri.size() > MaximumReceiverUriLength ||
-		std::ranges::any_of(uri, [](char value) { return g_ascii_isspace(value) || g_ascii_iscntrl(value); }))
-		return {};
 	const auto parsed = ParseUri(uri);
-	if (!parsed || !g_uri_get_host(parsed.get()) || !*g_uri_get_host(parsed.get()) || g_uri_get_fragment(parsed.get()) ||
-		g_uri_get_port(parsed.get()) == 0)
-		return {};
-	const std::string_view scheme = g_uri_get_scheme(parsed.get());
-	const bool secure = scheme == "rtsps" || scheme == "https";
-	const bool rtsp = scheme == "rtsp" || scheme == "rtsps";
-	if (!rtsp && (transport != "HTTP" || (scheme != "http" && scheme != "https")))
-		return {};
-	if (transport != "HTTP")
-		return std::string(uri);
-	const auto port = g_uri_get_port(parsed.get());
-	const auto tunneled = std::unique_ptr<gchar, decltype(&g_free)>(
-		g_uri_join(G_URI_FLAGS_ENCODED, secure ? "rtspsh" : "rtsph", g_uri_get_userinfo(parsed.get()),
-			g_uri_get_host(parsed.get()), port < 0 ? (secure ? 443 : 80) : port, g_uri_get_path(parsed.get()),
-			g_uri_get_query(parsed.get()), nullptr), g_free);
-	return tunneled ? tunneled.get() : "";
+	if (!parsed || !ValidTransportUri(parsed.get(), transport) || !LocalScopeExists(g_uri_get_host(parsed.get())))
+		return std::nullopt;
+	auto scheme = g_uri_get_scheme(parsed.get());
+	auto port = g_uri_get_port(parsed.get());
+	if (transport == "HTTP")
+	{
+		const bool secure = std::string_view(scheme) == "rtsps" || std::string_view(scheme) == "https";
+		scheme = secure ? "rtspsh" : "rtsph";
+		if (port < 0)
+			port = secure ? 443 : 80;
+	}
+	return ReceiverTarget{RenderUri(parsed.get(), scheme, port, g_uri_get_query(parsed.get())),
+		DecodeCredential(g_uri_get_user(parsed.get())), DecodeCredential(g_uri_get_password(parsed.get()))};
 }
 
 pt::ptree ReceiverCapabilities()

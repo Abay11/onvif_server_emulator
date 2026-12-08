@@ -555,6 +555,11 @@ std::string ServerConfigs::RtspAddress() const
 	return std::format("rtsp://{}:{}/", advertised_ipv4_, port);
 }
 
+std::string ServerConfigs::LocalRtspAddress() const
+{
+	return std::format("rtsp://{}:{}/", ipv4_address_ == "0.0.0.0" ? "127.0.0.1" : ipv4_address_, rtsp_port_);
+}
+
 std::string ServerConfigs::PullPointAddress(unsigned short listen_port, bool use_http_port) const
 {
 	if (use_http_port)

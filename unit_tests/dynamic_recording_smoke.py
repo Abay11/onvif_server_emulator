@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
@@ -20,6 +22,8 @@ from recording_storage_smoke import (
     ROOT, SERVICE, TT, Soap, coverage, field, find_recordings, job_mode, page, recording_page,
     replay_uri, rtsp_clock, running, search, selectors, topic, values,
 )
+
+VIDEO_MAPPING = "<tt:Tracks><tt:SourceTag>Video</tt:SourceTag><tt:Destination>VIDEO001</tt:Destination></tt:Tracks>"
 
 
 def configuration(name, retention="PT15S"):
@@ -127,7 +131,17 @@ def source(kind, token, tracks=""):
 
 
 def job_state(soap, token):
-    return record(soap, "GetRecordingJobState", field("JobToken", token)).findtext(f".//{{{TT}}}State")
+    return job_details(soap, token).findtext(f"{{{TT}}}State")
+
+
+def job_details(soap, token):
+    details, = record(soap, "GetRecordingJobState", field("JobToken", token))
+    return details
+
+
+def track_states(details):
+    return {track.findtext(f"{{{TT}}}Destination"): track.findtext(f"{{{TT}}}State")
+            for track in details.findall(f"{{{TT}}}Sources/{{{TT}}}Tracks/{{{TT}}}Track")}
 
 
 def wait_for(read, expected):
@@ -212,6 +226,39 @@ def receiver_config(uri, protocol, mode="AutoConnect"):
             f"<tt:Protocol>{protocol}</tt:Protocol></tt:Transport></tt:StreamSetup></t:Configuration>")
 
 
+def video_coverage(soap, token, when):
+    return next((track for track in coverage(soap, token, when.isoformat()).iter(f"{{{TT}}}TrackAttributes")
+                 if values(track, "TrackToken") == ["VIDEO001"]), None)
+
+
+def wait_for_video(soap, token, when):
+    wait_for(lambda: video_coverage(soap, token, when) is not None, True)
+
+
+def check_default_receiver_priority(soap, advertised_port):
+    token = create(soap, "Default Receiver priority")
+    first, remote = create_job(soap, token, 1, "Idle", "<tt:AutoCreateReceiver>true</tt:AutoCreateReceiver>")
+    config = receiver(soap, "GetReceiver", field("ReceiverToken", remote))
+    assert values(config, "Mode") == ["AutoConnect"]
+    assert values(config, "MediaUri") == ["rtsp://127.0.0.1:8554/Live&HighStream"]
+    assert values(config, "Stream") == ["RTP-Unicast"] and values(config, "Protocol") == ["RTSP"]
+    assert urlsplit(replay_uri(soap, token)).port == advertised_port
+    job_mode(soap, first, "Active")
+    wait_for(lambda: job_state(soap, first) in ("Active", "PartiallyActive"), True)
+    wait_for_video(soap, token, datetime.now(timezone.utc))
+
+    second, _ = create_job(soap, token, 3, "Active", source("Receiver", remote))
+    wait_for(lambda: job_state(soap, second) in ("Active", "PartiallyActive"), True)
+    assert track_states(job_details(soap, second))["VIDEO001"] == "Active"
+    assert track_states(job_details(soap, first))["VIDEO001"] == "Idle"
+    wait_for_video(soap, token, datetime.now(timezone.utc))
+    record(soap, "DeleteRecordingJob", field("JobToken", second))
+    wait_for(lambda: track_states(job_details(soap, first)).get("VIDEO001"), "Active")
+    wait_for_video(soap, token, datetime.now(timezone.utc))
+    record(soap, "DeleteRecording", field("RecordingToken", token))
+    print(f"PASS 3-1-12 default Receiver ingests, preempts and resumes with advertised RTSP port {advertised_port}")
+
+
 def check_receiver_priority(soap, protocol):
     token = create(soap, f"Receiver {protocol}")
     first, remote = create_job(soap, token, 1, "Idle", "<tt:AutoCreateReceiver>true</tt:AutoCreateReceiver>")
@@ -235,6 +282,86 @@ def check_receiver_priority(soap, protocol):
     record(soap, "DeleteRecording", field("RecordingToken", token))
     find_recordings(soap, selected, fault="InvalidSource")
     print(f"PASS Receiver priority, reconfiguration, reconnect and cleanup via {protocol}")
+
+
+def check_receiver_lifecycle(soap):
+    def profile_uri(profile):
+        response = soap("GetStreamUri", field("Protocol", "RTSP") + field("ProfileToken", profile), service="media2")
+        uri, = values(response, "Uri")
+        assert urlsplit(uri).hostname == "127.0.0.1"
+        return uri
+
+    def current_video():
+        wait_for(lambda: job_state(soap, job), "Active")
+        when = datetime.now(timezone.utc)
+        wait_for_video(soap, token, when)
+        return when
+
+    def attributes(when):
+        track = video_coverage(soap, token, when)
+        assert track is not None, when
+        return tuple(values(track, name)[0] for name in ("Width", "Height", "Encoding"))
+
+    def assert_stopped(previous, expected):
+        when = datetime.now(timezone.utc)
+        before = attributes(previous)
+        time.sleep(2.1)  # Allow an erroneous open interval to publish coverage at this timestamp.
+        assert video_coverage(soap, token, when) is None
+        assert attributes(previous) == before == expected
+
+    initial_uri, replacement_uri = (profile_uri(profile) for profile in ("ProfileToken0", "ProfileToken1"))
+    assert initial_uri != replacement_uri
+    initial_attributes, replacement_attributes = ("1280", "720", "JPEG"), ("640", "480", "JPEG")
+    token = create(soap, "Receiver lifecycle")
+    created = receiver(soap, "CreateReceiver", receiver_config(initial_uri, "RTSP"))
+    remote, = values(created, "Token")
+    argument = field("ReceiverToken", remote)
+
+    def connection_state():
+        state, = values(receiver(soap, "GetReceiverState", argument), "State")
+        return state
+
+    job, _ = create_job(soap, token, 1, "Idle", source("Receiver", remote, VIDEO_MAPPING))
+    job_argument = field("JobToken", job)
+    assert job_state(soap, job) == "Idle" and connection_state() == "NotConnected"
+    job_mode(soap, job, "Active")
+    initial = current_video()
+    assert attributes(initial) == initial_attributes and connection_state() == "Connected"
+    print("PASS 2-1-20 Receiver-backed recording starts after media arrives")
+
+    job_mode(soap, job, "Idle")
+    wait_for(connection_state, "NotConnected")
+    assert job_state(soap, job) == "Idle"
+    assert_stopped(initial, initial_attributes)
+    print("PASS 2-1-22 Idle stops footage and releases AutoConnect demand")
+
+    job_mode(soap, job, "Active")
+    before_disable = current_video()
+    receiver(soap, "SetReceiverMode", argument + field("Mode", "NeverConnect"))
+    wait_for(connection_state, "NotConnected")
+    wait_for(lambda: job_state(soap, job), "Error")
+    assert "Active" not in track_states(job_details(soap, job)).values()
+    assert_stopped(before_disable, initial_attributes)
+    print("PASS 2-1-23 NeverConnect stops Receiver-backed footage")
+
+    receiver(soap, "SetReceiverMode", argument + field("Mode", "AutoConnect"))
+    before_switch = current_video()
+    receiver(soap, "ConfigureReceiver", argument + receiver_config(replacement_uri, "RTSP", "AlwaysConnect"))
+    after_switch = current_video()
+    assert attributes(before_switch) == initial_attributes
+    assert attributes(after_switch) == replacement_attributes
+    later = current_video()
+    assert attributes(later) == replacement_attributes and connection_state() == "Connected"
+    print("PASS 2-1-27 Receiver reconfiguration changes new footage and preserves earlier attributes")
+
+    record(soap, "DeleteRecordingJob", job_argument)
+    record(soap, "GetRecordingJobState", job_argument, fault="NoRecordingJob", status=400)
+    assert_stopped(later, replacement_attributes)
+    assert connection_state() == "Connected"
+    assert values(receiver(soap, "GetReceiver", argument), "MediaUri") == [replacement_uri]
+    receiver(soap, "DeleteReceiver", argument)
+    record(soap, "DeleteRecording", field("RecordingToken", token))
+    print("PASS 2-1-25 deleting a job stops footage and preserves the manual AlwaysConnect Receiver")
 
 
 @contextmanager
@@ -286,6 +413,18 @@ def check_receiver_loss(soap, binary, config, directory):
     print("PASS Receiver detects source shutdown, reconnects, and cleans up after cascading deletion")
 
 
+def job_state_payload(soap, message):
+    node, = message.findall(f".//{{{T}}}Message")
+    data, = node.findall(f"{{{T}}}Data")
+    item, = data.findall(f"{{{T}}}ElementItem")
+    assert item.get("Name") == "Information"
+    payload, = list(item)
+    type_name = f"{{{TT}}}RecordingJobStateInformation"
+    assert payload.tag == type_name
+    soap.service["recording"].maps.types[type_name].validate(payload)
+    return node, payload
+
+
 def check_events(soap, subscription):
     token = create(soap, "Events")
     recording = field("RecordingToken", token)
@@ -315,21 +454,187 @@ def check_events(soap, subscription):
     assert not matching("tns1:RecordingConfig/DeleteTrack", "TrackToken", "missing")
     states = matching("tns1:RecordingConfig/JobState", "RecordingJobToken", first)
     assert any(node.find(f".//{{{T}}}Message").get("PropertyOperation") == "Initialized" for node in states)
+    for state in states:
+        job_state_payload(soap, state)
     assert matching("tns1:Receiver/ChangeState", "ReceiverToken", remote)
     failures = matching("tns1:Receiver/ConnectionFailed", "ReceiverToken", remote)
     assert failures
     for message in failures:
         for value in message.findall(f".//{{{T}}}SimpleItem"):
             assert "example-password" not in value.get("Value") and "example-secret" not in value.get("Value")
-    receiver(soap, "DeleteReceiver", field("ReceiverToken", remote))
+    argument = field("ReceiverToken", remote)
+    zone = 2**31 - 1
+    assert zone not in {index for index, _ in socket.if_nameindex()}
+    unresolved = f"rtsp://fe80::1%{zone}:8555/source"
+    normalized = f"rtsp://[fe80::1%25{zone}]:8555/source"
+    receiver(soap, "ConfigureReceiver", argument + receiver_config(unresolved, "RTSP", "AlwaysConnect"))
+    assert values(receiver(soap, "GetReceiver", argument), "MediaUri") == [normalized]
+
+    def scoped_failure():
+        messages.extend(pull(subscription))
+        return any(item.get("Name") == "MediaUri" and item.get("Value") == normalized
+                   for message in matching("tns1:Receiver/ConnectionFailed", "ReceiverToken", remote)
+                   for item in message.findall(f".//{{{T}}}SimpleItem"))
+
+    wait_for(scoped_failure, True)
+    wait_for(lambda: values(receiver(soap, "GetReceiverState", argument), "State"), ["NotConnected"])
+    receiver(soap, "DeleteReceiver", argument)
     record(soap, "DeleteRecording", recording)
-    print("PASS PullPoint lifecycle, synchronization, failed mutation, and credential-safe Receiver events")
+    print("PASS PullPoint lifecycle, synchronization, failed mutation, credential-safe Receiver events and unresolved scope")
+
+
+def check_filtered_job_events(soap, endpoint):
+    token = create(soap, "Filtered job states")
+    profile = "ProfileToken0"
+    first, _ = create_job(soap, token, 1, "Idle", source("Profile", profile, VIDEO_MAPPING))
+    control, _ = create_job(soap, token, 0, "Idle", source("Profile", profile, VIDEO_MAPPING))
+    name = "tns1:RecordingConfig/JobState"
+    response = event_call(endpoint, "CreatePullPointSubscription")
+    subscription = response.findtext(f".//{{{A}}}Address")
+
+    def received():
+        results = []
+        for message in pull(subscription):
+            if message.findtext(f"{{{W}}}Topic") != name:
+                continue
+            node, payload = job_state_payload(soap, message)
+            job_item, = node.findall(f"{{{T}}}Source/{{{T}}}SimpleItem")
+            state_item, = node.findall(f"{{{T}}}Data/{{{T}}}SimpleItem")
+            assert job_item.get("Name") == "RecordingJobToken" and state_item.get("Name") == "State"
+            job = job_item.get("Value")
+            state = state_item.get("Value")
+            assert payload.findtext(f"{{{T}}}RecordingToken") == token
+            assert payload.findtext(f"{{{T}}}State") == state
+            origin, = payload.findall(f"{{{T}}}Sources")
+            reference, = origin.findall(f"{{{T}}}SourceToken")
+            assert reference.get("Type") == f"{TT}/Profile" and reference.findtext(f"{{{T}}}Token") == profile
+            assert origin.findtext(f"{{{T}}}State") == state
+            track, = origin.findall(f"{{{T}}}Tracks/{{{T}}}Track")
+            assert [track.findtext(f"{{{T}}}{field}") for field in ("SourceTag", "Destination", "State")] == [
+                "Video", "VIDEO001", state]
+            assert track.find(f"{{{T}}}Error") is None
+            results.append((job, node.get("PropertyOperation"), state))
+        return results
+
+    def expect(*entries):
+        seen = []
+        end = time.monotonic() + 8
+        while not all(entry in seen for entry in entries) and time.monotonic() < end:
+            seen.extend(received())
+        assert sorted(seen) == sorted(entries), (seen, entries)
+
+    try:
+        snapshot = ((first, "Initialized", "Idle"), (control, "Initialized", "Idle"))
+        expect(*snapshot)
+        event_call(subscription, "SetSynchronizationPoint")
+        expect(*snapshot)
+        print("PASS 2-1-28 filtered JobState initialization and synchronization")
+
+        job_mode(soap, first, "Active")
+        expect((first, "Changed", "Active"))
+        job_mode(soap, first, "Idle")
+        expect((first, "Changed", "Idle"))
+        print("PASS 2-1-29 filtered JobState start and Idle transitions")
+
+        job_mode(soap, first, "Active")
+        expect((first, "Changed", "Active"))
+        record(soap, "DeleteRecordingJob", field("JobToken", first))
+        expect((first, "Deleted", "Active"))
+        event_call(subscription, "SetSynchronizationPoint")
+        expect((control, "Initialized", "Idle"))
+        assert received() == []
+        print("PASS 2-1-30 JobState deletion carries the last state and disappears from synchronization")
+    finally:
+        event_call(subscription, "Unsubscribe")
+    record(soap, "DeleteRecording", field("RecordingToken", token))
+
+
+@contextmanager
+def link_local_rtsp_source(interface):
+    import gi
+
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstRtspServer", "1.0")
+    from gi.repository import GLib, Gst, GstRtspServer
+
+    index = socket.if_nametoindex(interface)
+    addresses = []
+    for line in Path("/proc/net/if_inet6").read_text().splitlines():
+        address, device_index, _, scope, flags, _ = line.split()
+        if int(device_index, 16) == index and int(scope, 16) == 0x20 and not int(flags, 16) & 0x48:
+            addresses.append(ipaddress.IPv6Address(int(address, 16)))
+    assert addresses, f"No usable link-local IPv6 address on {interface}"
+    address = str(addresses[0])
+
+    Gst.init(None)
+    server = GstRtspServer.RTSPServer(address="::", service="0")
+    factory = GstRtspServer.RTSPMediaFactory()
+    factory.set_launch("( videotestsrc is-live=true ! video/x-raw,format=I420,width=320,height=240,framerate=15/1 "
+                       "! jpegenc ! rtpjpegpay name=pay0 pt=96 )")
+    server.get_mount_points().add_factory("/source", factory)
+    listener = server.attach(None)
+    assert listener, "Could not bind the IPv6 RTSP producer"
+    loop = GLib.MainLoop()
+    worker = threading.Thread(target=loop.run, daemon=True)
+    worker.start()
+    try:
+        port = server.get_bound_port()
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as connection:
+            connection.settimeout(2)
+            connection.connect((address, port, 0, index))
+        yield f"rtsp://{address}%{index}:{port}/source", f"rtsp://[{address}%25{index}]:{port}/source"
+    finally:
+        GLib.source_remove(listener)
+        loop.quit()
+        worker.join(timeout=5)
+
+
+def check_link_local_receiver(soap, endpoint, interface):
+    with link_local_rtsp_source(interface) as (uri, normalized):
+        token = create(soap, "Link-local IPv6 Receiver")
+        job, remote = create_job(soap, token, 1, "Idle", "<tt:AutoCreateReceiver>true</tt:AutoCreateReceiver>")
+        argument = field("ReceiverToken", remote)
+        response = event_call(endpoint, "CreatePullPointSubscription")
+        subscription = response.findtext(f".//{{{A}}}Address")
+
+        def active_job_event():
+            for message in pull(subscription):
+                if message.findtext(f"{{{W}}}Topic") != "tns1:RecordingConfig/JobState":
+                    continue
+                node, payload = job_state_payload(soap, message)
+                items = {item.get("Name"): item.get("Value") for item in node.findall(f".//{{{T}}}SimpleItem")}
+                if items.get("RecordingJobToken") != job or items.get("State") not in ("Active", "PartiallyActive"):
+                    continue
+                assert node.get("PropertyOperation") == "Changed"
+                assert payload.findtext(f"{{{T}}}State") == items["State"]
+                assert payload.findtext(f"{{{T}}}RecordingToken") == token
+                assert payload.findtext(f"{{{T}}}Sources/{{{T}}}SourceToken/{{{T}}}Token") == remote
+                assert track_states(payload)["VIDEO001"] == "Active"
+                return True
+            return False
+
+        try:
+            receiver(soap, "ConfigureReceiver", argument + receiver_config(uri, "RTSP", "AlwaysConnect"))
+            assert values(receiver(soap, "GetReceiver", argument), "MediaUri") == [normalized]
+            job_mode(soap, job, "Active")
+            wait_for(lambda: job_state(soap, job) in ("Active", "PartiallyActive"), True)
+            assert values(receiver(soap, "GetReceiverState", argument), "State") == ["Connected"]
+            when = datetime.now(timezone.utc)
+            wait_for_video(soap, token, when)
+            track = video_coverage(soap, token, when)
+            assert [values(track, name) for name in ("Width", "Height", "Encoding")] == [["320"], ["240"], ["JPEG"]]
+            wait_for(active_job_event, True)
+        finally:
+            event_call(subscription, "Unsubscribe")
+            record(soap, "DeleteRecording", field("RecordingToken", token))
+    print(f"PASS 2-1-20 link-local IPv6 ingest, searchable footage and JobState notification on {interface}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--contract", type=Path, required=True)
+    parser.add_argument("--ipv6-interface", help="Run the link-local scenario on this Linux interface")
     args = parser.parse_args()
     soap = Soap(args.contract)
     with tempfile.TemporaryDirectory(prefix="osrv-dynamic-recording-") as directory:
@@ -340,6 +645,10 @@ def main():
         settings = json.loads(common.read_text())
         settings["authentication"] = "none"
         common.write_text(json.dumps(settings))
+        event_config = config / "event.config"
+        event_settings = json.loads(event_config.read_text())
+        event_settings["PullPoint"]["Timeout"] = "1"
+        event_config.write_text(json.dumps(event_settings))
         with running(args.binary, config, path / "server.log"):
             check_capabilities(soap)
             check_recording(soap)
@@ -355,15 +664,33 @@ def main():
                 description = next(node for node in properties.iter() if node.tag.rsplit("}", 1)[-1] == name)
                 assert any(item.get("Name") == field_name and item.get("Type") == field_type
                            for item in description.findall(f".//{{{T}}}SimpleItemDescription"))
+                if name == "JobState":
+                    data, = description.findall(f".//{{{T}}}Data")
+                    state, = data.findall(f"{{{T}}}SimpleItemDescription")
+                    info, = data.findall(f"{{{T}}}ElementItemDescription")
+                    assert state.attrib == {"Name": "State", "Type": "xsd:string"}
+                    assert info.attrib == {"Name": "Information", "Type": "tt:RecordingJobStateInformation"}
             subscribed = event_call(endpoint, "CreatePullPointSubscription")
             subscription = subscribed.findtext(f".//{{{A}}}Address")
             try:
                 check_events(soap, subscription)
             finally:
                 event_call(subscription, "Unsubscribe")
+            check_filtered_job_events(soap, endpoint)
             for transport in ("UDP", "RTSP", "HTTP"):
                 check_receiver_priority(soap, transport)
+            check_receiver_lifecycle(soap)
+            if args.ipv6_interface:
+                check_link_local_receiver(soap, endpoint, args.ipv6_interface)
+            else:
+                print("SKIP link-local IPv6 ingest (pass --ipv6-interface)")
             check_receiver_loss(soap, args.binary, config, path)
+            check_default_receiver_priority(soap, 8554)
+
+        settings["advertised"]["rtsp_port"] = 18554
+        common.write_text(json.dumps(settings))
+        with running(args.binary, config, path / "advertised-override.log"):
+            check_default_receiver_priority(soap, 18554)
 
 
 if __name__ == "__main__":

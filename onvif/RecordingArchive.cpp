@@ -688,7 +688,7 @@ std::shared_ptr<const RecordingArchive::Source> RecordingArchive::FindSource(con
 	return profile == state.profiles.end() ? nullptr : profile->second;
 }
 
-void RecordingArchive::ValidateJob(State& state, JobRecord& job, bool receiverEnabled)
+void RecordingArchive::ValidateJob(State& state, JobRecord& job, const std::optional<std::string>& defaultReceiverUri)
 {
 	const auto& recording = RequireRecording(state, job.recording);
 	if (job.sources.empty() || job.priority > static_cast<unsigned>(std::numeric_limits<int>::max()))
@@ -698,18 +698,19 @@ void RecordingArchive::ValidateJob(State& state, JobRecord& job, bool receiverEn
 	{
 		if (source.autoCreate && source.token.empty())
 		{
-			if (!receiverEnabled)
+			if (!defaultReceiverUri)
 				throw Fault(Error::BadConfiguration, "Receiver support is disabled");
 			if (state.receivers.size() >= ReceiverCapacity)
 				throw Fault(Error::MaxReceivers, "All Receiver slots are in use");
 			source.kind = JobSource::Kind::Receiver;
 			source.token = Token();
-			state.receivers.emplace(source.token, ReceiverRecord{source.token, {}, true, 1});
+			state.receivers.emplace(source.token,
+				ReceiverRecord{source.token, {"AutoConnect", *defaultReceiverUri, "RTSP"}, true, 1});
 		}
 		source.autoCreate = false;
 		if (source.kind == JobSource::Kind::Receiver)
 		{
-			if (!receiverEnabled || !state.receivers.contains(source.token))
+			if (!defaultReceiverUri || !state.receivers.contains(source.token))
 				throw Fault(Error::BadConfiguration, "Unknown or disabled Receiver source");
 			source.implicit = source.tracks.empty();
 		}
@@ -886,7 +887,8 @@ void RecordingArchive::SetProfiles(std::vector<Source> sources)
 		state_.profiles = std::move(candidate.profiles);
 }
 
-RecordingArchive::JobRecord RecordingArchive::CreateJob(JobRecord job, bool receiverEnabled)
+RecordingArchive::JobRecord RecordingArchive::CreateJob(JobRecord job,
+													   const std::optional<std::string>& defaultReceiverUri)
 {
 	std::lock_guard lock(mutex_);
 	const auto steady = monotonic_();
@@ -895,7 +897,7 @@ RecordingArchive::JobRecord RecordingArchive::CreateJob(JobRecord job, bool rece
 	auto& recording = RequireRecording(candidate, job.recording);
 	if (CountJobs(candidate, job.recording) >= JobsPerRecording)
 		throw Fault(Error::MaxJobs, "All job slots for this recording are in use");
-	ValidateJob(candidate, job, receiverEnabled);
+	ValidateJob(candidate, job, defaultReceiverUri);
 	job.token = Token();
 	job.modeHistory.clear();
 	job.activation = 0;
@@ -910,7 +912,7 @@ RecordingArchive::JobRecord RecordingArchive::CreateJob(JobRecord job, bool rece
 }
 
 RecordingArchive::JobRecord RecordingArchive::SetJobConfiguration(std::string_view token, JobRecord job,
-																 bool receiverEnabled)
+																 const std::optional<std::string>& defaultReceiverUri)
 {
 	std::lock_guard lock(mutex_);
 	const auto steady = monotonic_();
@@ -919,7 +921,7 @@ RecordingArchive::JobRecord RecordingArchive::SetJobConfiguration(std::string_vi
 	auto& current = RequireJob(candidate, token);
 	if (current.recording != job.recording)
 		throw Fault(Error::BadConfiguration, "The target recording cannot be changed");
-	ValidateJob(candidate, job, receiverEnabled);
+	ValidateJob(candidate, job, defaultReceiverUri);
 	job.token = current.token;
 	job.activation = current.activation;
 	job.modeHistory = current.modeHistory;
