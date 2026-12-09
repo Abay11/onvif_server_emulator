@@ -329,14 +329,16 @@ If `false`, the response is generated from the event settings.
 
 The `PullPoint` section contains the following settings:
 
-- `IgnoreClientsTimeout`: currently ignored by the implementation. The server
-  always uses the configured `Timeout` instead of the client's `PullMessages`
-  timeout.
-- `Timeout`: sets the server-side `PullMessages` wait timeout in seconds.
 - `UseHttpServerPort`: `true` shares the main HTTP listener; `false` creates a
   separate listener on `PullPoint.Port`.
 - `Port`: sets the separate listener's port when `UseHttpServerPort` is `false`.
   The default is `5550`.
+
+Each `PullMessages` request sets its own maximum wait with `Timeout`. The
+server accepts fixed durations from `PT0S` through `PT60S`, including
+fractional seconds. It returns queued notifications immediately. Legacy
+`PullPoint.Timeout` and `IgnoreClientsTimeout` are accepted for configuration
+compatibility. See [PullPoint behavior](docs/EVENT_DELIVERY.md#pullpoint-behavior).
 
 ### RTSP over HTTP/HTTPS
 

@@ -104,7 +104,7 @@ struct Fixture
 		auto result = promise.get_future();
 		source->Invoke([&]() {
 			point->PullMessages([&](const auto&, auto&& messages, const auto&) { promise.set_value(std::move(messages)); },
-													nullptr, 0, limit);
+													nullptr, std::chrono::nanoseconds::zero(), limit);
 		});
 		return result.get();
 	}
@@ -540,7 +540,7 @@ BOOST_FIXTURE_TEST_CASE(filtered_pull_waits_for_matching_traffic_after_renewal, 
 	source->Invoke([&]() {
 		point->Renew([] {});
 		point->PullMessages([&](const auto&, auto&& messages, const auto&) { promise.set_value(std::move(messages)); },
-				nullptr, 2, 1);
+				nullptr, std::chrono::seconds(2), 1);
 	});
 	auto excluded = Message("excluded");
 	excluded.topic = "tns1:RecordingConfig/CreateRecording";
@@ -552,6 +552,36 @@ BOOST_FIXTURE_TEST_CASE(filtered_pull_waits_for_matching_traffic_after_renewal, 
 	BOOST_REQUIRE_EQUAL(received.size(), 1);
 	BOOST_TEST(received.front().data_value == "matching");
 	BOOST_TEST(Pull(point).empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(fractional_pull_times_out_and_zero_polls_preserve_backlog, Fixture)
+{
+	using namespace std::chrono;
+	NotificationsManager manager(logger, {}, source);
+	auto point = manager.CreatePullPoint();
+	BOOST_REQUIRE_EQUAL(Pull(point, 1).size(), 1);
+	auto completed = std::make_shared<std::promise<std::pair<steady_clock::time_point, bool>>>();
+	auto result = completed->get_future();
+	const auto start = steady_clock::now();
+	source->Invoke([&]() {
+		point->PullMessages([completed](const auto&, auto&& messages, const auto&) {
+			completed->set_value({steady_clock::now(), messages.empty()});
+		}, nullptr, milliseconds(180));
+	});
+	BOOST_REQUIRE(result.wait_for(seconds(2)) == std::future_status::ready);
+	const auto [deadline, empty] = result.get();
+	BOOST_TEST(empty);
+	BOOST_CHECK(deadline - start >= milliseconds(180));
+
+	Emit(Message("first"));
+	Emit(Message("second"));
+	auto first = Pull(point, 1);
+	auto second = Pull(point, 1);
+	BOOST_REQUIRE_EQUAL(first.size(), 1);
+	BOOST_REQUIRE_EQUAL(second.size(), 1);
+	BOOST_TEST(first.front().data_value == "first");
+	BOOST_TEST(second.front().data_value == "second");
+	BOOST_TEST(Pull(point, 1).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

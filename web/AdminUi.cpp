@@ -4,6 +4,7 @@
 #include "../HttpServer.h"
 #include "../include/onvif_services/service_configs.h"
 #include "../onvif_services/IOnvifService.h"
+#include "../onvif_services/event_service.h"
 #include "../utility/AnalyticsRules.h"
 #include "../utility/ApplicationReboot.h"
 #include "../utility/MediaProfilesManager.h"
@@ -247,7 +248,7 @@ Tree Settings(IOnvifServer& server)
 	settings.put("events.pullpoint_endpoint",
 							 cfg->PullPointAddress(events->get<unsigned short>("PullPoint.Port", 5550),
 																		 events->get<bool>("PullPoint.UseHttpServerPort", true)));
-	settings.put("events.pullpoint_timeout_seconds", events->get<unsigned>("PullPoint.Timeout", 60));
+	settings.put("events.pullpoint_timeout_seconds", event::MaxPullMessagesTimeout.count());
 	settings.put("media.metadata_enabled", cfg->rtsp_metadata_enabled_);
 	settings.put("media.file_streaming_enabled", !cfg->rtsp_streaming_file_.empty());
 	settings.put("simulation.network_delay_ms", cfg->network_delay_simulation_);

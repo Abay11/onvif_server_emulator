@@ -420,8 +420,9 @@ transient events. Queue overflow records loss and permits property resynchroniza
 See [Shared Event Delivery](EVENT_DELIVERY.md) for ownership, queue limits,
 contract references, validation and the fixed subscription-lease simulation.
 
-PullMessages responds when an event is available or the timer expires. It uses
-`PullPoint.Timeout` from configuration and ignores the client's Timeout value.
+PullMessages responds when an event is available or the request's Timeout
+expires. The Event dispatcher validates fixed durations through 60 seconds
+before the Event worker starts the monotonic wait and extends the lease for it.
 `PullPoint.UseHttpServerPort=true` uses the main HTTP server; `false` creates a
 separate listener on `PullPoint.Port` (default: `5550`).
 

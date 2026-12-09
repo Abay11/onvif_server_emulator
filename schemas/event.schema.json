@@ -47,9 +47,12 @@
       "properties": {
         "IgnoreClientsTimeout": {
           "$ref": "types.schema.json#/$defs/boolean",
-          "description": "Currently ignored; configured Timeout is always used."
+          "deprecated": true,
+          "description": "Legacy setting accepted for configuration compatibility. Each PullMessages request controls its own wait."
         },
         "Timeout": {
+          "deprecated": true,
+          "description": "Legacy fixed wait in seconds, accepted for configuration compatibility. Each PullMessages request controls its own wait.",
           "oneOf": [
             {
               "type": "integer",
@@ -70,7 +73,6 @@
         }
       },
       "required": [
-        "Timeout",
         "UseHttpServerPort",
         "Port"
       ],

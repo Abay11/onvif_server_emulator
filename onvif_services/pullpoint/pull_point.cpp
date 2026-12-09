@@ -64,36 +64,43 @@ std::string PullPoint::GetLastRenew() const
 std::string PullPoint::GetTerminationTime() const
 {
 	return source_->Invoke([this]() {
-		return utility::datetime::posix_datetime_to_utc(current_time_ + boost::posix_time::seconds(lease_.count()));
+		const auto lease = std::chrono::ceil<std::chrono::microseconds>(lease_);
+		return utility::datetime::posix_datetime_to_utc(current_time_ + boost::posix_time::microseconds(lease.count()));
 	});
 }
 
 void PullPoint::PullMessages(pull_messages_handler_t handler, std::shared_ptr<HttpServer::Response> response,
-														 int timeout, std::size_t limit)
+														 std::chrono::nanoseconds timeout, std::size_t limit)
 {
 	if (closed_)
 		throw std::runtime_error("Subscription is closed");
 	if (handler_)
 		throw SubscriptionFault("wsnt:UnableToGetMessagesFault", "A PullMessages request is already pending");
-	if (timeout < 0 || !limit)
+	if (timeout < std::chrono::nanoseconds::zero() || !limit)
 		throw std::invalid_argument("PullMessages timeout and message limit are invalid");
 	handler_ = std::move(handler);
 	response_ = std::move(response);
-	message_limit_ = limit;
+	message_limit_ = std::min(limit, EventQueueLimits{}.messages);
 	auto weak = weak_from_this();
-	subscription_->AsyncWait(source_->GetIoContext(), [weak]() {
-		if (auto self = weak.lock())
-			self->Respond();
-	});
-	wait_timer_.expires_after(std::chrono::seconds(timeout));
-	wait_timer_.async_wait([weak](const boost::system::error_code& error) {
+	const auto generation = ++pull_generation_;
+	WaitForNotifications();
+	wait_timer_.expires_after(std::chrono::ceil<boost::asio::steady_timer::duration>(timeout));
+	wait_timer_.async_wait([weak, generation](const boost::system::error_code& error) {
 		if (!error)
-			if (auto self = weak.lock())
-				self->Respond();
+			if (auto self = weak.lock(); self && self->pull_generation_ == generation)
+				self->Respond(true);
 	});
 }
 
-void PullPoint::Respond()
+void PullPoint::WaitForNotifications()
+{
+	subscription_->AsyncWait(source_->GetIoContext(), [weak = weak_from_this()]() {
+		if (auto self = weak.lock())
+			self->Respond();
+	});
+}
+
+void PullPoint::Respond(bool timed_out)
 {
 	if (!handler_)
 		return;
@@ -102,6 +109,11 @@ void PullPoint::Respond()
 	auto batch = subscription_->Take(message_limit_);
 	if (batch.dropped)
 		logger_.Warn("PullPoint queue lost " + std::to_string(batch.dropped) + " notifications: " + reference_);
+	if (batch.messages.empty() && !timed_out && !closed_)
+	{
+		WaitForNotifications();
+		return;
+	}
 	std::deque<NotificationMessage> messages;
 	for (const auto& message : batch.messages)
 		messages.push_back(*message);
@@ -118,14 +130,16 @@ void PullPoint::SetSynchronizationPoint()
 	source_->Synchronize(subscription_);
 }
 
-void PullPoint::Renew(std::function<void()> expired, std::chrono::seconds lease)
+void PullPoint::Renew(std::function<void()> expired, std::chrono::nanoseconds lease)
 {
 	lease_ = lease;
 	current_time_ = boost::posix_time::microsec_clock::universal_time();
-	expiry_timer_.expires_after(lease);
-	expiry_timer_.async_wait([expired = std::move(expired)](const boost::system::error_code& error) {
+	expiry_timer_.expires_after(std::chrono::ceil<boost::asio::steady_timer::duration>(lease));
+	expiry_timer_.async_wait([weak = weak_from_this(), expired = std::move(expired)](const boost::system::error_code& error) {
 		if (!error)
-			expired();
+			if (auto self = weak.lock(); self && !self->closed_ &&
+					self->expiry_timer_.expiry() <= boost::asio::steady_timer::clock_type::now())
+				expired();
 	});
 }
 
@@ -165,10 +179,10 @@ std::shared_ptr<PullPoint> NotificationsManager::Find(const std::string& referen
 	return *found;
 }
 
-void NotificationsManager::RenewLease(const std::shared_ptr<PullPoint>& point, int pending_timeout)
+void NotificationsManager::RenewLease(const std::shared_ptr<PullPoint>& point, std::chrono::nanoseconds pending_timeout)
 {
 	point->Renew([this, reference = point->GetSubscriptionReference()]() { Unsubscribe(reference); },
-							 std::chrono::seconds(60) + std::chrono::seconds(std::max(0, pending_timeout)));
+							 std::chrono::seconds(60) + pending_timeout);
 }
 
 std::shared_ptr<PullPoint> NotificationsManager::CreatePullPoint(TopicPredicate predicate)
@@ -183,13 +197,13 @@ std::shared_ptr<PullPoint> NotificationsManager::CreatePullPoint(TopicPredicate 
 }
 
 void NotificationsManager::PullMessages(std::shared_ptr<HttpServer::Response> response, const std::string& reference,
-																				const std::string& message_id, int timeout, int limit)
+																				const std::string& message_id, std::chrono::nanoseconds timeout,
+																				int limit)
 {
 	source_->Invoke([this, response, reference, message_id, timeout, limit]() {
 		auto point = Find(reference);
 		if (limit <= 0)
 			throw std::invalid_argument("MessageLimit must be positive");
-		RenewLease(point, timeout);
 		point->PullMessages(
 				[this, message_id](const std::string& reference, std::deque<NotificationMessage>&& events,
 													 std::shared_ptr<HttpServer::Response> response) {
@@ -205,6 +219,7 @@ void NotificationsManager::PullMessages(std::shared_ptr<HttpServer::Response> re
 					do_pullmessages_response(reference, message_id, std::move(events), std::move(response));
 				},
 				response, timeout, static_cast<std::size_t>(limit));
+		RenewLease(point, timeout);
 	});
 }
 

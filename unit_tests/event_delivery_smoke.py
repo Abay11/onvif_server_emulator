@@ -43,8 +43,8 @@ def call(url, operation, body="", expected=200, *, parse=ET.fromstring):
         connection.close()
 
 
-def pull(url, limit=1024):
-    root = call(url, "PullMessages", f"<e:Timeout>PT1S</e:Timeout><e:MessageLimit>{limit}</e:MessageLimit>")
+def pull(url, limit=1024, timeout="PT1S"):
+    root = call(url, "PullMessages", f"<e:Timeout>{timeout}</e:Timeout><e:MessageLimit>{limit}</e:MessageLimit>")
     return root.findall(f".//{{{W}}}NotificationMessage")
 
 
@@ -127,7 +127,8 @@ def main():
         seen = [set(), set()]
         for _ in range(4):
             for index, url in enumerate(subscriptions):
-                for message in pull(url):
+                # Default generators can take 30 seconds to publish a change.
+                for message in pull(url, timeout="PT35S"):
                     if message.find(f".//{{{T}}}Message").get("PropertyOperation") != "Initialized":
                         seen[index].add(ET.tostring(message))
             if seen[0] & seen[1]:
@@ -141,7 +142,7 @@ def main():
         unknown = call(first, "Renew", expected=500)
         assert unknown.find(".//{http://docs.oasis-open.org/wsrf/r-2}ResourceUnknownFault") is not None
         call(second, "Renew")
-        assert pull(second), "Second subscription stopped when the first unsubscribed"
+        assert pull(second, timeout="PT35S"), "Second subscription stopped when the first unsubscribed"
         print("PASS two unique PullPoints, initial state, MessageLimit, identical live events, "
               "synchronization, independent unsubscribe and ResourceUnknown fault")
     finally:

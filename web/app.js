@@ -17,7 +17,7 @@
     rtsp_endpoint: "RTSP endpoint", rtp_port_min: "First RTP port", rtp_port_max: "Last RTCP port",
     http_port_forwarding: "HTTP forwarding simulation", rtsp_port_forwarding: "RTSP forwarding simulation",
     enabled: "Enabled", interface_ipv4: "Multicast interface", multicast_endpoint: "Multicast endpoint",
-    pullpoint_endpoint: "PullPoint base URL", pullpoint_timeout_seconds: "PullPoint timeout (seconds)",
+    pullpoint_endpoint: "PullPoint base URL", pullpoint_timeout_seconds: "Maximum PullPoint wait (seconds)",
     metadata_enabled: "Metadata transport", file_streaming_enabled: "File streaming",
     network_delay_ms: "Network delay (milliseconds)",
     Manufacturer: "Manufacturer", Model: "Model",

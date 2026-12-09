@@ -68,11 +68,21 @@ property snapshot and embedded image notifications.
   Lookup compares complete paths, so `s1` cannot match `s10` or an appended path.
 - Creation queues Initialized states. Synchronization appends fresh property
   states without clearing transient events already waiting for delivery.
+- Each PullMessages request supplies its own maximum wait. The server accepts
+  fixed durations through `PT60S`, including fractional seconds. `PT0S`
+  polls the queue immediately. A matching notification completes the wait early.
+  An empty response reports the current UTC time and the renewed termination time.
 - PullMessages respects MessageLimit and leaves remaining messages queued.
+  The batch can contain up to 256 notifications, subject to the queue's byte
+  limit. A positive MessageLimit above this capacity succeeds. A fixed duration
+  above 60 seconds returns `PullMessagesFaultResponse` with both supported limits.
+  Missing, malformed, and negative durations return a SOAP Sender fault. Durations
+  with nonzero years or calendar months also return a Sender fault because the
+  emulator measures elapsed time and has no calendar reference for the wait.
   A second blocking request for one subscription receives an
   `wsnt:UnableToGetMessagesFault` instead of replacing the first request.
 - Each subscription has its own renewable 60-second lease. A pending pull keeps
-  its subscription alive through the configured wait plus another 60 seconds;
+  its subscription alive through the requested wait plus another 60 seconds;
   delivery renews the lease. Unsubscribe or expiration cancels that subscription's
   timers and readiness wait. A pending HTTP pull receives ResourceUnknownFault
   when its subscription closes. Invalid/removed references also receive this
@@ -105,9 +115,10 @@ so clients can choose their own prefixes.
 - Generated and configured-file `GetEventProperties` responses advertise
   Concrete and ConcreteSet and a single empty message-content filter URI.
 
-The simulation uses the configured `PullPoint.Timeout` in place of the requested
-timeout. It uses a fixed lease for subscription creation and renewal. Message
-content filters and ChangedOnly are unsupported. Media/Media2 metadata
+The schema continues to accept the deprecated `PullPoint.Timeout` and
+`IgnoreClientsTimeout` settings so existing configurations can be loaded.
+Subscription creation and explicit renewal use a fixed lease. Message content
+filters and ChangedOnly are unsupported. Media/Media2 metadata
 configuration controls RTSP filters independently.
 [Media/Media2 metadata filters](RTSP_METADATA.md#supported-settings-and-filters)
 
@@ -124,12 +135,14 @@ the RTSP adapter captures those bindings before preparing its media instance.
 XML escaping and structured ElementItem trees are preserved. An unset legacy
 data_name no longer produces an unnamed SimpleItem.
 
-PullPoint topic selection and discovery use ONVIF Core 26.06 §§9.6.3 and 9.7.
+PullMessages timing and limits use ONVIF Core 26.06 §9.1.2 and the pinned
+Events WSDL. Topic selection and discovery use Core §§9.6.3 and 9.7.
 Core §9.9 specifies the Events fault action and HTTP status. The
 Events WSDL and its WS-BaseNotification, WS-Topics and WS-BaseFaults imports
 define the SOAP operation and fault details. The June 2026 validation cache
 pins the definitions used by the Recording Control event smoke test.
 [Core 26.06](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf),
+[Pinned Events WSDL](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/events/wsdl/event.wsdl),
 [Metadata validation cache](../experiments/rtsp_metadata/README.md#pinned-contract),
 [June 2026 cache](NVR_PROTOCOL.md),
 [WS-Topics 1.3](https://docs.oasis-open.org/wsn/wsn-ws_topics-1.3-spec-os.htm),

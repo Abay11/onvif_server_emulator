@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include "../onvif_services/event_service.h"
 #include "../onvif_services/pullpoint/pull_point.h"
 #include "../utility/DateTime.hpp"
 #include "../utility/XmlParser.h"
@@ -113,6 +114,23 @@ BOOST_AUTO_TEST_CASE(compare_subscription_references_func)
 
 	BOOST_TEST(true == compare_subscription_references(full_ref, test_subscription_ref));
 	BOOST_TEST(false == compare_subscription_references(full_ref, test_subscription_ref2));
+}
+
+BOOST_AUTO_TEST_CASE(parse_pullmessages_timeout)
+{
+	using namespace osrv::event;
+	using namespace std::chrono;
+	for (const auto* duration : {"PT0S", "P0D", "P0Y0M", "PT0.000S"})
+		BOOST_CHECK(ParsePullMessagesTimeout(duration) == nanoseconds::zero());
+	BOOST_CHECK(ParsePullMessagesTimeout(" \tPT0.5S\r\n") == milliseconds(500));
+	BOOST_CHECK(ParsePullMessagesTimeout("PT0.00000000001S") == nanoseconds(1));
+	for (const auto* duration : {"PT60S", "PT1M", "P0Y0M0DT0H1M0.00000000000S", "PT59.9999999999S"})
+		BOOST_CHECK(ParsePullMessagesTimeout(duration) == MaxPullMessagesTimeout);
+	for (const auto* duration : {"", "P", "PT", "P0DT", "-PT1S", "-PT0S", "P1Y", "P1M", "P1W",
+			"PT1.0M", "P0.5D", "PT1.S", "PT.5S", "PT 1S", "PT1S1M", "PT1S2S", "PT1Sx", "PT999999999999999999999X"})
+		BOOST_CHECK_THROW(ParsePullMessagesTimeout(duration), std::invalid_argument);
+	for (const auto* duration : {"PT60.00000000001S", "PT1M1S", "P1D", "PT999999999999999999999S"})
+		BOOST_CHECK_THROW(ParsePullMessagesTimeout(duration), std::out_of_range);
 }
 
 BOOST_AUTO_TEST_CASE(serialize_notification_messages_func0)

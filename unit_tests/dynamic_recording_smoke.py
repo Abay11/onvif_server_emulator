@@ -444,11 +444,16 @@ def event_message(notification, name):
     return message
 
 
-def event_messages(soap, address, limit=1):
-    envelope = event_call(address, "PullMessages", f"<e:Timeout>PT1S</e:Timeout><e:MessageLimit>{limit}</e:MessageLimit>",
+def event_messages(soap, address, limit=1, timeout="PT1S"):
+    envelope = event_call(address, "PullMessages",
+                          f"<e:Timeout>{timeout}</e:Timeout><e:MessageLimit>{limit}</e:MessageLimit>",
                           parse=etree.fromstring)
     response, = envelope.find(f"{{{S}}}Body")
     soap.service["event"].validate(etree.tostring(response))
+    current, termination = (response.findtext(f"{{{E}}}{name}") for name in ("CurrentTime", "TerminationTime"))
+    assert current.endswith("Z") and termination.endswith("Z"), (current, termination)
+    lease = (datetime.fromisoformat(termination) - datetime.fromisoformat(current)).total_seconds()
+    assert 59 <= lease <= 60, lease
     messages = response.findall(f"{{{W}}}NotificationMessage")
     assert len(messages) <= limit
     return messages
@@ -579,6 +584,90 @@ def job_state_payload(soap, message):
     assert payload.tag == type_name
     soap.service["recording"].maps.types[type_name].validate(payload)
     return node, payload
+
+
+def check_pull_timeout_contract(soap, subscription):
+    limit = "<e:MessageLimit>1</e:MessageLimit>"
+    oversized_timeout = "<e:Timeout>PT60.00000000001S</e:Timeout>"
+    for timeout in ("", "<e:Timeout></e:Timeout>", "<Timeout>PT1S</Timeout>",
+                    "<e:Timeout>PT1S</e:Timeout><e:Timeout>PT2S</e:Timeout>",
+                    "<e:Timeout>PT<e:Part/>1S</e:Timeout>", "<e:Timeout>-PT1S</e:Timeout>",
+                    "<e:Timeout>P1M</e:Timeout>", "<e:Timeout>malformed</e:Timeout>",
+                    oversized_timeout):
+        event_call(subscription, "SetSynchronizationPoint")
+        envelope = event_call(subscription, "PullMessages", timeout + limit, expected=400, parse=etree.fromstring)
+        soap.fault.assertValid(envelope)
+        fault, = envelope.find(f"{{{S}}}Body")
+        assert fault.findtext(f"{{{S}}}Code/{{{S}}}Value") == "s:Sender"
+        detail = fault.find(f"{{{S}}}Detail")
+        if timeout == oversized_timeout:
+            typed, = detail
+            assert typed.tag == f"{{{E}}}PullMessagesFaultResponse"
+            soap.service["event"].validate(etree.tostring(typed))
+            assert [(node.tag, node.text) for node in typed] == [
+                (f"{{{E}}}MaxTimeout", "PT60S"), (f"{{{E}}}MaxMessageLimit", "256")]
+            assert envelope.findtext(f"{{{S}}}Header/{{{A}}}Action") == (
+                f"{E}/PullPointSubscription/PullMessages/Fault/PullMessagesFaultResponse")
+        else:
+            assert detail is None
+        start = time.monotonic()
+        assert event_messages(soap, subscription, limit=1024, timeout="PT1M" if detail is not None else "PT0S")
+        assert time.monotonic() - start < 2, "Queued notifications should return immediately"
+    print("PASS invalid and over-limit PullMessages faults preserve queued events and allow oversized batches")
+
+
+def check_a62_job_state_polls(soap, endpoint):
+    recording = create(soap, "A.62 JobState polling")
+    profile = "ProfileToken0"
+    audio = "<tt:Tracks><tt:SourceTag>Audio</tt:SourceTag><tt:Destination>AUDIO001</tt:Destination></tt:Tracks>"
+    job, _ = create_job(soap, recording, 1, "Idle", source("Profile", profile, VIDEO_MAPPING + audio))
+    competitor, _ = create_job(soap, recording, 2, "Idle", source("Profile", profile, VIDEO_MAPPING))
+    with subscribed(endpoint, "JobState") as subscription:
+        check_pull_timeout_contract(soap, subscription)
+        for action_job, mode, state, expected_tracks in (
+                (job, "Active", "Active", {"VIDEO001": "Active", "AUDIO001": "Active"}),
+                (competitor, "Active", "PartiallyActive", {"VIDEO001": "Idle", "AUDIO001": "Active"}),
+                (job, "Idle", "Idle", {"VIDEO001": "Idle", "AUDIO001": "Idle"})):
+            event_call(subscription, "SetSynchronizationPoint")
+            start = datetime.now(timezone.utc)
+            job_mode(soap, action_job, mode)
+            end = datetime.now(timezone.utc)
+            older = 0
+            for _ in range(10):
+                message, = event_messages(soap, subscription, timeout="PT20S")
+                node = event_message(message, "JobState")
+                stamp = node.get("UtcTime")
+                assert stamp.endswith("Z"), stamp
+                stamp = datetime.fromisoformat(stamp)
+                if stamp < start:
+                    older += 1
+                if source_items(node) != {"RecordingJobToken": job} or node.get("PropertyOperation") != "Changed":
+                    continue
+                state_item, = node.findall(f"{{{T}}}Data/{{{T}}}SimpleItem")
+                assert state_item.attrib == {"Name": "State", "Value": state}
+                assert older and start <= stamp <= end, (older, stamp, start, end)
+                _, payload = job_state_payload(soap, message)
+                assert payload.findtext(f"{{{TT}}}RecordingToken") == recording
+                assert payload.findtext(f"{{{TT}}}State") == state
+                origin, = payload.findall(f"{{{TT}}}Sources")
+                reference, = origin.findall(f"{{{TT}}}SourceToken")
+                assert reference.get("Type") == f"{TT}/Profile" and reference.findtext(f"{{{TT}}}Token") == profile
+                assert origin.findtext(f"{{{TT}}}State") == state
+                assert track_states(payload) == expected_tracks
+                break
+            else:
+                raise AssertionError(f"Missing JobState transition to {state}")
+        event_messages(soap, subscription, limit=256, timeout="PT0S")
+        start = time.monotonic()
+        assert not event_messages(soap, subscription, timeout="PT0.5S")
+        elapsed = time.monotonic() - start
+        assert 0.49 <= elapsed < 1.5, elapsed
+        start = time.monotonic()
+        assert not event_messages(soap, subscription, timeout="PT20S")
+        elapsed = time.monotonic() - start
+        assert 19.9 <= elapsed < 21.5, elapsed
+    record(soap, "DeleteRecording", field("RecordingToken", recording))
+    print(f"PASS A.62 single-message polls deliver Active, PartiallyActive and Idle; empty PT20S took {elapsed:.2f}s")
 
 
 def check_events(soap, subscription):
@@ -836,7 +925,7 @@ def main():
         common.write_text(json.dumps(settings))
         event_config = config / "event.config"
         event_settings = json.loads(event_config.read_text())
-        event_settings["PullPoint"]["Timeout"] = "1"
+        event_settings["PullPoint"].update(Timeout="22", IgnoreClientsTimeout=True)
         event_config.write_text(json.dumps(event_settings))
         with running(args.binary, config, path / "server.log"):
             check_capabilities(soap)
@@ -871,6 +960,7 @@ def main():
             finally:
                 event_call(subscription, "Unsubscribe")
             check_filtered_job_events(soap, endpoint, config / "recording_archive.json")
+            check_a62_job_state_polls(soap, endpoint)
             for transport in ("UDP", "RTSP", "HTTP"):
                 check_receiver_priority(soap, transport)
             check_receiver_lifecycle(soap)

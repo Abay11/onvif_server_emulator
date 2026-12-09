@@ -23,6 +23,8 @@
 
 #include <boost/algorithm/string/trim.hpp>
 
+#include <array>
+#include <charconv>
 #include <map>
 #include <set>
 #include <vector>
@@ -55,6 +57,80 @@ namespace osrv
 {
 namespace event
 {
+std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration)
+{
+	constexpr auto whitespace = " \t\r\n";
+	const auto first = duration.find_first_not_of(whitespace);
+	const std::invalid_argument invalid("Timeout must be a non-negative fixed XML Schema duration");
+	if (first == std::string_view::npos || duration[first] != 'P')
+		throw invalid;
+	duration = duration.substr(first + 1, duration.find_last_not_of(whitespace) - first);
+	if (duration.empty())
+		throw invalid;
+
+	constexpr unsigned maxSeconds = MaxPullMessagesTimeout.count();
+	constexpr std::array<unsigned, 6> secondsPerUnit{0, 0, 86400, 3600, 60, 1};
+	unsigned seconds = 0;
+	unsigned nanoseconds = 0;
+	bool calendar = false;
+	bool time = false;
+	std::size_t nextUnit = 0;
+	while (!duration.empty())
+	{
+		if (!time && duration.starts_with('T'))
+		{
+			duration.remove_prefix(1);
+			time = true;
+			nextUnit = 3;
+		}
+		const auto integerEnd = duration.find_first_not_of("0123456789");
+		if (integerEnd == 0 || integerEnd == std::string_view::npos)
+			throw invalid;
+		unsigned count = 0;
+		// Saturate without losing the distinction between malformed and over-limit durations.
+		for (char digit : duration.substr(0, integerEnd))
+			count = std::min(maxSeconds + 1, count * 10 + (digit - '0'));
+		duration.remove_prefix(integerEnd);
+
+		if (duration.starts_with('.'))
+		{
+			duration.remove_prefix(1);
+			const auto fractionEnd = duration.find_first_not_of("0123456789");
+			if (!time || fractionEnd == 0 || fractionEnd == std::string_view::npos || duration[fractionEnd] != 'S')
+				throw invalid;
+			const auto fraction = duration.substr(0, fractionEnd);
+			unsigned place = 100000000;
+			for (char digit : fraction.substr(0, 9))
+			{
+				nanoseconds += (digit - '0') * place;
+				place /= 10;
+			}
+			// A positive remainder rounds up to the next tick, including sub-nanosecond waits.
+			if (fraction.find_first_not_of('0', 9) != std::string_view::npos)
+				++nanoseconds;
+			duration.remove_prefix(fractionEnd);
+		}
+
+		const std::string_view units = time ? "HMS" : "YMD";
+		const auto unit = units.find(duration.front());
+		if (unit == std::string_view::npos)
+			throw invalid;
+		const auto index = unit + (time ? 3 : 0);
+		if (index < nextUnit)
+			throw invalid;
+		nextUnit = index + 1;
+		duration.remove_prefix(1);
+		calendar |= secondsPerUnit[index] == 0 && count != 0;
+		seconds = std::min(maxSeconds + 1, seconds + count * secondsPerUnit[index]);
+	}
+
+	if (calendar)
+		throw invalid;
+	if (seconds > maxSeconds || (seconds == maxSeconds && nanoseconds))
+		throw std::out_of_range("Timeout exceeds the supported maximum");
+	return std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanoseconds);
+}
+
 static std::vector<utility::http::HandlerSP> handlers;
 static std::vector<EventTopicDescription> additional_event_topics;
 
@@ -85,7 +161,7 @@ std::pair<std::string, std::string> ElementName(const std::string& name, const N
 }
 
 template <typename Tree>
-Tree* FindElement(Tree& parent, const char* uri, const char* local, Namespaces& scope)
+Tree* FindElement(Tree& parent, const char* uri, const char* local, Namespaces& scope, bool filter_request = true)
 {
 	Tree* found = nullptr;
 	auto inherited = scope;
@@ -96,7 +172,11 @@ Tree* FindElement(Tree& parent, const char* uri, const char* local, Namespaces& 
 		if (ElementName(name, child_scope) != std::pair<std::string, std::string>{uri, local})
 			continue;
 		if (found)
+		{
+			if (!filter_request)
+				throw std::invalid_argument(std::string("Duplicate ") + local);
 			throw SubscriptionFault("wsnt:InvalidFilterFault", std::string("Duplicate ") + local, {{uri, local}});
+		}
 		found = &node;
 		scope = std::move(child_scope);
 	}
@@ -258,6 +338,63 @@ struct CreatePullPointSubscriptionHandler : public utility::http::RequestHandler
 	}
 };
 
+namespace
+{
+void WritePullMessagesFault(HttpServer::Response& response, const char* reason, bool over_limit)
+{
+	auto envelope = utility::soap::getEnvelopeTree(XML_NAMESPACES);
+	envelope.put("s:Header.wsa:Action", over_limit
+			? "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessages/Fault/PullMessagesFaultResponse"
+			: "http://www.w3.org/2005/08/addressing/soap/fault");
+	envelope.put("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
+	envelope.put("s:Body.s:Fault.s:Code.s:Value", "s:Sender");
+	envelope.put("s:Body.s:Fault.s:Reason.s:Text", reason);
+	envelope.put("s:Body.s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
+	if (over_limit)
+	{
+		auto& detail = envelope.put_child("s:Body.s:Fault.s:Detail.tet:PullMessagesFaultResponse", {});
+		detail.put("tet:MaxTimeout", "PT" + std::to_string(MaxPullMessagesTimeout.count()) + "S");
+		detail.put("tet:MaxMessageLimit", EventQueueLimits{}.messages);
+	}
+	pt::ptree root;
+	root.add_child("s:Envelope", envelope);
+	std::ostringstream xml;
+	pt::write_xml(xml, root);
+	response.write(SimpleWeb::StatusCode::client_error_bad_request, xml.str(),
+			{{"Content-Type", "application/soap+xml; charset=utf-8"}});
+}
+
+std::pair<std::chrono::nanoseconds, int> ParsePullMessagesRequest(const pt::ptree& request)
+{
+	Namespaces scope;
+	auto envelope = FindElement(request, SoapNamespace, "Envelope", scope, false);
+	auto body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope, false) : nullptr;
+	auto pull = body ? FindElement(*body, EventsNamespace, "PullMessages", scope, false) : nullptr;
+	if (!pull)
+		throw std::invalid_argument("Expected PullMessages in the SOAP body");
+	auto field = [&](const char* name) {
+		auto field_scope = scope;
+		auto node = FindElement(*pull, EventsNamespace, name, field_scope, false);
+		if (!node || std::any_of(node->begin(), node->end(), [](const auto& child) {
+					return child.first != "<xmlattr>";
+				}))
+			throw std::invalid_argument(std::string("PullMessages requires a simple ") + name);
+		return node->data();
+	};
+	const auto timeout = ParsePullMessagesTimeout(field("Timeout"));
+	auto limit = field("MessageLimit");
+	boost::trim(limit);
+	std::string_view digits(limit);
+	if (digits.starts_with('+'))
+		digits.remove_prefix(1);
+	int messageLimit = 0;
+	const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), messageLimit);
+	if (error != std::errc{} || end != digits.data() + digits.size() || messageLimit <= 0)
+		throw std::invalid_argument("MessageLimit must be a positive xs:int");
+	return {timeout, messageLimit};
+}
+} // namespace
+
 // PullPoint port entrance handler
 void HandlePullPointRequest(std::shared_ptr<HttpServer::Response> response,
 																 std::shared_ptr<HttpServer::Request> request)
@@ -281,14 +418,19 @@ void HandlePullPointRequest(std::shared_ptr<HttpServer::Response> response,
 
 	if (header_action == ACTION_PULLMESSAGES)
 	{
-		auto timeout = exns::find_hierarchy("Envelope.Body.PullMessages.Timeout", request_tree);
-		auto messages_limit = std::stoi((exns::find_hierarchy("Envelope.Body.PullMessages.MessageLimit", request_tree)));
-
-		// NOTE: current implementation reads a timeout from the configuration and ignores a value in the request
-		notifications_manager->PullMessages(response, header_to, header_message_id,
-																				EVENT_CONFIGS_TREE.get<int>("PullPoint.Timeout"), messages_limit);
-
-		// If there was no error, a response will be send asynchronously
+		try
+		{
+			const auto [timeout, limit] = ParsePullMessagesRequest(request_tree);
+			notifications_manager->PullMessages(response, header_to, header_message_id, timeout, limit);
+		}
+		catch (const std::invalid_argument& error)
+		{
+			WritePullMessagesFault(*response, error.what(), false);
+		}
+		catch (const std::out_of_range& error)
+		{
+			WritePullMessagesFault(*response, error.what(), true);
+		}
 	}
 	else if (header_action == ACTION_RENEWREQUEST)
 	{

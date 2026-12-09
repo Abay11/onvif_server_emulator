@@ -6,9 +6,11 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/property_tree/ptree_fwd.hpp>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,6 +25,9 @@ namespace event
 {
 class IEventGenerator;
 class EventSource;
+
+inline constexpr std::chrono::seconds MaxPullMessagesTimeout{60};
+std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration);
 
 // Factories run before the notification loop starts. Generators retain their own dependencies.
 using EventGeneratorFactory = std::function<std::shared_ptr<IEventGenerator>(const boost::property_tree::ptree&,

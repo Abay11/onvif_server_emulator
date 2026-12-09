@@ -635,8 +635,8 @@ one LineCounting rule, then replaces one Motion Region rule with a Field Detecto
 It checks SOAP faults, Media/Media2, PullPoint motion/crossing and zone occupancy
 events, aggregated counts and a scheduled reset, and deletes its rules.
 It needs four free rule slots. In the disposable `event.config`, set the enabled
-generators' `EventGenerationTimeout` to 1 and `PullPoint.Timeout` to 2 so events
-and pull responses arrive within the script's receive windows. Optional response capture supports
+generators' `EventGenerationTimeout` to 1 so notifications arrive within the
+script's request-controlled receive windows. Optional response capture supports
 external schema validation without adding a runtime XML library dependency.
 
 The Line Detector suite additionally checks defaults and reload, option filtering,
