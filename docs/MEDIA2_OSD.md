@@ -17,8 +17,8 @@ with its [common schema](https://github.com/onvif/specs/blob/68ee1b540a40f848c95
 
 - Each source configuration supports eight OSDs total, up to six of each text
   subtype and up to two images when a local asset catalog is available.
-- Text subtypes are `Plain`, `Date`, `Time`, and `DateAndTime`. Date/time
-  comes from UTC wall-clock time. `yyyy-MM-dd`, `MM/dd/yyyy`, and `dd/MM/yyyy`
+- Text subtypes are `Plain`, `Date`, `Time`, and `DateAndTime`. Date and time
+  come from the emulator's local wall clock. `yyyy-MM-dd`, `MM/dd/yyyy`, and `dd/MM/yyyy`
   select the date field order and separators. `HH:mm:ss` selects 24-hour time.
   `hh:mm:ss tt` selects 12-hour time with an AM/PM suffix.
 - Supported font sizes are 8 to 96 pixels. Foreground and background use the
@@ -36,6 +36,11 @@ for unsupported settings or a failed save.
 
 Administrators can manage the same overlays and options under **NVR Channels →
 Live video OSD** in the [administration WebUI](WEB_UI.md#live-video-osd).
+The emulator uses its process's `TZ` setting or the system zone visible in
+WSL or inside its container. The selected zone supplies the applicable UTC
+offset and daylight saving rules.
+The [Docker launch examples](../README.md#run-a-locally-built-docker-image)
+pass the Docker host's zone to the process.
 
 ## Emulator text extensions
 

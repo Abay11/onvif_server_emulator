@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ctime>
 #include <sstream>
 
 #include <boost/date_time/posix_time/posix_time.hpp>
@@ -8,6 +9,15 @@ namespace utility
 {
 	namespace datetime
 	{
+		inline std::string FormatLocalTime(std::time_t instant, const char* format)
+		{
+			std::tm local{};
+			char text[48]{};
+			if (!localtime_r(&instant, &local) || !std::strftime(text, sizeof(text), format, &local))
+				return {};
+			return text;
+		}
+
 		inline std::string posix_datetime_to_utc(boost::posix_time::ptime tm)
 		{
 			std::stringstream ss;

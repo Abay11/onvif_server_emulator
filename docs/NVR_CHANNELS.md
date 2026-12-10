@@ -352,6 +352,13 @@ extension carries the synthesized archive UTC time. In this mode, any RTCP
 Sender Reports carry zero RTP and NTP timestamps. Gap and termination flags,
 reverse playback, and frame-type selection are outside the simulation.
 
+Each replay video frame shows the archived date and time carried by that
+frame's `0xABAC` RTP extension. The built-in label uses `yyyy-MM-dd HH:mm:ss`
+in the emulator process's local time zone, including the offset in effect on
+the recorded date. The first frame after a seek shows the selected archive
+point. RTSP clock ranges and the NTP timestamp on the wire use UTC. Replay's
+label is independent of the live OSD settings in Media2 and WebUI.
+
 To reposition during forward synthetic archive replay, send an aggregate PLAY
 on the existing RTSP session with the desired UTC range. For example, start
 playback at 00:00:00 UTC with `Rate-Control: no`. After receiving footage past

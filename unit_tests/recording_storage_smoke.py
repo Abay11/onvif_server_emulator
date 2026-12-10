@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,16 +20,19 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 from lxml import etree
 
 from config_validation_smoke import request as admin_request, wait
 from https_smoke import SOAP, request, values
+from jpeg_video_smoke import crop, decode, jpeg_frames, read_timestamp
 from network_smoke import Rtsp, jpeg_payload_type, jpeg_rtp, udp_pair
 from rtsp_forward_audio_smoke import configure
 from rtsp_metadata_smoke import Receiver
 
 ROOT = Path(__file__).resolve().parents[1]
+REPLAY_ZONE = ZoneInfo("America/New_York")
 SERVICE = {
     "device": "http://www.onvif.org/ver10/device/wsdl",
     "event": "http://www.onvif.org/ver10/events/wsdl",
@@ -774,6 +778,22 @@ def check_replay_start(packet, extension, play_sequence, selected, info):
     return stamp
 
 
+def check_replay_labels(frames):
+    for frame, payload, sequence in frames:
+        first_sequence = int.from_bytes(frame[0][2:4], "big")
+        for index, packet in enumerate(frame):
+            assert int.from_bytes(packet[2:4], "big") == (first_sequence + index) % 65536
+            assert packet[4:8] == frame[0][4:8], "RTP packets belong to different frames"
+        _, extension = jpeg_rtp(frame[0], payload)
+        stamp = replay_timestamp(extension, sequence)
+        whole_second = int.from_bytes(extension[4:8], "big") - 2208988800
+        (width, _), pixels = decode(frame, payload, full=True)
+        size = (660, 54)
+        actual = read_timestamp(crop(pixels, width, 0, 8, size), size)
+        expected = datetime.fromtimestamp(whole_second, REPLAY_ZONE).strftime("%Y-%m-%d%H:%M:%S")
+        assert actual == expected, (actual, expected, stamp)
+
+
 def check_immediate_udp(soap, recording, *, rate_control=True):
     uri = replay_uri(soap, recording, "UDP")
     address = urlsplit(uri)
@@ -803,12 +823,22 @@ def check_immediate_udp(soap, recording, *, rate_control=True):
                 assert extension[:2] == b"\xab\xac", extension
                 return packet, fragment, extension
 
+            def frame_from(first):
+                def packets():
+                    yield first
+                    while True:
+                        yield receive()[0]
+                frame = next(jpeg_frames(packets(), payload, (1280, 720)))
+                assert frame[0] is first, "First replay JPEG was incomplete"
+                return frame
+
             info = replay_play(client, uri, session, utc(0), rate_control=rate_control)
             assert set(info) == {track}
             old_sequence = client.sequence
             packet, fragment, extension = receive()
             assert fragment == 0
             initial = check_replay_start(packet, extension, old_sequence, utc(0), info[track])
+            frames = [(frame_from(packet), payload, old_sequence)]
             started = time.monotonic()
             deadline = started + 10
             while time.monotonic() < deadline:
@@ -831,12 +861,14 @@ def check_immediate_udp(soap, recording, *, rate_control=True):
                 replay_timestamp(extension, old_sequence)
             assert fragment == 0
             start = check_replay_start(packet, extension, client.sequence, utc(5), info[track])
+            frames.append((frame_from(packet), payload, client.sequence))
             while True:
                 assert time.monotonic() < deadline, "UDP replay did not continue after the switch"
                 packet, fragment, extension = receive()
                 stamp = replay_timestamp(extension, client.sequence)
                 if fragment == 0 and stamp > start + 0.15:
                     assert not extension[12] & 0x20
+                    frames.append((frame_from(packet), payload, client.sequence))
                     break
             response, _ = client.request("TEARDOWN", uri, f"Session: {session}\r\n")
             assert int(rtsp_header(response, "CSeq")) == client.sequence
@@ -845,6 +877,7 @@ def check_immediate_udp(soap, recording, *, rate_control=True):
     finally:
         for receiver in receivers:
             receiver.close()
+    check_replay_labels(frames)
     mode = "default pacing" if rate_control else "Rate-Control: no"
     print(f"PASS same-session immediate PLAY on the original video-only UDP transport with {mode}")
 
@@ -928,14 +961,16 @@ class InterleavedReplay:
         return replay_play(self.client, self.uri, self.session, start, stop, immediate=immediate,
                            rate_control=self.rate_control, expected=expected, on_interleaved=self.queue_interleaved)
 
-    def play(self, start, stop=None, *, selected=None, immediate=False):
+    def play(self, start, stop=None, *, selected=None, immediate=False, label_frames=None):
         info = self.request_play(start, stop, immediate=immediate)
         assert set(info) == {track for track, _, _ in self.tracks.values()}
         self.rtp_info = info
         previous, self.sequence = self.sequence, self.client.sequence
         first = {}
+        frame = []
+        following = []
         deadline = time.monotonic() + 4
-        while len(first) < len(self.tracks):
+        while len(first) < len(self.tracks) or (frame and not frame[-1][1] & 128):
             assert time.monotonic() < deadline, "Missing replacement RTP track"
             channel, packet, extension = self.read(deadline)
             if channel not in first and previous is not None and extension[13] == previous & 255:
@@ -943,12 +978,36 @@ class InterleavedReplay:
             if channel in first:
                 replay_timestamp(extension, self.sequence)
                 assert not extension[12] & 0x20, extension
+                if frame and not frame[-1][1] & 128 and self.tracks[channel][1] == b"video":
+                    frame.append(packet)
+                elif label_frames is not None:
+                    following.append((channel, packet))
                 continue
             track, kind, payload = self.tracks[channel]
             if kind == b"video":
                 assert jpeg_rtp(packet, payload, (1280, 720))[0] == 0
+                if label_frames is not None:
+                    frame.append(packet)
             first[channel] = check_replay_start(packet, extension, self.sequence, selected or start, info[track])
+        if label_frames is not None:
+            payload, = [payload for _, kind, payload in self.tracks.values() if kind == b"video"]
+            label_frames.append((frame, payload, self.sequence))
+            # Keep other tracks' packets read while completing the first JPEG.
+            self.pending.extendleft(reversed(following))
         return first
+
+    def video_frame(self, at_or_after=0):
+        deadline = time.monotonic() + 4
+        video, = [channel for channel, (_, kind, _) in self.tracks.items() if kind == b"video"]
+        payload = self.tracks[video][2]
+
+        def packets():
+            while True:
+                channel, packet, extension = self.read(deadline)
+                if channel == video and replay_timestamp(extension, self.sequence) >= at_or_after:
+                    yield packet
+
+        return next(jpeg_frames(packets(), payload, (1280, 720))), payload, self.sequence
 
     def teardown(self):
         self.client.socket.settimeout(4)
@@ -968,13 +1027,17 @@ def interleaved_replay(uri, *, rate_control=True):
 
 def check_immediate_tcp(soap, recording):
     uri = replay_uri(soap, recording)
+    frames = []
     with interleaved_replay(uri) as primary, interleaved_replay(uri) as independent:
         assert primary.session != independent.session
-        primary.play(utc(0))
+        primary.play("2020-01-01T00:00:00.900000Z", label_frames=frames)
+        frames.append(primary.video_frame(datetime.fromisoformat(utc(1)).timestamp()))
         independent.client.sequence += 256 + 20
-        start = independent.play(utc(2))
-        primary.play(utc(5), immediate=True)
-        primary.play(utc(5), immediate=True)
+        start = independent.play(utc(2), label_frames=frames)
+        primary.play(utc(5), immediate=True, label_frames=frames)
+        primary.play(utc(5), immediate=True, label_frames=frames)
+        primary.play(utc(1), immediate=True, label_frames=frames)
+        frames.append(independent.video_frame())
         deadline = time.monotonic() + 4
         continued = set()
         while len(continued) < len(independent.tracks):
@@ -987,13 +1050,15 @@ def check_immediate_tcp(soap, recording):
                 continued.add(channel)
         primary.teardown()
         independent.teardown()
+    check_replay_labels(frames)
     print("PASS interleaved Video, Audio, and Metadata switch, repeated range, and independent session")
 
 
 def check_immediate_ranges(soap, recording):
     uri = replay_uri(soap, recording)
+    frames = []
     with interleaved_replay(uri) as replay:
-        initial = replay.play(utc(1))
+        initial = replay.play(utc(1), label_frames=frames)
         replay.request_play(utc(11), utc(14), immediate=True, expected=457)
         replay.pending.clear()  # Observe packets sent after the error reply.
         continued = set()
@@ -1007,7 +1072,8 @@ def check_immediate_ranges(soap, recording):
                 continued.add(channel)
 
         # The request starts in a gap. The next fragment spans 15–25 seconds.
-        latest = replay.play(utc(12), utc(17), selected=utc(15), immediate=True)
+        frames.append(replay.video_frame())
+        latest = replay.play(utc(12), utc(17), selected=utc(15), immediate=True, label_frames=frames)
         end = datetime.fromisoformat(utc(17)).timestamp()
         deadline = time.monotonic() + 3.5
         try:
@@ -1021,13 +1087,15 @@ def check_immediate_ranges(soap, recording):
         video, = [channel for channel, (_, kind, _) in replay.tracks.items() if kind == b"video"]
         assert end - 0.15 <= latest[video] <= end, latest
         replay.teardown()
+    check_replay_labels(frames)
     print("PASS immediate 457 preserves replay, and bounded gap switch stops at the requested end")
 
 
 def check_unpaced_tcp(soap, recording):
     uri = replay_uri(soap, recording)
+    frames = []
     with interleaved_replay(uri, rate_control=False) as replay:
-        initial = replay.play(utc(1))
+        initial = replay.play(utc(1), label_frames=frames)
         replay.request_play(utc(11), utc(14), immediate=True, expected=457)
         replay.pending.clear()
         deadline = time.monotonic() + 4
@@ -1040,7 +1108,7 @@ def check_unpaced_tcp(soap, recording):
                 break
 
         started = time.monotonic()
-        initial = replay.play(utc(5), immediate=True)
+        initial = replay.play(utc(5), immediate=True, label_frames=frames)
         deadline = started + 4
         sampled = set()
         while sampled != replay.tracks.keys():
@@ -1061,6 +1129,32 @@ def check_unpaced_tcp(soap, recording):
         replay.teardown()
         print(f"PASS unpaced interleaved seek, per-track RTP clocks, and 457 continuity "
               f"({replay.sender_reports} RTCP Sender Reports checked)")
+    check_replay_labels(frames)
+
+
+def check_replay_label_without_live_osds(soap, recording):
+    from media2_osd_smoke import delete_osd, osds
+
+    start = "2020-07-01T00:00:00Z"
+    admin({"action": "fill", "channels": [{"channel": "Channel0", "profile": "ProfileToken0"}],
+           "start": start, "end": "2020-07-01T00:00:15Z", "template": {"kind": "continuous"}})
+    uri = replay_uri(soap, recording)
+    frames = []
+    with interleaved_replay(uri) as opened:
+        opened.play(start, label_frames=frames)
+        overlays = osds()
+        assert overlays
+        for overlay in overlays:
+            delete_osd(overlay.get("token"))
+        assert not osds()
+        frames.append(opened.video_frame(datetime.fromisoformat(start).timestamp() + 2))
+        opened.play(start, immediate=True, label_frames=frames)
+        opened.teardown()
+    with interleaved_replay(uri) as fresh:
+        fresh.play(start, label_frames=frames)
+        fresh.teardown()
+    check_replay_labels(frames)
+    print("PASS replay frame labels use historical local time and survive removal of live OSDs")
 
 
 def check_replay(soap, first, other):
@@ -1084,7 +1178,9 @@ def check_replay(soap, first, other):
 @contextmanager
 def running(binary, config, log):
     with log.open("w+") as output:
-        process = subprocess.Popen([str(binary.resolve()), str(config)], stdout=output, stderr=subprocess.STDOUT)
+        environment = {**os.environ, "TZ": REPLAY_ZONE.key}
+        process = subprocess.Popen([str(binary.resolve()), str(config)], stdout=output, stderr=subprocess.STDOUT,
+                                   env=environment)
         try:
             wait(process)
             yield
@@ -1385,6 +1481,7 @@ def main(args):
             if args.search_only:
                 return
             check_replay(soap, first, other)
+            check_replay_label_without_live_osds(soap, first)
             fill(1)
             before = jobs()
             job_mode(soap, before["Channel0"]["job"], "Active")

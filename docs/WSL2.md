@@ -87,6 +87,9 @@ docker compose -f docker/compose.mirrored.yaml down
 ```
 
 Alternatively use the [local Docker build and run commands](../BUILD.md#building-docker).
+Compose passes the WSL distribution's system time zone to the emulator for
+live and replay video timestamps. Export `TZ=Europe/Moscow` before starting
+Compose to use that zone explicitly.
 
 ## 4. Configure the firewall
 
@@ -211,6 +214,8 @@ For file streaming, mount media separately:
 
 ```bash
 docker run --rm --init --network host \
+  --mount type=bind,src=/etc/localtime,dst=/run/onvif-localtime,readonly \
+  -e TZ=:/run/onvif-localtime \
   -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
   -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
   -v "$(pwd)/server_configs:/app/server_configs" \

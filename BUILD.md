@@ -171,6 +171,8 @@ For full network operation on native Linux, select the LAN IPv4 and interface:
 
 ```bash
 docker run --rm --init --network host \
+    --mount type=bind,src=/etc/localtime,dst=/run/onvif-localtime,readonly \
+    -e TZ=:/run/onvif-localtime \
     -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
     -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
     osrv-image:latest
@@ -185,6 +187,8 @@ To customize configuration, mount the complete directory:
 
 ```bash
 docker run --rm --init --network host \
+    --mount type=bind,src=/etc/localtime,dst=/run/onvif-localtime,readonly \
+    -e TZ=:/run/onvif-localtime \
     -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
     -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
     -v "$(pwd)/server_configs:/app/server_configs" \
@@ -200,6 +204,8 @@ For a local-only TCP test with manual device registration:
 
 ```bash
 docker run --rm --init \
+    --mount type=bind,src=/etc/localtime,dst=/run/onvif-localtime,readonly \
+    -e TZ=:/run/onvif-localtime \
     -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 -p 127.0.0.1:8554:8554 \
     osrv-image:latest
 ```
@@ -321,6 +327,10 @@ ONVIF 26.06 contract cache documented in [NVR protocol](docs/NVR_PROTOCOL.md).
 The script starts source-built processes with disposable configuration copies.
 It exercises incoming UDP, interleaved TCP, and HTTP-tunneled RTSP, SOAP
 lifecycles, priority arbitration, Search and Replay, and PullPoint events.
+The decoded timestamp checks in the recording storage and live JPEG scripts
+use Python GStreamer bindings and Tesseract with English data. On Trixie,
+install `python3-gi`, `gir1.2-gstreamer-1.0`, `tesseract-ocr`, and
+`tesseract-ocr-eng` for these checks.
 
 ```bash
 python3 unit_tests/dynamic_recording_smoke.py --binary build/main --contract /path/to/contract

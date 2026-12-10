@@ -345,7 +345,12 @@ file is replaced. A failed transition logs the error and retries after one
 second. Shutdown joins the scheduler and checkpoints the open intervals.
 Recording Search selects source snapshots from the track intervals at the requested
 time. Replay describes the current track tokens and checks their coverage for each
-PLAY request. The Receiver worker updates availability independently of the archive
+PLAY request. The video compositor uses the selected archive time and the frame's
+position within the active segment to render a local `yyyy-MM-dd HH:mm:ss` label
+before JPEG encoding. The RTP timestamp element uses the same segment position
+for the UTC `0xABAC` timestamp. A seek updates both at the new segment. Playback
+uses a fixed label independent of the live OSD catalog. The Receiver worker
+updates availability independently of the archive
 mutex. Committed changes are queued for Event subscribers. For configuration and playback scope,
 see [NVR channels](NVR_CHANNELS.md#recording).
 

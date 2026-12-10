@@ -96,7 +96,9 @@ appear in the saved topology editor.
 
 Use **Add overlay**, **Edit**, or **Delete** to manage overlays, including
 bundled defaults. Plain text supports ordered dynamic fields. The date and
-time types use UTC and offer the Media2 formats. Custom placement uses
+time types offer the Media2 formats and use the emulator's process time zone.
+Set `TZ` for the emulator or use the system zone visible to it in WSL or in
+its container. Custom placement uses
 coordinates from −1 to 1. Text color and background each have independent
 RGB values and transparency, from 0 (opaque) to 255 (invisible). Image
 overlays use installed PNG assets. Saves apply to open live streams and persist

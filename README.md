@@ -22,6 +22,8 @@ loopback interface. Live and replay video use baseline JPEG over RTP.
 git submodule update --init --recursive
 docker build -f docker/Dockerfile -t osrv-image:latest .
 docker run --rm -d --init --name onvif-emulator \
+  --mount type=bind,src=/etc/localtime,dst=/run/onvif-localtime,readonly \
+  -e TZ=:/run/onvif-localtime \
   -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 -p 127.0.0.1:8554:8554 \
   osrv-image:latest
 ```
@@ -90,6 +92,8 @@ On Linux, use the Docker host's LAN IPv4 in both environment variables.
 
 ```bash
 docker run -d --init --network host \
+  --mount type=bind,src=/etc/localtime,dst=/run/onvif-localtime,readonly \
+  -e TZ=:/run/onvif-localtime \
   -e ONVIF_ADVERTISED_IPV4=192.168.1.10 \
   -e ONVIF_DISCOVERY_INTERFACE_IPV4=192.168.1.10 \
   --name onvif-emulator \
@@ -143,6 +147,12 @@ docker compose down
 
 Compose builds the image from the checkout and uses host networking. The
 equivalent `docker run` deployment uses the same host ports.
+
+Both Compose configurations use the Docker Engine host's `/etc/localtime`
+for live and replay video timestamps. Set `TZ` before running Compose to
+choose an explicit zone such as `Europe/Moscow`. The `docker run` examples
+pass the host zone through a read-only mount. To use an explicit zone with
+`docker run`, pass `-e TZ=Europe/Moscow` in place of the host time zone arguments.
 
 ### Administration WebUI
 

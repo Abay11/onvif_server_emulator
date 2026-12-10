@@ -1,5 +1,6 @@
 #include "ArchiveReplay.h"
 #include "ForwardAudioPipeline.h"
+#include "../utility/DateTime.hpp"
 #include "../utility/VideoEncoding.h"
 
 #include <gst/app/gstappsrc.h>
@@ -12,6 +13,7 @@
 #include <atomic>
 
 #include <algorithm>
+#include <ctime>
 #include <format>
 #include <mutex>
 
@@ -23,8 +25,6 @@ constexpr std::uint64_t NtpEpoch = 2208988800ULL * GST_SECOND;
 using Nano = std::chrono::nanoseconds;
 using Time = RecordingArchive::Time;
 using Archive = std::shared_ptr<RecordingArchive>;
-
-constexpr const char* TimestampElements[] = {"archive_stamp", "archive_audio_stamp", "archive_metadata_stamp"};
 
 struct ReplayPosition
 {
@@ -51,8 +51,95 @@ State* GetReplayState(GstRTSPMedia* media)
 struct TrackClock
 {
 	State state;
-	ReplayPosition position;
+	bool video;
+	std::optional<ReplayPosition> position;
+	GstSegment segment{};
+	std::optional<std::time_t> displayedSecond;
+
+	void Flush()
+	{
+		std::scoped_lock lock(state->mutex);
+		if (state->pending)
+			position = state->pending;
+	}
+
+	void Render(GstPad* pad, GstBuffer* buffer)
+	{
+		if (!position || segment.format != GST_FORMAT_TIME)
+			return;
+		// Match rtponviftimestamp's signed conversion from presentation time to stream time.
+		guint64 elapsed;
+		const auto sign = gst_segment_to_stream_time_full(&segment, GST_FORMAT_TIME, GST_BUFFER_PTS(buffer), &elapsed);
+		if (!sign || (sign < 0 && elapsed > position->offset))
+			return;
+		const auto ntp = sign < 0 ? position->offset - elapsed : position->offset + elapsed;
+		const auto second = static_cast<std::time_t>(ntp / GST_SECOND) -
+				static_cast<std::time_t>(NtpEpoch / GST_SECOND);
+		if (displayedSecond == second)
+			return;
+		const auto text = utility::datetime::FormatLocalTime(second, "%Y-%m-%d %H:%M:%S");
+		if (text.empty())
+			return;
+		g_autoptr(GstElement) overlay = gst_pad_get_parent_element(pad);
+		g_object_set(overlay, "text", text.c_str(), nullptr);
+		displayedSecond = second;
+	}
 };
+
+void ConfigureTrackClock(GstBin* branch, const State& state)
+{
+	g_autoptr(GstElement) stamp = gst_bin_get_by_name(branch, "archive_stamp");
+	g_autoptr(GstElement) overlay = gst_bin_get_by_name(branch, "archive_time_overlay");
+	auto clock = std::make_shared<TrackClock>(TrackClock{state, overlay != nullptr});
+	if (overlay)
+	{
+		g_autoptr(GstPad) sink = gst_element_get_static_pad(overlay, "video_sink");
+		gst_pad_add_probe(sink, static_cast<GstPadProbeType>(
+				GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH | GST_PAD_PROBE_TYPE_BUFFER),
+				+[](GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+					auto& clock = **static_cast<std::shared_ptr<TrackClock>*>(data);
+					if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER)
+						clock.Render(pad, GST_PAD_PROBE_INFO_BUFFER(info));
+					else
+					{
+						auto* event = GST_PAD_PROBE_INFO_EVENT(info);
+						if (GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_STOP)
+						{
+							clock.Flush();
+							gst_segment_init(&clock.segment, GST_FORMAT_UNDEFINED);
+						}
+						else if (GST_EVENT_TYPE(event) == GST_EVENT_SEGMENT)
+							gst_event_copy_segment(event, &clock.segment);
+					}
+					return GST_PAD_PROBE_OK;
+				},
+				new std::shared_ptr<TrackClock>(clock),
+				+[](gpointer data) { delete static_cast<std::shared_ptr<TrackClock>*>(data); });
+	}
+	g_autoptr(GstPad) sink = gst_element_get_static_pad(stamp, "sink");
+	gst_pad_add_probe(sink,
+			static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+			+[](GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+				auto& clock = **static_cast<std::shared_ptr<TrackClock>*>(data);
+				const auto type = GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info));
+				if (type == GST_EVENT_FLUSH_STOP && !clock.video)
+					clock.Flush();
+				else if (type == GST_EVENT_SEGMENT)
+				{
+					const auto position = clock.position.value_or(ReplayPosition{});
+					g_autoptr(GstElement) timestamp = gst_pad_get_parent_element(pad);
+					g_object_set(timestamp, "cseq", position.sequence, nullptr);
+					// Inject the selected absolute offset before the first packet of each segment.
+					auto* event = gst_event_new_custom(GST_EVENT_CUSTOM_DOWNSTREAM,
+							gst_structure_new("GstOnvifTimestamp", "ntp-offset", G_TYPE_UINT64,
+									position.offset, "discont", G_TYPE_BOOLEAN, TRUE, nullptr));
+					gst_pad_send_event(pad, event);
+				}
+				return GST_PAD_PROBE_OK;
+			},
+			new std::shared_ptr<TrackClock>(std::move(clock)),
+			+[](gpointer data) { delete static_cast<std::shared_ptr<TrackClock>*>(data); });
+}
 
 void ConfigureReplayClock(GstRTSPMedia* media)
 {
@@ -61,41 +148,13 @@ void ConfigureReplayClock(GstRTSPMedia* media)
 	state->available.resize(state->inactiveProbes.size(), true);
 	g_object_set_data_full(G_OBJECT(media), "onvif-archive-state", new State(state),
 			+[](gpointer data) { delete static_cast<State*>(data); });
-	auto* root = gst_rtsp_media_get_element(media);
-	for (const auto* name : TimestampElements)
-		if (auto* stamp = gst_bin_get_by_name_recurse_up(GST_BIN(root), name))
-		{
-			auto* sink = gst_element_get_static_pad(stamp, "sink");
-			gst_pad_add_probe(sink,
-					static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
-					+[](GstPad* pad, GstPadProbeInfo* info, gpointer data) {
-						auto& clock = *static_cast<TrackClock*>(data);
-						const auto type = GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info));
-						if (type == GST_EVENT_FLUSH_STOP)
-						{
-							std::scoped_lock lock(clock.state->mutex);
-							if (clock.state->pending)
-								clock.position = *clock.state->pending;
-						}
-						else if (type == GST_EVENT_SEGMENT)
-						{
-							auto* timestamp = gst_pad_get_parent_element(pad);
-							g_object_set(timestamp, "cseq", clock.position.sequence, nullptr);
-							gst_object_unref(timestamp);
-							// The element reads its ntp-offset property at startup. Inject the
-							// new absolute offset before the first packet of each seek segment.
-							auto* event = gst_event_new_custom(GST_EVENT_CUSTOM_DOWNSTREAM,
-									gst_structure_new("GstOnvifTimestamp", "ntp-offset", G_TYPE_UINT64,
-											clock.position.offset, "discont", G_TYPE_BOOLEAN, TRUE, nullptr));
-							gst_pad_send_event(pad, event);
-						}
-						return GST_PAD_PROBE_OK;
-					},
-					new TrackClock{state, {}}, +[](gpointer data) { delete static_cast<TrackClock*>(data); });
-			gst_object_unref(sink);
-			gst_object_unref(stamp);
-		}
-	gst_object_unref(root);
+	g_autoptr(GstElement) root = gst_rtsp_media_get_element(media);
+	for (std::size_t index = 0; index < state->available.size(); ++index)
+	{
+		const auto name = std::format("pay{}", index);
+		g_autoptr(GstElement) branch = gst_bin_get_by_name(GST_BIN(root), name.c_str());
+		ConfigureTrackClock(GST_BIN(branch), state);
+	}
 }
 
 void ConfigureMetadata(GstRTSPMedia* media)
@@ -516,7 +575,9 @@ std::string TrackPipeline(const std::string& type, const RecordingArchive::Sourc
 		const auto video = utility::media::ReadJpegSettings(source.video);
 		return std::format(
 			"videotestsrc ! capsfilter name=archive_video_caps caps=video/x-raw,format=I420,width={},height={},"
-			"framerate={}/1 ! timeoverlay ! jpegenc name=archive_video_encoder quality={} ! image/jpeg,sof-marker=0 ! "
+			"framerate={}/1 ! textoverlay name=archive_time_overlay font-desc=\"DejaVu Sans Mono 20\" "
+			"halignment=left valignment=top xpad=4 ypad=4 shaded-background=true ! "
+			"jpegenc name=archive_video_encoder quality={} ! image/jpeg,sof-marker=0 ! "
 			"rtpjpegpay pt=96 ! rtponviftimestamp name=archive_stamp ntp-offset=0 drop-out-of-segment=false",
 			video.width, video.height, video.frameRate, utility::media::JpegQuality(video.quality));
 	}
@@ -534,11 +595,11 @@ std::string TrackPipeline(const std::string& type, const RecordingArchive::Sourc
 				format.bitrate * 1000);
 		else
 			branch += G726RtpBranch(format, "archive_g726_payloader");
-		return branch + "! rtponviftimestamp name=archive_audio_stamp ntp-offset=0 drop-out-of-segment=false";
+		return branch + "! rtponviftimestamp name=archive_stamp ntp-offset=0 drop-out-of-segment=false";
 	}
 	if (type == "Metadata" && source.metadata)
 		return "appsrc name=recorded_metadata format=time stream-type=seekable caps=application/x-onvif-metadata ! "
-			"rtponvifmetadatapay pt=107 ! rtponviftimestamp name=archive_metadata_stamp ntp-offset=0 drop-out-of-segment=false";
+			"rtponvifmetadatapay pt=107 ! rtponviftimestamp name=archive_stamp ntp-offset=0 drop-out-of-segment=false";
 	return {};
 }
 
@@ -563,7 +624,8 @@ GstElement* CreateMedia(GstRTSPMediaFactory* factory, const GstRTSPUrl*)
 				if (pipeline.empty())
 					continue;
 				GError* error = nullptr;
-				auto* bin = gst_parse_bin_from_description((pipeline + " ! queue").c_str(), TRUE, &error);
+				// Expose only the RTP output. A ghost text sink would make textoverlay wait for a text stream.
+				auto* bin = gst_parse_bin_from_description((pipeline + " ! queue name=archive_output").c_str(), FALSE, &error);
 				if (error || !bin)
 				{
 					g_clear_error(&error);
@@ -571,6 +633,9 @@ GstElement* CreateMedia(GstRTSPMediaFactory* factory, const GstRTSPUrl*)
 						gst_object_unref(bin);
 					continue;
 				}
+				g_autoptr(GstElement) output = gst_bin_get_by_name(GST_BIN(bin), "archive_output");
+				g_autoptr(GstPad) outputPad = gst_element_get_static_pad(output, "src");
+				gst_element_add_pad(bin, gst_ghost_pad_new("src", outputPad));
 				gst_object_set_name(GST_OBJECT(bin), ("pay" + std::to_string(tokens->size())).c_str());
 				gst_bin_add(GST_BIN(root), bin);
 				if (track.type == "Audio" && source.audio)

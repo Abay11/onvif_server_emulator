@@ -13,6 +13,13 @@ services:
     environment:
       ONVIF_ADVERTISED_IPV4: ${ONVIF_ADVERTISED_IPV4:?Set the Docker host LAN IPv4 address}
       ONVIF_DISCOVERY_INTERFACE_IPV4: ${ONVIF_DISCOVERY_INTERFACE_IPV4:?Set the local multicast interface IPv4 address}
-    # Optional: uncomment this mount to use the local configuration directory. Write access allows profile changes to persist.
-    # volumes:
-    #   - ./server_configs:/app/server_configs
+      TZ: "${TZ:-:/run/onvif-localtime}"
+    volumes:
+      - type: bind
+        source: /etc/localtime
+        target: /run/onvif-localtime
+        read_only: true
+        bind:
+          create_host_path: false
+      # Uncomment to persist configuration changes on the host.
+      # - ./server_configs:/app/server_configs

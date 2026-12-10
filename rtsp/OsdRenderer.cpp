@@ -1,6 +1,7 @@
 #include "OsdRenderer.h"
 #include "../onvif/PtzController.h"
 #include "../utility/ChannelTopology.h"
+#include "../utility/DateTime.hpp"
 #include "../utility/MediaProfilesManager.h"
 
 #include <algorithm>
@@ -47,27 +48,18 @@ std::string Operation(const ptz::Snapshot& snapshot)
 
 std::string DateTime(const osd::Overlay& overlay, std::time_t now)
 {
-	std::tm utc{};
-	gmtime_r(&now, &utc);
-	std::string result;
-	if (overlay.textType == "Date" || overlay.textType == "DateAndTime")
-	{
-		const auto format = overlay.dateFormat == "MM/dd/yyyy"	 ? "%m/%d/%Y"
-												: overlay.dateFormat == "dd/MM/yyyy" ? "%d/%m/%Y"
-																														 : "%Y-%m-%d";
-		char buffer[48]{};
-		std::strftime(buffer, sizeof(buffer), format, &utc);
-		result = buffer;
-	}
-	if (overlay.textType == "Time" || overlay.textType == "DateAndTime")
-	{
-		char buffer[48]{};
-		std::strftime(buffer, sizeof(buffer), overlay.timeFormat == "HH:mm:ss" ? "%H:%M:%S" : "%I:%M:%S %p", &utc);
-		if (!result.empty())
-			result += ' ';
-		result += buffer;
-	}
-	return result;
+	const auto* date = "%Y-%m-%d";
+	if (overlay.dateFormat == "MM/dd/yyyy")
+		date = "%m/%d/%Y";
+	else if (overlay.dateFormat == "dd/MM/yyyy")
+		date = "%d/%m/%Y";
+	const auto* time = overlay.timeFormat == "HH:mm:ss" ? "%H:%M:%S" : "%I:%M:%S %p";
+	if (overlay.textType == "Date")
+		return utility::datetime::FormatLocalTime(now, date);
+	if (overlay.textType == "Time")
+		return utility::datetime::FormatLocalTime(now, time);
+	const auto format = std::format("{} {}", date, time);
+	return utility::datetime::FormatLocalTime(now, format.c_str());
 }
 
 void Paint(cairo_t* cr, const osd::Color& color)

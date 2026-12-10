@@ -6,14 +6,19 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from authentication_smoke import call as authenticated_call, check_not_authorized, envelope, token
 from media_profile_lifecycle_smoke import call, fault, operation_node, profile, running, uri
@@ -156,7 +161,10 @@ def jpeg_frames(packets, payload, resolution):
 
 
 def decode(frame, payload, full=False):
+    import gi
+    gi.require_version("Gst", "1.0")
     from gi.repository import Gst
+    Gst.init(None)
     pipeline = Gst.parse_launch(f"appsrc name=input format=time caps=application/x-rtp,media=video,"
                                 f"clock-rate=90000,encoding-name=JPEG,payload={payload} ! "
                                 "rtpjpegdepay ! jpegdec ! videoconvert ! video/x-raw,format=RGB ! appsink name=output")
@@ -200,6 +208,93 @@ def check_live(config):
 def crop(frame, width, left, top, size=(160, 48)):
     w, h = size
     return b"".join(frame[3 * (y * width + left):3 * (y * width + left + w)] for y in range(top, top + h))
+
+
+def read_timestamp(pixels, size, *, red_panel=False):
+    width, height = size
+    if red_panel:
+        # Find the colored live OSD panel and keep the area inside its edge.
+        points = [(index % width, index // width)
+                  for index, (r, g, b) in enumerate(zip(pixels[::3], pixels[1::3], pixels[2::3]))
+                  if r > 165 and g < 85 and b < 85]
+        if not points:
+            return ""
+        xs, ys = zip(*points)
+        left, top = min(xs), min(ys)
+        size = (max(xs) + 1 - left, max(ys) + 1 - top)
+        pixels = crop(pixels, width, left, top, size)
+        width, height = size
+    # Isolate the white glyphs from the panel and give OCR a white margin.
+    threshold = 150 if red_panel else 190
+    foreground = bytes(0 if min(color) >= threshold else 255
+                       for color in zip(pixels[::3], pixels[1::3], pixels[2::3]))
+    border = b"\xff" * 10
+    rows = [border + foreground[i:i + width] + border for i in range(0, len(foreground), width)]
+    blank = b"\xff" * ((width + 20) * 10)
+    document = f"P5\n{width + 20} {height + 20}\n255\n".encode() + blank + b"".join(rows) + blank
+    result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7",
+                             "-c", "tessedit_char_whitelist=0123456789-/:APM"],
+                            input=document, capture_output=True, check=True, timeout=8)
+    return "".join(result.stdout.decode().split())
+
+
+def check_local_live_time(binary, directory):
+    from media2_osd_smoke import SOURCE, admin_change, admin_overlay, admin_source
+
+    config = directory / "config"
+    fixture(config)
+    # These two zones cover complementary UTC hours for a different calendar date.
+    zone = "Pacific/Kiritimati" if datetime.now(timezone.utc).hour >= 10 else "Etc/GMT+12"
+    local = ZoneInfo(zone)
+    overlay = admin_overlay(position="UpperLeft", textType="DateAndTime",
+                            dateFormat="dd/MM/yyyy", timeFormat="HH:mm:ss", fontSize=33,
+                            background={"red": 235, "green": 0, "blue": 0, "transparency": 0})
+    for inapplicable in ("x", "y", "text", "fields"):
+        del overlay[inapplicable]
+    write_json(config / "osd.config", {"assets": {}, "overlays": [{"source": SOURCE, **overlay}]})
+
+    def observe(frames, payload, fmt, earliest, *, after=None):
+        size = (420, 58)
+        for _ in range(24):
+            (width, _), pixels = decode(next(frames), payload, full=True)
+            latest = int(time.time())
+            actual = read_timestamp(crop(pixels, width, 4, 4, size), size, red_panel=True)
+            for second in range(earliest, latest + 1):
+                expected = datetime.fromtimestamp(second, local).strftime(fmt).replace(" ", "")
+                if actual == expected and actual != after:
+                    return actual
+        raise AssertionError(f"Unexpected live OSD in {zone}: {actual!r}, expected format {fmt}")
+
+    with patch.dict(os.environ, {"TZ": zone}):
+        for file in (False, True):
+            if file:
+                common = config / "common.config"
+                write_json(common, {**json.loads(common.read_text()),
+                                   "fileStreaming": {"enabled": True, "filePath": str(config / "rs/snapshot.jpeg")}})
+            with running(binary, config):
+                for _ in range(50):
+                    try:
+                        with socket.create_connection(("127.0.0.1", 8554), timeout=.2):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(.05)
+                else:
+                    raise AssertionError("RTSP listener did not start")
+                with video_packets("rtsp://127.0.0.1:8554/Live&HighStream", [b"video", b"audio"]) as (pay, packets):
+                    observe(jpeg_frames(packets, pay, (640, 320)), pay, "%d/%m/%Y %H:%M:%S", int(time.time()) - 1)
+                earliest = int(time.time())
+                with video_packets(uri("media", MAIN), [b"video", b"audio", b"application"]) as (pay, packets):
+                    frames = jpeg_frames(packets, pay, RESOLUTION)
+                    initial = observe(frames, pay, "%d/%m/%Y %H:%M:%S", earliest)
+                    observe(frames, pay, "%d/%m/%Y %H:%M:%S", earliest, after=initial)
+                    if file:
+                        for kind, fmt in (("Date", "%m/%d/%Y"), ("Time", "%I:%M:%S %p")):
+                            state = admin_source()
+                            admin_change(state, "update", token=state["overlays"][0]["token"],
+                                         overlay={**overlay, "textType": kind, "dateFormat": "MM/dd/yyyy",
+                                                  "timeFormat": "hh:mm:ss tt"})
+                            observe(frames, pay, fmt, earliest)
+    print("PASS local live OSD formats, advancing time, open-session edit, JPEG input and live alias")
 
 
 def red_background(pixels):
@@ -631,6 +726,7 @@ def main():
             check_osd_regroup(config)
         check_access(binary, config, encoders)
         check_file(binary, config)
+        check_local_live_time(binary, Path(directory) / "osd-local")
         check_ptz_osd(binary, Path(directory) / "osd-ptz")
         check_migration_and_replay(binary, config)
         check_encoder_updates(binary, config)
