@@ -1,6 +1,7 @@
 #include "../utility/VideoEncoding.h"
 #include "../utility/StreamTransport.h"
 #include "metadata_handlers.h"
+#include "osd_handlers.h"
 #include "audio_backchannel_handlers.h"
 #include "../utility/MetadataConfiguration.h"
 #include "media2_service.h"
@@ -423,6 +424,54 @@ public:
 	}
 };
 
+pt::ptree Capabilities(const pt::ptree& configs, const utility::media::MediaProfilesManager& manager,
+		const ServerConfigs& server)
+{
+	const auto lock = manager.Lock();
+	const auto& capabilities_config = configs.get_child("GetServiceCapabilities2");
+	pt::ptree capabilities_node;
+	capabilities_node.add("<xmlattr>.SnapshotUri", capabilities_config.get<bool>("SnapshotUri"));
+	capabilities_node.add("<xmlattr>.Rotation", capabilities_config.get<bool>("Rotation"));
+	capabilities_node.add("<xmlattr>.VideoSourceMode", capabilities_config.get<bool>("VideoSourceMode"));
+	capabilities_node.add("<xmlattr>.OSD", server.osd != nullptr);
+	capabilities_node.add("<xmlattr>.TemporaryOSDText", false);
+	capabilities_node.add("<xmlattr>.Mask", capabilities_config.get<bool>("Mask"));
+	capabilities_node.add("<xmlattr>.SourceMask", capabilities_config.get<bool>("SourceMask"));
+
+	std::string supported;
+	capabilities_node.add("tr2:ProfileCapabilities.<xmlattr>.MaximumNumberOfProfiles", manager.ProfileCapacity());
+	if (manager.Topology())
+	{
+		const auto& catalogs = manager.ReaderWriter()->ConfigsTree();
+		for (const auto& type : CONFIGURATION_ENUMERATION)
+		{
+			const auto entries = catalogs.get_child_optional(type);
+			if (!entries || entries->empty() || (type == "Metadata" && !server.rtsp_metadata_enabled_))
+				continue;
+			if (!supported.empty())
+				supported += ' ';
+			supported += type;
+		}
+	}
+	else
+	{
+		supported = capabilities_config.get<std::string>("ProfileCapabilities.ConfigurationsSupported");
+	}
+	capabilities_node.put("tr2:ProfileCapabilities.<xmlattr>.ConfigurationsSupported", supported);
+
+	capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.RTSPStreaming",
+												capabilities_config.get<bool>("StreamingCapabilities.RTSPStreaming"));
+	capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.RTPMulticast",
+												capabilities_config.get<bool>("StreamingCapabilities.RTPMulticast"));
+	capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.RTP_RTSP_TCP",
+												capabilities_config.get<bool>("StreamingCapabilities.RTP_RTSP_TCP"));
+	capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.NonAggregateControl",
+												capabilities_config.get<bool>("StreamingCapabilities.NonAggregateControl"));
+	capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.AutoStartMulticast",
+												capabilities_config.get<bool>("StreamingCapabilities.AutoStartMulticast"));
+	return capabilities_node;
+}
+
 struct GetServiceCapabilitiesHandler : public OnvifRequestBase
 {
 	const utility::media::MediaProfilesManager& manager;
@@ -436,47 +485,7 @@ struct GetServiceCapabilitiesHandler : public OnvifRequestBase
 
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
 	{
-		auto capabilities_config = service_configs_->get_child("GetServiceCapabilities2");
-		pt::ptree capabilities_node;
-		capabilities_node.add("<xmlattr>.SnapshotUri", capabilities_config.get<bool>("SnapshotUri"));
-		capabilities_node.add("<xmlattr>.Rotation", capabilities_config.get<bool>("Rotation"));
-		capabilities_node.add("<xmlattr>.VideoSourceMode", capabilities_config.get<bool>("VideoSourceMode"));
-		capabilities_node.add("<xmlattr>.OSD", capabilities_config.get<bool>("OSD"));
-		capabilities_node.add("<xmlattr>.TemporaryOSDText", capabilities_config.get<bool>("TemporaryOSDText"));
-		capabilities_node.add("<xmlattr>.Mask", capabilities_config.get<bool>("Mask"));
-		capabilities_node.add("<xmlattr>.SourceMask", capabilities_config.get<bool>("SourceMask"));
-
-		std::string supported;
-		capabilities_node.add("tr2:ProfileCapabilities.<xmlattr>.MaximumNumberOfProfiles", manager.ProfileCapacity());
-		if (manager.Topology())
-		{
-			const auto& catalogs = manager.ReaderWriter()->ConfigsTree();
-			for (const auto& type : CONFIGURATION_ENUMERATION)
-			{
-				const auto entries = catalogs.get_child_optional(type);
-				if (!entries || entries->empty() || (type == "Metadata" && !server.rtsp_metadata_enabled_))
-					continue;
-				if (!supported.empty())
-					supported += ' ';
-				supported += type;
-			}
-		}
-		else
-		{
-			supported = capabilities_config.get<std::string>("ProfileCapabilities.ConfigurationsSupported");
-		}
-		capabilities_node.put("tr2:ProfileCapabilities.<xmlattr>.ConfigurationsSupported", supported);
-
-		capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.RTSPStreaming",
-													capabilities_config.get<bool>("StreamingCapabilities.RTSPStreaming"));
-		capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.RTPMulticast",
-													capabilities_config.get<bool>("StreamingCapabilities.RTPMulticast"));
-		capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.RTP_RTSP_TCP",
-													capabilities_config.get<bool>("StreamingCapabilities.RTP_RTSP_TCP"));
-		capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.NonAggregateControl",
-													capabilities_config.get<bool>("StreamingCapabilities.NonAggregateControl"));
-		capabilities_node.add("tr2:StreamingCapabilities.<xmlattr>.AutoStartMulticast",
-													capabilities_config.get<bool>("StreamingCapabilities.AutoStartMulticast"));
+		auto capabilities_node = Capabilities(*service_configs_, manager, server);
 
 		auto env_tree = utility::soap::getEnvelopeTree(ns_);
 		env_tree.put_child("s:Body.tr2:GetServiceCapabilitiesResponse.tr2:Capabilities", capabilities_node);
@@ -748,6 +757,7 @@ Media2Service::Media2Service(const std::string& service_uri, const std::string& 
 		: IOnvifService(service_uri, service_name, srv)
 {
 	AddMetadataHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, srv, true);
+	AddOsdHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv);
 	AddAudioConfigurationHandlers(requestHandlers_, xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager(), true);
 	if (!srv->MediaProfilesManager()->AudioOutputs().empty())
 	{

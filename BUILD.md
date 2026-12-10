@@ -39,7 +39,9 @@ Audio backchannel uses the RTSP session snapshot API available since GStreamer
 ONVIF plugin **0.13.7**.
 Building that plugin requires Rust 1.71+ and Cargo; the documented Docker build
 provides them. CMake requires the RTSP Server, app, video, RTSP, RTP and SDP
-development libraries. Streaming additionally uses GLib/GObject, Pango/Cairo and fonts;
+development libraries and Pango/Cairo development headers (`libpango1.0-dev`).
+Live Media2 OSDs use GStreamer's `cairooverlay` element, packaged with the
+good plugins, and the DejaVu Sans family. Streaming also uses GLib/GObject;
 AAC/G726 encoding uses gst-libav/FFmpeg. JPEG input uses GStreamer’s JPEG decoder. The Dockerfile installs
 the base/good/bad/x/libav plugin packages and DejaVu fonts explicitly. Debian's
 bad and libav plugin packages include additional codecs or depend on their
@@ -83,6 +85,7 @@ For Debian Trixie (and later):
 ```bash
 sudo apt install -y \
   libgstreamer1.0-dev \
+  libpango1.0-dev \
   libgstreamer-plugins-base1.0-dev \
   libgstreamer-plugins-bad1.0-dev \
   gstreamer1.0-rtsp \
@@ -366,3 +369,16 @@ for a metadata-disabled run. To schema-check the SOAP messages, prepare the
 `--contract` to the receiver. Run the receiver with `--browser` in the
 Chromium/Selenium validation environment to exercise the editor against a
 fresh fixture.
+
+Run the Media2 OSD lifecycle and live JPEG checks using the pinned
+[ONVIF 26.06 schema cache](docs/NVR_PROTOCOL.md).
+
+```bash
+python3 unit_tests/media2_osd_smoke.py --binary build/main --contract /path/to/contract
+python3 unit_tests/jpeg_video_smoke.py --binary build/main --contract /path/to/contract
+python3 unit_tests/ptz_smoke.py --binary build/main --contract /path/to/contract
+```
+
+See [Media2 on-screen display](docs/MEDIA2_OSD.md) for the supported options.
+Add `--browser` to `media2_osd_smoke.py` in the Chromium/Selenium environment
+to exercise the NVR Channels OSD editor.

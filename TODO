@@ -1,6 +1,7 @@
-OSD (Time, PTZ status, Ptz Preset)
+OSD - local time, playback stream - cursor time
 IO manipulation
-Custom rules editor/contructor
+Custom rules editor/contructorl
 Events
+Time settings
 
 Core dump save

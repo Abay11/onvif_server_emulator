@@ -16,5 +16,7 @@
   "io_sources.config": "io-sources.schema.json",
   "media_profiles.config": "media-profiles.schema.json",
   "analytics.config": "analytics.schema.json",
-  "users.config": "users.schema.json"
+  "users.config": "users.schema.json",
+  "osd.config": "osd.schema.json",
+  "osd_state.json": "osd-state.schema.json"
 }

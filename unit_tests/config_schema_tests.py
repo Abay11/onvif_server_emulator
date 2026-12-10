@@ -20,7 +20,8 @@ class ConfigSchemaTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.validators = validation.load_validators()
-        cls.configs = {name: validation.load_json(ROOT / "server_configs" / name) for name in cls.validators}
+        cls.configs = {name: validation.load_json(ROOT / "server_configs" / name) for name in cls.validators
+                       if (ROOT / "server_configs" / name).is_file()}
 
     def check(self, name, config, valid):
         errors = list(self.validators[name].iter_errors(config))
@@ -54,7 +55,7 @@ class ConfigSchemaTests(unittest.TestCase):
             self.assertFalse(validation.validate_candidate("common.config", json.dumps(candidate), self.validators)["valid"])
 
     def test_all_shipped_configs_have_schemas_and_validate(self):
-        self.assertEqual(set(self.validators), {p.name for p in (ROOT / "server_configs").glob("*.config")})
+        self.assertEqual(set(self.validators) - {"osd_state.json"}, {p.name for p in (ROOT / "server_configs").glob("*.config")})
         for name, config in self.configs.items():
             with self.subTest(name=name):
                 self.check(name, config, True)
@@ -285,12 +286,26 @@ class ConfigSchemaTests(unittest.TestCase):
         self.assertFalse(validation.validate_candidate("common.config", '{"x":NaN}', self.validators)["valid"])
         self.assertTrue(validation.validate_candidate("common.config", json.dumps(self.configs["common.config"]), self.validators)["valid"])
 
+    def test_osd_seed_and_saved_state(self):
+        bundled = self.configs["osd.config"]
+        self.check("osd.config", bundled, True)
+        self.check("osd.config", {"assets": {}, "overlays": []}, True)
+        self.check("osd.config", {"assets": {"remote": "../bad.png"}, "overlays": []}, False)
+        self.check("osd.config", {"assets": {}, "overlays": [{"source": "src", "position": "Custom"}]}, False)
+        self.check("osd_state.json", {"nextToken": 1, "overlays": []}, True)
+        self.check("osd_state.json", {"nextToken": 1, "overlays": ""}, False)
+        self.check("osd_state.json", {"nextToken": 2, "overlays": [
+            {"token": "OSD1", **bundled["overlays"][0]}
+        ]}, True)
+
     def test_cli_directory_file_missing_and_unknown(self):
         with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             directory = Path(temp)
             for name, config in self.configs.items():
                 (directory / name).write_text(json.dumps(config))
+            self.assertEqual(validation.main([str(directory)]), 0)
+            (directory / "osd.config").unlink()
             self.assertEqual(validation.main([str(directory)]), 0)
             target = directory / "common.config"
             self.assertEqual(validation.main([str(target)]), 0)

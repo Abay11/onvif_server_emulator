@@ -2,6 +2,7 @@
 
 #include <boost/property_tree/ptree_fwd.hpp>
 #include "rtsp/AudioBackchannel.h"
+#include "rtsp/OsdRenderer.h"
 #include "utility/ForwardAudio.h"
 #include <functional>
 
@@ -58,7 +59,9 @@ public:
 	void ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
 															 std::optional<utility::media::ForwardAudio> audio,
 															 std::shared_ptr<const metadata::Settings> settings,
-										std::optional<AudioBackchannelSettings> backchannel = {}, bool validateOnly = false);
+										std::optional<AudioBackchannelSettings> backchannel = {}, bool validateOnly = false,
+										OsdContext osd = {});
+	void ConfigureAliasOsd(std::array<OsdContext, 2> contexts);
 	void ConfigureRecording(const std::string& token);
 	void RemoveRecording(const std::string& token);
 	void SynchronizeProfile(const std::string& path);
@@ -90,10 +93,11 @@ private:
 	std::shared_ptr<Profiles> profiles_;
 	std::string high_pipeline_, low_pipeline_, audio_pipeline_;
 	bool file_sequence_ = false;
+	std::array<std::shared_ptr<LiveOsdContext>, 2> alias_osd_;
 	void InstallProfile(const std::string& path, std::string pipeline, std::string producer,
 											std::shared_ptr<const metadata::Settings> settings,
 										std::optional<AudioBackchannelSettings> backchannel = {},
-									std::optional<utility::media::ForwardAudio> audio = {}, bool validateOnly = false);
+									std::optional<utility::media::ForwardAudio> audio = {}, bool validateOnly = false, OsdContext osd = {});
 	void OnContext(std::function<void()> work);
 	void RetireProfile(const std::string& path, unsigned generation);
 	void Shutdown();

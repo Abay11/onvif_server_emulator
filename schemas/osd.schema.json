@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "assets": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,48}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,80}\\.png$"
+      }
+    },
+    "overlays": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/overlay",
+        "unevaluatedProperties": false
+      }
+    }
+  },
+  "required": [
+    "assets",
+    "overlays"
+  ],
+  "$defs": {
+    "overlay": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "position": {
+          "enum": [
+            "UpperLeft",
+            "UpperRight",
+            "LowerLeft",
+            "LowerRight",
+            "Custom"
+          ]
+        },
+        "x": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+            }
+          ]
+        },
+        "y": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+            }
+          ]
+        },
+        "image": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,48}$"
+        },
+        "textType": {
+          "enum": [
+            "Plain",
+            "Date",
+            "Time",
+            "DateAndTime"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "dateFormat": {
+          "enum": [
+            "yyyy-MM-dd",
+            "MM/dd/yyyy",
+            "dd/MM/yyyy"
+          ]
+        },
+        "timeFormat": {
+          "enum": [
+            "HH:mm:ss",
+            "hh:mm:ss tt"
+          ]
+        },
+        "fontSize": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 8,
+              "maximum": 96
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          ]
+        },
+        "foreground": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "red": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+                }
+              ]
+            },
+            "green": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+                }
+              ]
+            },
+            "blue": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+                }
+              ]
+            },
+            "transparency": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              ]
+            }
+          },
+          "required": [
+            "red",
+            "green",
+            "blue"
+          ]
+        },
+        "background": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "red": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+                }
+              ]
+            },
+            "green": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+                }
+              ]
+            },
+            "blue": {
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+                }
+              ]
+            },
+            "transparency": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              ]
+            }
+          },
+          "required": [
+            "red",
+            "green",
+            "blue"
+          ]
+        },
+        "family": {
+          "const": "DejaVu Sans"
+        },
+        "fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "PtzCoordinates",
+              "PtzOperation",
+              "Channel",
+              "Stream"
+            ]
+          }
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "dependentRequired": {
+        "x": [
+          "y",
+          "position"
+        ],
+        "y": [
+          "x",
+          "position"
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "position": {
+                "const": "Custom"
+              }
+            },
+            "required": [
+              "position"
+            ]
+          },
+          "then": {
+            "required": [
+              "x",
+              "y"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "x"
+                  ]
+                },
+                {
+                  "required": [
+                    "y"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "image"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "textType"
+                  ]
+                },
+                {
+                  "required": [
+                    "text"
+                  ]
+                },
+                {
+                  "required": [
+                    "dateFormat"
+                  ]
+                },
+                {
+                  "required": [
+                    "timeFormat"
+                  ]
+                },
+                {
+                  "required": [
+                    "fontSize"
+                  ]
+                },
+                {
+                  "required": [
+                    "foreground"
+                  ]
+                },
+                {
+                  "required": [
+                    "background"
+                  ]
+                },
+                {
+                  "required": [
+                    "family"
+                  ]
+                },
+                {
+                  "required": [
+                    "fields"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

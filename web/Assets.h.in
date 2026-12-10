@@ -23,6 +23,7 @@ inline constexpr std::string_view System = R"osrv_asset(@ADMIN_PAGE_SYSTEM@)osrv
 inline constexpr std::string_view Css = R"osrv_asset(@ADMIN_CSS@)osrv_asset";
 inline constexpr std::string_view Detectors = R"osrv_asset(@DETECTORS_JS@)osrv_asset";
 inline constexpr std::string_view Configuration = R"osrv_asset(@CONFIGURATION_JS@)osrv_asset";
+inline constexpr std::string_view Osd = R"osrv_asset(@OSD_JS@)osrv_asset";
 inline constexpr std::string_view Ptz = R"osrv_asset(@PTZ_JS@)osrv_asset";
 inline constexpr std::string_view Users = R"osrv_asset(@USERS_JS@)osrv_asset";
 inline constexpr std::string_view Js = R"osrv_asset(@ADMIN_JS@)osrv_asset";

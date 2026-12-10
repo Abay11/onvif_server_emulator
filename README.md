@@ -422,3 +422,18 @@ For binary/container releases, download the matching source companion from the
 [Distribution instructions](docs/DISTRIBUTION.md) describe the archives, exact
 dependency sources and native-build obligations for each release.
 Check older releases individually for matching source assets.
+
+### Live on-screen display
+
+Media2 OSD settings are seeded from the optional `server_configs/osd.config`.
+Use `"assets": {}` to disable local image options. To offer images, map each
+asset ID to a PNG filename in `osd_images/` under the configuration directory.
+The bundled `emulator-mark.png` is original project artwork. Use Media2
+`CreateOSD` with an advertised image URI to show it and `DeleteOSD` to remove it.
+Remove image overlays before removing their assets from the settings.
+
+The optional `osd_state.json` stores changes made through Media2 and takes
+precedence over the bundled overlays after the first successful mutation.
+An older configuration directory without either file starts with no overlays.
+See [Media2 on-screen display](docs/MEDIA2_OSD.md) for protocol details and
+text extensions.

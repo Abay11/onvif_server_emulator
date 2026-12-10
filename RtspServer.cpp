@@ -398,6 +398,7 @@ struct Server::Profiles
 	};
 	struct Entry
 	{
+		std::shared_ptr<LiveOsdContext> osd = std::make_shared<LiveOsdContext>();
 		std::string identity;
 		std::optional<utility::media::ForwardAudio> audio;
 		unsigned generation = 0;
@@ -568,7 +569,7 @@ static std::string FileVideoSource(const std::string& path, int frameRate, bool 
 static std::string AliasVideoPipeline(const std::string& source)
 {
 	return source + " ! videoconvert ! videoscale ! videorate ! "
-			"video/x-raw,format=I420,width=640,height=320,framerate=30/1 ! timeoverlay ! "
+			"video/x-raw,format=I420,width=640,height=320,framerate=30/1" + OsdPipeline + " ! "
 			"jpegenc ! image/jpeg,sof-marker=0 ! rtpjpegpay name=pay0 pt=96";
 }
 
@@ -578,7 +579,7 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 {
 	file_sequence_ = ValidateFileVideoSource(server_configs_->rtsp_streaming_file_);
 	gst_init(NULL, NULL);
-	for (const auto* element : {"jpegenc", "rtpjpegpay"})
+	for (const auto* element : {"jpegenc", "rtpjpegpay", "cairooverlay"})
 	{
 		auto* factory = gst_element_factory_find(element);
 		if (!factory)
@@ -640,7 +641,11 @@ Server::Server(ILogger* logger, ServerConfigs& server_configs, const std::option
 
 	factoryLowStream_ = gst_rtsp_media_factory_new();
 	low_pipeline_ = "( " + AliasVideoPipeline(fileSource) + " ";
-	producers_ = std::make_unique<VideoProducerPool>(*logger_);
+	producers_ = std::make_unique<VideoProducerPool>(*logger_, context_, server_configs_->osd,
+			server_configs_->ptz_controller);
+	for (auto& context : alias_osd_) context = std::make_shared<LiveOsdContext>();
+	AttachOsd(factoryHighStream_, alias_osd_[0], server_configs_->osd, server_configs_->ptz_controller);
+	AttachOsd(factoryLowStream_, alias_osd_[1], server_configs_->osd, server_configs_->ptz_controller);
 	gst_rtsp_media_factory_set_launch(factoryLowStream_, (low_pipeline_ + " )").c_str());
 	gst_rtsp_media_factory_set_shared(factoryLowStream_, TRUE);
 
@@ -691,7 +696,7 @@ void Server::ConfigureProfile(const std::string& path, const std::string& encode
 
 void Server::ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
 		std::optional<utility::media::ForwardAudio> audio, std::shared_ptr<const metadata::Settings> settings,
-		std::optional<AudioBackchannelSettings> backchannel, bool validateOnly)
+		std::optional<AudioBackchannelSettings> backchannel, bool validateOnly, OsdContext osd)
 {
 	std::string pipeline = "( ";
 	std::string producer;
@@ -701,9 +706,9 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 		const auto settings = utility::media::ReadJpegSettings(*video);
 		const auto source = FileVideoSource(server_configs_->rtsp_streaming_file_, settings.frameRate, file_sequence_);
 		producer = std::format("{} ! videoconvert ! videoscale ! videorate ! "
-				"video/x-raw,format=I420,width={},height={},framerate={}/1 ! timeoverlay ! "
+				"video/x-raw,format=I420,width={},height={},framerate={}/1{} ! "
 				"jpegenc quality={} ! image/jpeg,sof-marker=0", source, settings.width, settings.height,
-				settings.frameRate, utility::media::JpegQuality(settings.quality));
+				settings.frameRate, OsdPipeline, utility::media::JpegQuality(settings.quality));
 		if (server_configs_->rtsp_streaming_file_.empty())
 			pipeline += "appsrc name=shared_video format=time is-live=true block=false max-buffers=8 max-bytes=0";
 		else
@@ -720,13 +725,23 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 		pipeline += metadata_branch(index);
 	pipeline += " )";
 	InstallProfile(path, std::move(pipeline), std::move(producer), std::move(settings), std::move(backchannel),
-			std::move(audio), validateOnly);
+			std::move(audio), validateOnly, std::move(osd));
+}
+
+void Server::ConfigureAliasOsd(std::array<OsdContext, 2> contexts)
+{
+	for (std::size_t index = 0; index < contexts.size(); ++index)
+	{
+		auto previous = alias_osd_[index]->load();
+		if (!previous || *previous != contexts[index])
+			alias_osd_[index]->store(std::make_shared<const OsdContext>(std::move(contexts[index])));
+	}
 }
 
 void Server::InstallProfile(const std::string& path, std::string pipeline, std::string producer,
 							std::shared_ptr<const metadata::Settings> settings,
 							std::optional<AudioBackchannelSettings> backchannel,
-							std::optional<utility::media::ForwardAudio> audio, bool validateOnly)
+							std::optional<utility::media::ForwardAudio> audio, bool validateOnly, OsdContext osd)
 {
 	if (settings && !metadata_)
 		throw std::logic_error("Metadata transport is disabled");
@@ -740,7 +755,15 @@ void Server::InstallProfile(const std::string& path, std::string pipeline, std::
 		std::lock_guard lock(profiles_->mutex);
 		const auto entry = profiles_->entries.find(path);
 		if (entry != profiles_->entries.end() && entry->second.identity == identity)
+		{
+			if (!validateOnly)
+			{
+				auto previous = entry->second.osd->load();
+				if (!previous || *previous != osd)
+					entry->second.osd->store(std::make_shared<const OsdContext>(std::move(osd)));
+			}
 			return;
+		}
 	}
 	if (validateOnly)
 	{
@@ -772,13 +795,12 @@ void Server::InstallProfile(const std::string& path, std::string pipeline, std::
 			backchannels_->AttachFactory(factory, std::move(*backchannel));
 		gst_rtsp_media_factory_set_launch(factory, pipeline.c_str());
 		gst_rtsp_media_factory_set_shared(factory, TRUE);
-		if (!producer.empty())
-			producers_->Attach(factory, std::move(producer));
 		if (settings)
 			metadata_->Attach(factory, settings);
 		auto* pool = gst_rtsp_media_factory_get_address_pool(factoryHighStream_);
 		gst_rtsp_media_factory_set_address_pool(factory, pool);
 		g_object_unref(pool);
+		std::shared_ptr<LiveOsdContext> context;
 		{
 			std::lock_guard lock(profiles_->mutex);
 			auto& entry = profiles_->entries[path];
@@ -788,7 +810,13 @@ void Server::InstallProfile(const std::string& path, std::string pipeline, std::
 			generation = entry.generation;
 			entry.audio = audio;
 			entry.identity = identity;
+			context = entry.osd;
+			context->store(std::make_shared<const OsdContext>(std::move(osd)));
 		}
+		if (!producer.empty())
+			producers_->Attach(factory, std::move(producer), context);
+		else
+			AttachOsd(factory, context, server_configs_->osd, server_configs_->ptz_controller);
 		using Attachment = std::pair<std::shared_ptr<Profiles>, Profiles::Generation>;
 		const unsigned bits = audio && audio->format->variant == "G726" ? audio->format->bitrate / 8 : 0;
 		g_signal_connect_data(factory, "media-configure", G_CALLBACK((+[](GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
@@ -1057,6 +1085,7 @@ Server::~Server()
 
 void Server::Shutdown()
 {
+	if (producers_) producers_->Stop();
 	if (session_cleanup_)
 	{
 		g_source_destroy(session_cleanup_);

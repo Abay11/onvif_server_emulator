@@ -83,10 +83,13 @@ rate from 1 to 120 fps and quality from 0 to 10. The encoder rounds quality
 to the nearest step on GStreamer’s 0–100 scale. The bundled profiles use
 1280×720 and 640×480. Manual RTSP aliases use 640×320.
 
-Matching synthetic video settings share one on-demand JPEG encoder across
-profile mounts. Each mount handles its own audio and metadata tracks. The
-producer stops after its last media instance disconnects. File input through
-`fileStreaming` uses an independent JPEG decoder and encoder per active profile.
+Matching synthetic video settings and effective [Media2 OSD output](MEDIA2_OSD.md)
+share one on-demand JPEG encoder across profile mounts. Each mount handles its
+own audio and metadata tracks. On an OSD change, the RTSP worker prepares
+compatible producers and switches the existing subscriptions while carrying
+forward their video timestamps. Producers stop after their last subscriber leaves.
+File input through `fileStreaming` uses an independent JPEG decoder and encoder
+per active profile and refreshes the compositor from the committed catalog.
 See [video and file input](../BUILD.md#video-and-file-input) for sequence syntax.
 
 ### Upgrade saved video configuration

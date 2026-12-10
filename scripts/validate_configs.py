@@ -14,6 +14,7 @@ except ImportError:
     sys.exit("Install validation dependencies: python3 -m pip install -r schemas/requirements.txt")
 
 SCHEMAS_DIR = Path(__file__).resolve().parents[1] / "schemas"
+OPTIONAL_FILES = {"osd.config", "osd_state.json"}
 
 
 def parse_json(text):
@@ -131,7 +132,8 @@ def main(argv=None):
     files = []
     for path in args.paths:
         if path.is_dir():
-            files.extend(path / filename for filename in validators)
+            files.extend(path / filename for filename in validators
+                         if filename not in OPTIONAL_FILES or (path / filename).exists())
             for extra in sorted(path.glob("*.config")):
                 if extra.name not in validators:
                     print(f"{extra}: no schema registered for this filename", file=sys.stderr)

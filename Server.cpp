@@ -1,3 +1,4 @@
+#include "utility/OsdCatalog.h"
 #include "onvif/PtzController.h"
 #include <filesystem>
 #include <set>
@@ -130,6 +131,15 @@ void Server::init(std::function<void()> reboot)
 	MediaProfilesManager()->InitializeProfileCapacity(
 			media2_config->get<int>("GetServiceCapabilities2.ProfileCapabilities.MaximumNumberOfProfiles"));
 	profiles_config_ = MediaProfilesManager()->SharedConfigs();
+	server_configs_->osd = std::make_shared<osd::Catalog>(configs_dir, server_configs_->HttpAddress());
+	http_server_->resource["^/onvif/osd-images/([A-Za-z0-9_-]+)$"]["GET"] =
+			[catalog = server_configs_->osd](auto response, auto request) {
+				const auto image = catalog->Assets().find(request->path_match[1].str());
+				if (image == catalog->Assets().end())
+					response->write(SimpleWeb::StatusCode::client_error_not_found, "");
+				else
+					response->write(SimpleWeb::StatusCode::success_ok, image->second.png, {{"Content-Type", "image/png"}});
+			};
 	auto archive = std::make_shared<RecordingArchive>(
 			configs_dir + "recording_archive.json", std::chrono::system_clock::now, std::mt19937_64{std::random_device{}()},
 			RecordingArchive::Steady::now, [log = logger_](const std::string& error) {
@@ -307,15 +317,20 @@ void Server::init(std::function<void()> reboot)
 						if (channel.template get<std::string>("token") == owner)
 							receive = outputSettings(channel, manager->GetConfigByToken(output, "AudioOutput").template get<int>("OutputLevel"));
 				}
-				rtspServer_->ConfigureChannelProfile(path, video, std::move(audio), std::move(settings), std::move(receive), validateOnly);
+				auto context = video ? rtsp::ProfileOsdContext(*MediaProfilesManager(),
+						profile.template get<std::string>("token")) : rtsp::OsdContext{};
+				rtspServer_->ConfigureChannelProfile(path, video, std::move(audio), std::move(settings),
+						std::move(receive), validateOnly, std::move(context));
 			});
 	Metadata()->Refresh(true);
 	Metadata()->Refresh();
+	rtspServer_->ConfigureAliasOsd(rtsp::AliasOsdContexts(*MediaProfilesManager()));
 	MediaProfilesManager()->ReaderWriter()->BeforePublish([this] { Metadata()->Refresh(true); });
 	MediaProfilesManager()->ReaderWriter()->OnSave([this] {
 		ptz::UpdateRoutes(*MediaProfilesManager(), *server_configs_->ptz_controller,
 				PTZService()->Configs()->get_child("Nodes"));
 		Metadata()->Refresh();
+		rtspServer_->ConfigureAliasOsd(rtsp::AliasOsdContexts(*MediaProfilesManager()));
 		try
 		{
 			server_configs_->archive->SetProfiles(RecordingSources());

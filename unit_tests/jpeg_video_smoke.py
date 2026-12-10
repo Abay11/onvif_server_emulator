@@ -155,7 +155,7 @@ def jpeg_frames(packets, payload, resolution):
                 frame = []
 
 
-def decode(frame, payload):
+def decode(frame, payload, full=False):
     from gi.repository import Gst
     pipeline = Gst.parse_launch(f"appsrc name=input format=time caps=application/x-rtp,media=video,"
                                 f"clock-rate=90000,encoding-name=JPEG,payload={payload} ! "
@@ -169,7 +169,9 @@ def decode(frame, payload):
         sample = pipeline.get_by_name("output").emit("try-pull-sample", 3 * Gst.SECOND)
         assert sample, "RTP/JPEG frame did not decode"
         info = sample.get_caps().get_structure(0)
-        return (info.get_value("width"), info.get_value("height")), sample.get_buffer().extract_dup(0, 3)
+        buffer = sample.get_buffer()
+        return (info.get_value("width"), info.get_value("height")), buffer.extract_dup(
+            0, buffer.get_size() if full else 3)
     finally:
         pipeline.set_state(Gst.State.NULL)
 
@@ -193,6 +195,146 @@ def check_live(config):
             resolution = (640, 320)
             assert decode(next(jpeg_frames(packets, pay, resolution)), pay)[0] == resolution
     print("PASS decodable JPEG profile and manual streams, track combinations and shared producer lifetime")
+
+
+def crop(frame, width, left, top, size=(160, 48)):
+    w, h = size
+    return b"".join(frame[3 * (y * width + left):3 * (y * width + left + w)] for y in range(top, top + h))
+
+
+def red_background(pixels):
+    return sum(r > 160 and g < 95 and b < 95 for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3])) > 400
+
+
+def await_crop(frames, payload, region, predicate):
+    for _ in range(90):
+        frame = next(frames)
+        (width, _), pixels = decode(frame, payload, full=True)
+        result = crop(pixels, width, *region)
+        if predicate(result):
+            return result
+    raise AssertionError(f"OSD region {region} did not reach the expected state")
+
+
+def check_osd_regroup(config):
+    from media2_osd_smoke import admin_change, admin_overlay, admin_source, create_osd, delete_osd, options
+    log = config.parent / "server.log"
+    region = (640, 180)
+    address = {token: uri("media", token) for token in (MAIN, "Shared", "ProfileToken0_1")}
+    with video_packets(address[MAIN], [b"video", b"audio", b"application"]) as (pay, packets):
+        frames = jpeg_frames(packets, pay, RESOLUTION)
+        before = await_crop(frames, pay, region, lambda _: True)
+        with video_packets(address["Shared"], [b"video"]) as (shared_pay, shared_packets):
+            shared = jpeg_frames(shared_packets, shared_pay, RESOLUTION)
+            assert await_crop(shared, shared_pay, region, lambda _: True) == before
+            initial_count = log.read_text().count("Created live video producer")
+            with video_packets(address["ProfileToken0_1"], [b"video", b"audio", b"application"]) as (other_pay, other_packets):
+                other = jpeg_frames(other_packets, other_pay, RESOLUTION)
+                unaffected = await_crop(other, other_pay, region, lambda _: True)
+                before_split = log.read_text().count("Created live video producer")
+                assert before_split == initial_count + 1
+                identifier = admin_change(admin_source(), "create", overlay=admin_overlay())["token"]
+                main_label = await_crop(frames, pay, region, red_background)
+                shared_label = await_crop(shared, shared_pay, region, red_background)
+                assert main_label != shared_label, "Already open streams display the same stream number"
+                assert await_crop(other, other_pay, region, lambda _: True) == unaffected
+                assert log.read_text().count("Created live video producer") == before_split + 2
+                delete_osd(identifier)
+                assert await_crop(frames, pay, region, lambda pixels: pixels == before) == before
+                assert await_crop(shared, shared_pay, region, lambda pixels: pixels == before) == before
+                assert log.read_text().count("Created live video producer") == before_split + 3
+            assert await_crop(frames, pay, region, lambda pixels: pixels == before) == before
+        # The local image is visible and removable on this same RTP stream.
+        image, = values(options(), "ImagePath")
+        identifier = create_osd(image=image)
+        changed = await_crop(frames, pay, region, lambda pixels: pixels != before)
+        assert any(r > 220 and g > 170 and b < 180
+                   for r, g, b in zip(changed[::3], changed[1::3], changed[2::3]))
+        delete_osd(identifier)
+        await_crop(frames, pay, region, lambda pixels: pixels == before)
+    alias_resolution = (640, 320)
+    alias_region = (240, 80)
+    alias_base = "rtsp://127.0.0.1:8554/Live&"
+    with video_packets(alias_base + "HighStream", [b"video", b"audio"]) as (high_pay, high_packets):
+        high = jpeg_frames(high_packets, high_pay, alias_resolution)
+        with video_packets(alias_base + "LowStream", [b"video"]) as (low_pay, low_packets):
+            low = jpeg_frames(low_packets, low_pay, alias_resolution)
+            identifier = create_osd(label="", fields=("Stream",), x=-.25)
+            try:
+                assert await_crop(high, high_pay, alias_region, red_background) != await_crop(
+                    low, low_pay, alias_region, red_background)
+            finally:
+                delete_osd(identifier)
+    print("PASS WebUI changes in open RTSP sessions, OSD producer split/rejoin, source isolation and local image")
+
+
+def check_ptz_osd(binary, directory):
+    from media2_osd_smoke import SOURCE, OTHER, osds
+    from ptz_smoke import MAIN, SECOND, configure, ptz, status, vector, wait_position, web_request, xml
+
+    config = configure(directory)
+    seed = config / "osd.config"
+    setup = json.loads(seed.read_text())
+    setup["overlays"] = [
+        {"source": SOURCE, "textType": "DateAndTime", "position": "UpperLeft"},
+        {"source": SOURCE, "position": "LowerLeft", "fields": ["PtzCoordinates"]},
+        {"source": OTHER, "position": "LowerLeft", "fields": ["PtzCoordinates"]},
+        {"source": SOURCE, "position": "Custom", "x": 0, "y": .5, "fields": ["PtzOperation"],
+         "fontSize": 32, "background": {"red": 255, "green": 0, "blue": 0, "transparency": 0}},
+    ]
+    write_json(seed, setup)
+    settings = config / "ptz.config"
+    ptz_settings = json.loads(settings.read_text())
+    initial = json.loads((ROOT / "server_configs/ptz.config").read_text())["InitialState"]
+    initial["tours"][0]["spots"][0]["stay"] = 4
+    ptz_settings["InitialState"] = initial
+    write_json(settings, ptz_settings)
+    common = config / "common.config"
+    frame = config / "solid.jpeg"
+    subprocess.run(["gst-launch-1.0", "-q", "videotestsrc", "num-buffers=1", "pattern=blue", "!",
+                    "video/x-raw,format=I420,width=160,height=80", "!", "jpegenc", "!", "filesink",
+                    f"location={frame}"], check=True, timeout=10)
+    write_json(common, {**json.loads(common.read_text()), "fileStreaming": {"enabled": True, "filePath": str(frame)}})
+    with running(binary, config):
+        assert len(osds(source=SOURCE)) == 3
+        with video_packets(uri("media", MAIN), [b"video", b"audio", b"application"]) as (pay, packets):
+            frames = jpeg_frames(packets, pay, RESOLUTION)
+            date_region = (4, 4, (275, 34))
+            date = await_crop(frames, pay, date_region, lambda _: True)
+            assert any(r > 180 and g > 180 for r, g in zip(date[::3], date[1::3]))
+            await_crop(frames, pay, date_region, lambda value: value != date)
+            coordinates = (4, 674, (360, 42))
+            operation_region = (640, 180, (350, 48))
+            idle = await_crop(frames, pay, operation_region, lambda p: not red_background(p))
+            before = await_crop(frames, pay, coordinates, lambda _: True)
+
+            with video_packets(uri("media", SECOND), [b"video", b"audio", b"application"]) as (p2, packets2):
+                frames2 = jpeg_frames(packets2, p2, RESOLUTION)
+                unaffected = await_crop(frames2, p2, coordinates, lambda _: True)
+                start, _ = status(SECOND)
+                ptz("ContinuousMove", MAIN, vector("Velocity", (.2, .1), .1) + xml("Timeout", "PT4S"))
+                moving = await_crop(frames, pay, operation_region, red_background)
+                await_crop(frames, pay, coordinates, lambda value: value != before)
+                assert status(SECOND)[0] == start
+                assert await_crop(frames2, p2, coordinates, lambda _: True) == unaffected
+                ptz("Stop", MAIN, xml("PanTilt", "true") + xml("Zoom", "true"))
+                await_crop(frames, pay, operation_region, lambda value: value == idle)
+
+            ptz("GotoPreset", MAIN, xml("PresetToken", "preset-1") + vector("Speed", (.15, .15), .15))
+            recall = await_crop(frames, pay, operation_region, red_background)
+            assert recall != moving
+            ptz("Stop", MAIN, xml("PanTilt", "true") + xml("Zoom", "true"))
+            await_crop(frames, pay, operation_region, lambda value: value == idle)
+            ptz("AbsoluteMove", MAIN, vector("Position", (-.5, 0), .2))
+            wait_position((-.5, 0, .2))
+            tour = xml("PresetTourToken", "tour-1")
+            ptz("OperatePresetTour", MAIN, tour + xml("Operation", "Start"))
+            # A late part of the tour label lies beyond the shorter movement and recall labels.
+            await_crop(frames, pay, (950, 180, (60, 48)), red_background)
+            assert web_request(MAIN)["status"]["tour"]["phase"] == "Dwell"
+            ptz("OperatePresetTour", MAIN, tour + xml("Operation", "Stop"))
+            await_crop(frames, pay, operation_region, lambda value: value == idle)
+    print("PASS file-backed date/time, independent PTZ coordinates, motion, preset recall and tour dwell in decoded frames")
 
 
 def check_encoder_updates(binary, config):
@@ -302,7 +444,7 @@ def check_access(binary, config, encoders):
 
 
 def fixture(config):
-    shutil.copytree(ROOT / "server_configs", config)
+    shutil.copytree(ROOT / "server_configs", config, ignore=shutil.ignore_patterns("osd_state.json"))
     common = config / "common.config"
     settings = json.loads(common.read_text())
     settings.update(authentication="none")
@@ -320,7 +462,7 @@ def fixture(config):
     low.pop("Metadata", None)
     local["media"]["MediaProfiles"].append({
         "Name": "Shared video", "token": "Shared", "fixed": False,
-        "VideoSource": main["VideoSource"], "VideoEncoder": main["VideoEncoder"]})
+        "VideoSource": main["VideoSource"], "VideoEncoder": main["VideoEncoder"], "PTZ": main["PTZ"]})
     write_json(topology, document)
 
 
@@ -418,7 +560,7 @@ def check_migration_and_replay(binary, original):
     for _ in range(2):
         with running(binary, converted):
             info = call("search", "GetRecordingInformation", f"<t:RecordingToken>{recording_token}</t:RecordingToken>")
-            assert values(info, "TrackToken") == ["Video", "Audio", "Metadata"]
+            assert sorted(values(info, "TrackToken")) == ["Audio", "Metadata", "Video"]
             assert values(info, "RecordingToken") == [recording_token]
             assert [datetime.fromisoformat(value) for value in values(info, "EarliestRecording")] == [start]
             assert [datetime.fromisoformat(value) for value in values(info, "LatestRecording")] == [start + timedelta(seconds=7)]
@@ -429,10 +571,14 @@ def check_migration_and_replay(binary, original):
             for second, instant in ((0, "2024-01-02T00:00:00Z"), (5, "2024-01-02T03:00:05+03:00")):
                 result = attributes(instant, selector)
                 assert values(result, "RecordingToken") == [recording_token]
-                assert values(result, "TrackToken") == ["Video", "Audio", "Metadata"]
-                assert values(result, "Width") == ["800"] and values(result, "Height") == ["600"]
-                assert values(result, "Encoding") == ["JPEG", "G711"]
-                assert values(result, "Framerate") == ["15"]
+                attributes_by_track = {values(track, "TrackToken")[0]: track
+                                       for track in result.iter(f"{{{TT}}}TrackAttributes")}
+                assert set(attributes_by_track) == {"Video", "Audio", "Metadata"}
+                video = attributes_by_track["Video"]
+                assert values(video, "Width") == ["800"] and values(video, "Height") == ["600"]
+                assert values(video, "Encoding") == ["JPEG"]
+                assert values(attributes_by_track["Audio"], "Encoding") == ["G711"]
+                assert values(video, "Framerate") == ["15"]
                 for key, offset in (("From", second), ("Until", second + 2)):
                     assert [datetime.fromisoformat(value) for value in values(result, key)] == [
                         start + timedelta(seconds=offset)]
@@ -481,8 +627,11 @@ def main():
             assert values(scopes, "ScopeItem") and not any("Profile/Streaming" in s for s in values(scopes, "ScopeItem"))
             encoders = {service: describe_encoder(service) for service in ("media", "media2")}
             check_live(config)
+        with running(binary, config):
+            check_osd_regroup(config)
         check_access(binary, config, encoders)
         check_file(binary, config)
+        check_ptz_osd(binary, Path(directory) / "osd-ptz")
         check_migration_and_replay(binary, config)
         check_encoder_updates(binary, config)
 

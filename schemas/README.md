@@ -35,13 +35,13 @@ Validate a copied configuration directory or selected files:
     server_configs/common.config 'server_configs/recording_search.config'
 ```
 
-A directory check requires all registered files and rejects unknown `.config`
+A directory check requires the registered startup files and rejects unknown `.config`
 filenames. Individual file checks select the schema by filename. Errors include
 the file and a JSON Pointer to the failing field. Exit status is `0` on success,
 `1` on validation/file errors, and `2` on invalid command-line arguments.
 Duplicate JSON properties and non-JSON constants such as `NaN` are rejected.
-The checker never rewrites configuration and is not run automatically at server
-startup. The server now invokes the same checker before persisting its managed
+The checker never rewrites configuration. The server validates OSD files at
+startup and also invokes the same checker before persisting its managed
 configuration; Python 3, jsonschema and referencing are runtime dependencies for
 that save gate. CMake checks the imports and Docker dev/build/runtime stages
 include the required Debian packages. The main validator dependency and its `referencing` dependency
@@ -196,3 +196,7 @@ python3 unit_tests/config_validation_browser.py
 This checks that Save opens the schema-error modal, details exclude values,
 closing it preserves the draft, local required-field failures use the modal,
 Escape dismisses it, and saving succeeds after correction and reload.
+
+The optional `osd.config` describes the startup seeds and local image catalog.
+`osd_state.json` is the authoritative runtime catalog once saved, including when
+its overlay array is empty. Directory checks validate these files when present.

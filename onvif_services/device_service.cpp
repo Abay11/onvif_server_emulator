@@ -1,3 +1,4 @@
+#include "media2_service.h"
 #include "device_service.h"
 #include "receiver_service.h"
 #include "ptz_service.h"
@@ -353,6 +354,12 @@ struct GetServicesHandler : public OnvifRequestBase
 			{
 				envelope_tree.put("<xmlattr>.xmlns:tptz", SERVICE_URI::PTZ);
 				xml_service_node.add_child("tds:Capabilities.tptz:Capabilities", ptz::Capabilities());
+			}
+			else if (isNeedIncludeCaps && ns == SERVICE_URI::MEDIA2)
+			{
+				envelope_tree.put("<xmlattr>.xmlns:tr2", SERVICE_URI::MEDIA2);
+				xml_service_node.add_child("tds:Capabilities.tr2:Capabilities", media2::Capabilities(
+						*server_.Media2Service()->Configs(), *server_.MediaProfilesManager(), *server_config_));
 			}
 			else if (isNeedIncludeCaps && ns == SERVICE_URI::REPLAY)
 			{

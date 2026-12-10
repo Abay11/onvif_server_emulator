@@ -1,4 +1,5 @@
 #include "PtzUi.h"
+#include "OsdUi.h"
 #include "AdminUi.h"
 #include "WebAuthentication.h"
 #include "../Server.h"
@@ -9,6 +10,7 @@
 #include "../utility/AnalyticsRules.h"
 #include "../utility/ApplicationReboot.h"
 #include "../utility/MediaProfilesManager.h"
+#include "../utility/OsdCatalog.h"
 #include "../utility/ChannelTopology.h"
 #include "AdminAssets.h"
 #include "DetectorUi.h"
@@ -77,6 +79,8 @@ std::string RenderPage(const Page& selected)
 	}
 	if (!selected.script.empty())
 		scripts << "  <script src=\"/admin/" << selected.script << "\" defer></script>\n";
+	if (selected.Id() == "channels")
+		scripts << "  <script src=\"/admin/osd.js\" defer></script>\n";
 	std::string html(admin_assets::Shell);
 	for (const auto& [placeholder, value] :
 			{std::pair{"%TITLE%", std::string(selected.label)}, {"%NAVIGATION%", navigation.str()},
@@ -442,6 +446,7 @@ void RegisterAdminUi(IOnvifServer& server)
 	asset(R"(^/admin/journal\.js$)", admin_assets::Journal, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/detectors\.js$)", admin_assets::Detectors, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/configuration\.js$)", admin_assets::Configuration, "text/javascript; charset=utf-8");
+	asset(R"(^/admin/osd\.js$)", admin_assets::Osd, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/ptz\.js$)", admin_assets::Ptz, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/users\.js$)", admin_assets::Users, "text/javascript; charset=utf-8");
 	asset("^/admin/login/?$", admin_assets::Login, "text/html; charset=utf-8");
@@ -892,6 +897,79 @@ void RegisterAdminUi(IOnvifServer& server)
 	};
 	http->resource["^/admin/api/ptz$"]["POST"] = [ptzRequest](Response response, Request request) {
 		ptzRequest(response, request, true);
+	};
+
+	const auto osdRequest = [catalog = cfg->osd, manager, logger](Response response, Request request, bool write) {
+		const auto error = [&](Status status, std::string_view code, std::string_view message) {
+			Tree body;
+			body.put("code", std::string(code));
+			body.put("error", std::string(message));
+			Json(response, status, Encode(body));
+		};
+		if (!catalog)
+			return error(Status::server_error_service_unavailable, "unavailable", "OSD is unavailable");
+		if (write && !SameOrigin(request, "osd"))
+			return error(Status::client_error_forbidden, "origin", "Same-origin admin request required");
+		try
+		{
+			if (write)
+			{
+				const auto type = request->header.find("Content-Type");
+				if (type == request->header.end() || type->second != "application/json")
+					return error(Status::client_error_unsupported_media_type, "content_type", "Expected application/json");
+				if (request->content.size() > 32768)
+					return error(Status::client_error_payload_too_large, "body_size", "OSD requests are limited to 32 KiB");
+				const auto body = request->content.string();
+				const auto first = body.find_first_not_of(" \t\r\n");
+				if (first == std::string::npos || body[first] != '{')
+					return error(Status::client_error_bad_request, "json", "Expected a JSON object");
+				std::istringstream input(body);
+				Tree command;
+				boost::property_tree::read_json(input, command);
+				return Json(response, Status::success_ok, web::ChangeOsd(*manager, *catalog, command));
+			}
+			if (request->query_string.empty())
+				return Json(response, Status::success_ok, web::ReadOsd(*manager, *catalog, {}));
+			const auto query = request->parse_query_string();
+			if (query.size() != 1 || query.count("source") != 1 || query.find("source")->second.empty())
+				return error(Status::client_error_bad_request, "source", "Select one video source configuration");
+			Json(response, Status::success_ok, web::ReadOsd(*manager, *catalog, query.find("source")->second));
+		}
+		catch (const osd::Error& failure)
+		{
+			switch (failure.fault)
+			{
+			case osd::Fault::NoConfig:
+				return error(Status::client_error_not_found, "not_found", failure.what());
+			case osd::Fault::MaxOSDs:
+				return error(Status::client_error_conflict, "capacity", failure.what());
+			case osd::Fault::Conflict:
+				return error(Status::client_error_conflict, "conflict", failure.what());
+			case osd::Fault::Persistence:
+				return error(Status::server_error_insufficient_storage, "storage", failure.what());
+			case osd::Fault::ConfigModify:
+				return error(Status::client_error_unprocessable_entity, "settings", failure.what());
+			}
+		}
+		catch (const boost::property_tree::ptree_error&)
+		{
+			error(Status::client_error_bad_request, "json", "Invalid JSON or missing OSD settings");
+		}
+		catch (const std::invalid_argument& failure)
+		{
+			error(Status::client_error_bad_request, "field", failure.what());
+		}
+		catch (const std::exception& failure)
+		{
+			logger->Error(std::string("OSD administration failed: ") + failure.what());
+			error(Status::server_error_internal_server_error, "internal", "OSD settings are unavailable");
+		}
+	};
+	http->resource["^/admin/api/osd$"]["GET"] = [osdRequest](Response response, Request request) {
+		osdRequest(response, request, false);
+	};
+	http->resource["^/admin/api/osd$"]["POST"] = [osdRequest](Response response, Request request) {
+		osdRequest(response, request, true);
 	};
 
 	// Wrap every registered administration handler, including write APIs and method errors.

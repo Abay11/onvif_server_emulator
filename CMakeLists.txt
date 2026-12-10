@@ -25,6 +25,7 @@ add_definitions(-DBOOST_ASIO_USE_TS_EXECUTOR_AS_DEFAULT) # helps to solve errors
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GSTREAMER REQUIRED gstreamer-rtsp-server-1.0>=1.20 gstreamer-rtsp-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-rtp-1.0 gstreamer-sdp-1.0)
+pkg_check_modules(PANGO REQUIRED IMPORTED_TARGET pangocairo)
 message(STATUS "gstreamer lib dir: ${GSTREAMER_LIBRARY_DIRS}")
 message(STATUS "gstreamer include dir ${GSTREAMER_INCLUDE_DIRS}")
 include_directories(${GSTREAMER_INCLUDE_DIRS})
@@ -75,6 +76,7 @@ FILE(GLOB SERVICES_SRC
 	"onvif_services/imaging_service.cpp"
 	"onvif_services/imaging_service.h"
 	"onvif_services/media2_service.cpp"
+	"onvif_services/osd_handlers.cpp"
 	"onvif_services/media2_service.h"
 	"onvif_services/media_service.cpp"
 	"onvif_services/metadata_handlers.cpp"
@@ -174,6 +176,7 @@ add_library(onvif_server STATIC
 	utility/StreamTransport.h
 	utility/StreamTransport.cpp
 	utility/ReplayConfiguration.cpp
+	utility/OsdCatalog.cpp
 	utility/RtspHttpTunnel.h
 	utility/RtspHttpTunnel.cpp
 	utility/TlsContext.cpp
@@ -184,6 +187,8 @@ add_library(onvif_server STATIC
 	web/AdminUi.h
 	web/PtzUi.cpp
 	web/PtzUi.h
+	web/OsdUi.cpp
+	web/OsdUi.h
 	web/WebAuthentication.cpp
 	web/WebAuthentication.h
 	utility/ConfigValidation.cpp
@@ -212,6 +217,7 @@ add_library(onvif_server STATIC
 	rtsp/ReceiverConnections.cpp
 	rtsp/ReceiverConnections.h
 	rtsp/VideoProducerPool.cpp
+	rtsp/OsdRenderer.cpp
 	rtsp/VideoProducerPool.h
 	include/onvif_services/service_configs.h
     src/onvif_services/service_configs.cpp
@@ -255,6 +261,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/web/journal.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/detectors.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/osd.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html" ADMIN_SHELL)
@@ -266,6 +273,7 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/app.js" ADMIN_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/journal.js" JOURNAL_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/detectors.js" DETECTORS_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js" CONFIGURATION_JS)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/osd.js" OSD_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js" USERS_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js" PTZ_JS)
 foreach(page overview configuration channels network users recordings ptz detectors journal system)
@@ -284,7 +292,7 @@ include_directories(main
 )
 	
 target_compile_options(main PUBLIC "${GSTREAMER_CFLAGS}")
-target_link_libraries(onvif_server PUBLIC OpenSSL::Crypto OpenSSL::SSL)
+target_link_libraries(onvif_server PUBLIC OpenSSL::Crypto OpenSSL::SSL PkgConfig::PANGO)
 target_link_libraries(main PUBLIC
 	onvif_server
 	${GSTREAMER_LIBRARIES}

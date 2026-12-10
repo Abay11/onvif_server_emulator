@@ -86,6 +86,54 @@ A successful request returns `{"status":"saved"}`. Invalid input returns
 400, a cross-origin mutation returns 403, and a failed archive write returns
 507. Fill commits the complete selection in one write.
 
+## Live video OSD
+
+Open **NVR Channels → Live video OSD** and select an active channel and video
+source configuration. The panel lists the affected profiles, the saved
+overlays, and the total and per-type limits. A source configuration can have
+overlays even before a profile uses it. Topology changes pending restart
+appear in the saved topology editor.
+
+Use **Add overlay**, **Edit**, or **Delete** to manage overlays, including
+bundled defaults. Plain text supports ordered dynamic fields. The date and
+time types use UTC and offer the Media2 formats. Custom placement uses
+coordinates from −1 to 1. Text color and background each have independent
+RGB values and transparency, from 0 (opaque) to 255 (invisible). Image
+overlays use installed PNG assets. Saves apply to open live streams and persist
+across restart. Use **Reload OSD** to pick up Media2 changes. If a change
+conflicts with a draft, **Review current overlays** retrieves the committed
+version and keeps the draft available.
+
+### OSD administration API
+
+- `GET /admin/api/osd` returns the active `channels` with their video
+  source configurations and profiles. Each entry has a token and name.
+- `GET /admin/api/osd?source=<configuration-token>` returns `source`,
+  `revision`, `overlays`, `options`, and `usage`. The options describe the
+  choices, numeric bounds, installed image IDs, and capacities. Usage gives
+  the total and per-type counts.
+- `POST /admin/api/osd` accepts a JSON object with `action` (`create`,
+  `update`, or `delete`), `source`, and the revision returned by GET. Include
+  `token` for update and delete. Include `overlay` for create and update.
+  A successful create returns the assigned `token`. Update and delete return
+  `{"status":"saved"}`.
+
+An overlay has a `position` and, for `Custom`, numeric `x` and `y`.
+Send `image` with an installed asset ID for an image. For text, send
+`textType`, `fontSize`, `family`, and `foreground` and `background` color
+objects with numeric `red`, `green`, `blue`, and `transparency`. Send the
+applicable `dateFormat` and `timeFormat` for clock types. For Plain, send
+`text` and an ordered `fields` array. Use an empty array to clear the
+dynamic fields.
+
+These routes require an enabled administrator's browser session. POST also
+requires a same-origin request with `Content-Type: application/json` and
+`X-ONVIF-Admin: osd`. Errors include HTTP 404 for an unknown source or
+overlay, 409 for a stale revision or capacity limit, 422 for unsupported
+settings, and 507 for a failed durable write. Media2 and the WebUI share the
+same durable catalog. See [Media2 on-screen display](MEDIA2_OSD.md) for
+options, available fields, and verification.
+
 ## PTZ
 
 Open **PTZ** and select a channel and a compatible media profile. Channels

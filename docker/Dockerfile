@@ -92,7 +92,7 @@ FROM toolchain AS dev
 COPY --from=metadata-runtime /usr/local/ /usr/local/
 ENV GST_PLUGIN_PATH=/usr/local/lib/gstreamer-1.0
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3-jsonschema python3-lxml python3-xmlschema python3-gi gir1.2-gst-rtsp-server-1.0 \
+    && apt-get install -y --no-install-recommends libpango1.0-dev python3-jsonschema python3-lxml python3-xmlschema python3-gi gir1.2-gst-rtsp-server-1.0 \
     && rm -rf /var/lib/apt/lists/* \
     && gst-inspect-1.0 appsrc \
     && gst-inspect-1.0 rtponvifmetadatapay
@@ -100,7 +100,7 @@ RUN apt-get update \
 FROM toolchain AS build
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3-jsonschema \
+    && apt-get install -y --no-install-recommends libpango1.0-dev python3-jsonschema \
     && rm -rf /var/lib/apt/lists/*
 
 ARG CMAKE_BUILD_TYPE=Debug
@@ -128,7 +128,7 @@ FROM metadata-runtime AS app-runtime
 # have its exact source version in the current signed Debian Sources indexes.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends python3-jsonschema \
+    && apt-get install -y --no-install-recommends libcairo2 libpango-1.0-0 libpangocairo-1.0-0 python3-jsonschema \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -150,6 +150,11 @@ bypassing automatic mode. Canvas geometry editing uses canonical source
 bounds and native rule parameters; see [Detector administration](DETECTORS_UI.md). See
 [Administration WebUI](WEB_UI.md) for endpoints, access, assets and validation.
 
+The Live video OSD panel reads the active video source configurations and uses
+the same durable catalog as Media2. Source-scoped revisions cover writes from
+both interfaces. The RTSP compositor reads newly published snapshots in open
+sessions. See [Live video OSD](WEB_UI.md#live-video-osd).
+
 ## SOAP Request Handling
 
 Most services inherit from `IOnvifService`. `OnvifServiceFactory` maps a service URI
@@ -277,10 +282,17 @@ initialization. Hello/Bye/Resolve and IPv6 discovery are not implemented.
 
 ## Media Streams and Recordings
 
-Live profile URIs use a stable path per profile. Matching synthetic streams
+Live profile URIs use a stable path per profile. Synthetic streams with matching
+encoding and effective [Media2 OSD output](MEDIA2_OSD.md)
 share a video producer before RTP payloading. The fixed `/Live&HighStream`
 and `/Live&LowStream` mounts remain available for manual clients. Replay
 uses an archive-specific path resolved by ONVIF Replay Control.
+
+The OSD catalog serializes mutations and replaces the state file before publishing
+a read-only snapshot. The live compositor uses the active profile’s source
+configuration, channel and PTZ node. The RTSP worker regroups subscriptions when
+output diverges or becomes compatible. File-backed and alias streams refresh
+from the same snapshot inside their compositor.
 
 Live video and replay use baseline JPEG over RTP. The catalogs and archive
 snapshots supply resolution, frame rate, and JPEG quality. Both Media services

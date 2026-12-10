@@ -77,7 +77,7 @@ def wait_position(expected, profile=MAIN):
 def copy_configuration(directory):
     config = directory / "config"
     shutil.copytree(ROOT / "server_configs", config,
-                    ignore=shutil.ignore_patterns("ptz_state.json", "recording_archive.json"))
+                    ignore=shutil.ignore_patterns("ptz_state.json", "recording_archive.json", "osd_state.json"))
     path = config / "common.config"
     common = json.loads(path.read_text())
     common["authentication"] = "none"

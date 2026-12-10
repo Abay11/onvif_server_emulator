@@ -1,4 +1,5 @@
 #include "../utility/ChannelTopology.h"
+#include "../rtsp/OsdRenderer.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../utility/PtzInventory.h"
 
@@ -117,6 +118,48 @@ BOOST_AUTO_TEST_CASE(BundledChannels)
 	BOOST_CHECK_EQUAL(topology.Owner("VideoSources", "VideoSource0"), "Channel0");
 	BOOST_CHECK_EQUAL(topology.Owner("MediaProfiles", "ProfileToken1"), "Channel0");
 	BOOST_CHECK_EQUAL(topology.Owner("AudioOutputs", "AudioOutput_Channel0"), "Channel0");
+}
+
+BOOST_AUTO_TEST_CASE(OsdLiveContextsFollowVideoProfileOrderAndPtzAssociation)
+{
+	using namespace osrv::rtsp;
+	auto document = TopologyWithVideoOnlyChannels(2);
+	auto& second = document.get_child("channels").back().second;
+	auto& first = document.get_child("channels").front().second;
+	auto node = first.get_child("media.PTZ").front().second;
+	node.put("token", "PtzConfig_2");
+	node.put("NodeToken", "PTZNodeToken_2");
+	second.get_child("media.PTZ").push_back({"", node});
+	ptree compatibility;
+	compatibility.push_back({"", ptree("PTZNodeToken_2")});
+	auto& secondSource = second.get_child("media.VideoSource").front().second;
+	secondSource.put_child("CompatiblePtzNodes", compatibility);
+	auto& secondProfile = second.get_child("media.MediaProfiles").front().second;
+	secondProfile.put("PTZ", "PtzConfig_2");
+	TemporaryTopology path;
+	path.Write(document);
+	utility::media::MediaProfilesManager manager(Bundled);
+	manager.ActivateTopology(path.path.string());
+	const auto main = ProfileOsdContext(manager, "ProfileToken0");
+	const auto low = ProfileOsdContext(manager, "ProfileToken1");
+	const auto alternate = ProfileOsdContext(manager, "Profile1");
+	BOOST_CHECK_EQUAL(main.channel, 1);
+	BOOST_CHECK_EQUAL(main.stream, 1);
+	BOOST_CHECK_EQUAL(low.stream, 2);
+	BOOST_CHECK_EQUAL(main.source, low.source);
+	BOOST_CHECK_EQUAL(alternate.channel, 2);
+	BOOST_CHECK_EQUAL(alternate.stream, 1);
+	BOOST_CHECK_NE(main.node, alternate.node);
+	BOOST_CHECK(!alternate.node.empty());
+	auto aliases = AliasOsdContexts(manager);
+	BOOST_CHECK(aliases[0] == main);
+	BOOST_CHECK(aliases[1] == low);
+	manager.GetProfileByToken("ProfileToken0").put("Name", "Renamed");
+	BOOST_CHECK(ProfileOsdContext(manager, "ProfileToken0") == main);
+	manager.GetProfileByToken("ProfileToken1").erase("PTZ");
+	BOOST_CHECK(ProfileOsdContext(manager, "ProfileToken1").node.empty());
+	manager.GetProfileByToken("ProfileToken1").erase("VideoEncoder");
+	BOOST_CHECK(AliasOsdContexts(manager)[1] == main);
 }
 
 BOOST_AUTO_TEST_CASE(AudioOutputRequiresExplicitModeAndCatalogs)

@@ -1,11 +1,43 @@
       <section id="channels" aria-labelledby="channels-title">
-        <div class="section-heading"><div><h1 id="channels-title">NVR Channels</h1><p>Change live audio immediately. Save channel topology and Audio Output settings for the next application restart.</p></div><button id="channels-refresh" class="button secondary" type="button">Reload channels</button></div>
+        <div class="section-heading"><div><h1 id="channels-title">NVR Channels</h1><p>Live audio and video OSD changes apply immediately. Channel topology and Audio Output settings apply after restart.</p></div><button id="channels-refresh" class="button secondary" type="button">Reload channels</button></div>
         <p id="channels-message" class="notice" role="status" aria-live="polite" hidden></p>
         <p id="channels-restart" class="notice" role="status" hidden></p>
         <article id="live-audio" class="panel detector-settings" aria-labelledby="live-audio-title">
           <div class="section-heading"><h2 id="live-audio-title">Live audio</h2><button id="live-audio-refresh" class="button secondary" type="button">Reload live audio</button></div>
           <p id="live-audio-message" class="notice" role="status" hidden></p>
           <div id="live-audio-profiles"></div>
+        </article>
+        <article class="panel detector-settings" id="live-osd" aria-labelledby="live-osd-title">
+          <div class="section-heading">
+            <h2 id="live-osd-title">Live video OSD</h2>
+            <button id="osd-refresh" class="button secondary" type="button">Reload OSD</button>
+          </div>
+          <p id="osd-status" class="notice" role="status" hidden></p>
+          <div class="detector-form recording-fields">
+            <label>Active channel <select id="osd-channel" disabled></select></label>
+            <label>Video source configuration <select id="osd-source" disabled></select></label>
+          </div>
+          <p id="osd-profiles"></p>
+          <div id="osd-workspace" hidden>
+            <div class="section-heading">
+              <p id="osd-capacity"></p>
+              <button id="osd-add" class="button" type="button">Add overlay</button>
+            </div>
+            <p id="osd-images" hidden>Image overlays require an installed PNG asset.</p>
+            <ul id="osd-list" class="osd-list"></ul>
+            <div id="osd-conflict" hidden>
+              <button id="osd-review" class="button secondary" type="button">Review current overlays</button>
+              <div id="osd-saved-version"></div>
+            </div>
+            <form id="osd-form" class="detector-form" hidden>
+              <h3 id="osd-editor-title"></h3>
+              <fieldset id="osd-settings"></fieldset>
+              <div class="dialog-actions">
+                <button id="osd-cancel" class="button secondary" type="button">Cancel</button>
+                <button id="osd-save" class="button" type="submit">Save overlay</button>
+              </div>
+            </form>
+          </div>
         </article>
         <article id="channels-workspace" class="panel"><div id="channels-editor" class="detector-settings"><p>Loading channels…</p></div></article>
       </section>

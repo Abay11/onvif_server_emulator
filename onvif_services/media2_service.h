@@ -24,6 +24,9 @@ public:
 
 namespace media2
 {
+boost::property_tree::ptree Capabilities(const boost::property_tree::ptree& configs,
+		const utility::media::MediaProfilesManager& manager, const ServerConfigs& server);
+
 namespace util
 {
 std::string generate_snapshot_url(const ServerConfigs& server_configs);

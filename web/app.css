@@ -990,3 +990,16 @@ dialog p {
 #ptz [hidden] {
   display: none;
 }
+
+#live-osd { margin-bottom: 20px; }
+#osd-list, .osd-fields { padding: 0; list-style: none; }
+.osd-list li, .osd-fields li, .osd-field-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 0;
+}
+.osd-list li > span, .osd-fields li > span { flex: 1 1 10rem; overflow-wrap: anywhere; }
+.osd-field-actions select { flex: 1 1 10rem; }
+#osd-saved-version pre { overflow: auto; }
