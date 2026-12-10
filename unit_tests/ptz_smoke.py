@@ -9,9 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlencode
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
+from admin_session import urlopen
 from authentication_smoke import call as auth_call, envelope, token as username_token
 from event_delivery_smoke import A, T, call as event_call, pull, topic_filter
 from https_smoke import values
@@ -166,6 +170,8 @@ def verify_associations_and_motion():
         for service, profile in (("media2", media_profile), ("media", media2_profile)):
             change(service, "Remove", profile, "PTZ", CONFIG if service == "media2" else None)
             association(profile, "PTZ", None)
+            assert web_request(profile, expected=404)["code"] == "target"
+            assert web_request(profile, expected=404, action="capture-preset", name="Detached")["code"] == "target"
     finally:
         delete("media", media_profile)
         delete("media2", media2_profile)
@@ -256,6 +262,108 @@ def verify_presets_and_events():
             event_call(subscription, "Unsubscribe")
 
 
+def web_request(profile=None, channel="Channel0", expected=200, **command):
+    url = "http://127.0.0.1:8080/admin/api/ptz"
+    body, headers = None, {}
+    if command:
+        body = json.dumps(dict(command, channel=channel, profile=profile)).encode()
+        headers = {"Content-Type": "application/json", "X-ONVIF-Admin": "ptz"}
+    elif profile:
+        url += "?" + urlencode({"channel": channel, "profile": profile})
+    try:
+        response = urlopen(urllib.request.Request(url, body, headers), timeout=5)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        payload = json.load(response)
+        assert response.status == expected, payload
+        return payload
+
+
+def verify_webui(soap_preset):
+    channels = {row["token"]: row for row in web_request()["channels"]}
+    assert {row["token"] for row in channels["Channel0"]["profiles"]} >= {MAIN, SIBLING}
+    assert SECOND in {row["token"] for row in channels["Channel1"]["profiles"]}
+    assert web_request(SECOND, expected=404)["code"] == "target"
+    assert not web_request(SECOND, "Channel1")["presets"]
+
+    def current(profile=SIBLING):
+        return web_request(profile)
+
+    assert soap_preset in {item["token"] for item in current()["presets"]}
+    assert current()["tours"] == []
+    result = web_request(SIBLING, action="capture-preset", name="WebUI position")
+    assert result["status"] == "accepted"
+    preset = next(item for item in result["view"]["presets"] if item["name"] == "WebUI position")
+    assert preset["token"] in {item.get("token") for item in ptz("GetPresets").findall(f".//{{{NS}}}Preset")}
+    ptz("SetPreset", MAIN, xml("PresetName", "Changed through SOAP") + xml("PresetToken", preset["token"]))
+    assert web_request(SIBLING, expected=409, action="update-preset", token=preset["token"],
+                       name="Stale", version=preset["version"])["code"] == "conflict"
+    preset = next(item for item in current()["presets"] if item["token"] == preset["token"])
+    web_request(SIBLING, action="update-preset", token=preset["token"], name="WebUI position", version=preset["version"])
+
+    tour = {"name": "WebUI tour", "automatic": False, "backward": False, "repeats": 1, "duration": 12,
+            "spots": [{"target": "position", "position": {"pan": -.3, "tilt": .3}, "speed": {"pan": .5}, "stay": 2},
+                      {"target": "home", "stay": .1}, {"target": "preset", "preset": preset["token"], "stay": .1}]}
+    invalid = dict(tour, spots=[{"target": "preset", "preset": "missing"}])
+    web_request(SIBLING, expected=400, action="create-tour", **invalid)
+    assert current()["tours"] == []
+    web_request(SIBLING, action="create-tour", **tour)
+    saved, = current()["tours"]
+    args = xml("PresetTourToken", saved["token"])
+    assert values(ptz("GetPresetTour", SIBLING, args), "Name") == ["WebUI tour"]
+    assert values(ptz("GetPresetTour", SIBLING, args), "PresetToken") == [preset["token"]]
+    ordered = [spot["target"] for spot in saved["spots"]]
+    assert ordered == ["position", "home", "preset"]
+    web_request(SIBLING, action="update-tour", token=saved["token"], version=saved["version"],
+                **dict(tour, spots=[tour["spots"][0], tour["spots"][2], tour["spots"][1]]))
+    assert [spot["target"] for spot in current()["tours"][0]["spots"]] == ["position", "preset", "home"]
+    web_request(SIBLING, expected=409, action="remove-tour", token=saved["token"], version=saved["version"])
+    preset = next(item for item in current()["presets"] if item["token"] == preset["token"])
+    web_request(SIBLING, expected=409, action="remove-preset", token=preset["token"], version=preset["version"])
+
+    web_request(SIBLING, action="operate-tour", token=saved["token"], operation="Start")
+    live = current(MAIN)["status"]["tour"]
+    assert live["profile"] == SIBLING and live["token"] == saved["token"]
+    assert live["phase"] == "Travel" and live["spot"] == "1"
+    web_request(SIBLING, action="operate-tour", token=saved["token"], operation="Pause")
+    assert current(MAIN)["status"]["tour"]["phase"] == "Paused"
+    web_request(SIBLING, action="operate-tour", token=saved["token"], operation="Resume")
+    web_request(SIBLING, action="operate-tour", token=saved["token"], operation="Stop")
+    assert current(MAIN)["status"]["tour"]["phase"] == "Idle"
+    ptz("OperatePresetTour", SIBLING, args + xml("Operation", "Start"))
+    assert current(MAIN)["status"]["tour"]["profile"] == SIBLING
+    ptz("OperatePresetTour", SIBLING, args + xml("Operation", "Stop"))
+    web_request(MAIN, action="recall-preset", token=preset["token"])
+    wait_position((.3, -.3, .2))
+    assert current(MAIN)["status"]["recall"]["outcome"] == "Reached"
+    web_request(MAIN, action="auxiliary", command="tt:WashingProcedure|On")
+    wash = current(MAIN)["status"]
+    assert wash["washing"] == "true" and wash["accessories"]["tt:Washer"] == "On"
+    assert web_request(SECOND, "Channel1")["status"]["washing"] == "false"
+    deadline = time.monotonic() + 5
+    while current(MAIN)["status"]["washing"] == "true":
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    wash = current(MAIN)["status"]
+    assert wash["accessories"]["tt:Wiper"] == "Off" and wash["auxiliaryCommand"] == "tt:WashingProcedure|On"
+    web_request(MAIN, action="auxiliary", command="tt:WashingProcedure|On")
+    return preset["token"], saved["token"]
+
+
+def verify_webui_restart(preset, tour):
+    state = web_request(SIBLING)
+    assert state["status"]["washing"] == "false"
+    assert not state["status"]["auxiliaryCommand"]
+    assert "recall" not in state["status"]
+    assert state["status"]["tour"]["phase"] == "Idle"
+    assert tuple(float(state["status"]["position"][axis]) for axis in ("pan", "tilt", "zoom")) == (.3, -.3, .2)
+    assert tour in {item["token"] for item in state["tours"]}
+    assert tour not in {item["token"] for item in web_request(MAIN)["tours"]}
+    assert preset in {item["token"] for item in state["presets"]}
+    assert not web_request(SECOND, "Channel1")["presets"]
+
+
 def verify_roles(binary, config):
     path = config / "common.config"
     document = json.loads(path.read_text())
@@ -312,11 +420,13 @@ def main():
             verify_inventory()
             verify_associations_and_motion()
             preset, tour = verify_presets_and_events()
+            web_preset, web_tour = verify_webui(preset)
         event_path = config / "event.config"
         event_config = json.loads(event_path.read_text())
         event_config["GetEventProperties"]["ReadResponseFromFile"] = True
         event_path.write_text(json.dumps(event_config))
         with running(args.binary.resolve(), config):
+            verify_webui_restart(web_preset, web_tour)
             props = event_call(EVENT, "GetEventProperties")
             assert props.find(f".//{{{OSRV}}}PTZ/Movement") is not None
             wait_position((.3, -.3, .2))
@@ -328,7 +438,7 @@ def main():
             ptz("RemovePresetTour", MAIN, xml("PresetTourToken", tour))
             ptz("RemovePreset", MAIN, xml("PresetToken", preset))
         verify_roles(args.binary.resolve(), config)
-        print("PASS PTZ SOAP, Media and Media2 associations, two independent nodes, PullPoint and restart")
+        print("PASS PTZ WebUI and SOAP, Media and Media2 associations, two independent nodes, PullPoint and restart")
         if args.network_smoke:
             run_network(args.binary.resolve(), Path(tmp))
 

@@ -23,6 +23,7 @@ The WebUI SHALL serve each sidebar section as a separate HTML page at its canoni
 | Network configuration | `/admin/network` |
 | Users & authentication | `/admin/users` |
 | Recording Storage | `/admin/recordings` |
+| PTZ | `/admin/ptz` |
 | Detectors | `/admin/detectors` |
 | Event journal | `/admin/journal` |
 | System | `/admin/system` |
@@ -60,9 +61,14 @@ Section pages SHALL require an enabled administrator's session. A visitor sent t
 - **WHEN** a visitor successfully signs in with a return destination outside the known WebUI pages
 - **THEN** the browser opens `/admin/`
 
+#### Scenario: Sign in from a direct PTZ link
+
+- **WHEN** a visitor without a valid session opens `/admin/ptz` and successfully signs in
+- **THEN** the browser opens the PTZ page under the new session
+
 ### Requirement: Preserve unsaved edits during navigation
 
-The WebUI SHALL request confirmation before sidebar navigation would discard unsaved settings or detector edits. Cancelling SHALL keep the user on the same page with the draft intact. After a successful save with no remaining unsaved edits, a sidebar transition SHALL proceed without a discard prompt.
+The WebUI SHALL request confirmation before sidebar navigation would discard unsaved settings, detector edits, or PTZ edits. Cancelling SHALL keep the user on the same page with the draft intact. After a successful save with no remaining unsaved edits, a sidebar transition SHALL proceed without a discard prompt.
 
 #### Scenario: Cancel navigation with an unsaved channel draft
 
@@ -74,6 +80,11 @@ The WebUI SHALL request confirmation before sidebar navigation would discard uns
 - **WHEN** an administrator changes a detector rule without saving and confirms leaving the page
 - **THEN** the requested page opens and the detector settings remain at their last saved values
 
+#### Scenario: Cancel navigation with an unsaved PTZ tour
+
+- **WHEN** the administrator changes a PTZ tour, starts sidebar navigation, and cancels the discard prompt
+- **THEN** the PTZ page remains open with the same selection and tour draft
+
 ### Requirement: Section-specific activity
 
 Each page SHALL initialize the controls and background updates for its own section and retain shared session and reachability controls.
@@ -82,3 +93,8 @@ Each page SHALL initialize the controls and background updates for its own secti
 
 - **WHEN** an administrator leaves Event journal for Recording Storage
 - **THEN** the new page loads the recording controls and makes no journal polling requests
+
+#### Scenario: Leave the PTZ page
+
+- **WHEN** an administrator leaves the PTZ page for another section
+- **THEN** PTZ status refresh stops and the destination initializes its own controls

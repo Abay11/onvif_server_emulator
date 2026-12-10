@@ -223,12 +223,20 @@ current RTSP stream.
 ## PTZ simulation
 
 The server owns a PTZ controller keyed by the node tokens in the channel
-catalog. PTZ SOAP resolves the profile and configuration under the same catalog
-lock used by Media and Media2. The controller serializes position, motion,
-presets, home, tour, and accessory state on its own lock. Its scheduler
-advances motion and publishes committed notifications through the shared Event
-source. HTTP shutdown joins the scheduler and checkpoints the last sampled
-position. See [PTZ configuration and behavior](PTZ.md).
+catalog. PTZ SOAP, the administration page, and the tour scheduler route table
+use the same live profile resolver. The admin API also checks the explicitly
+selected channel. Both HTTP entry points acquire the media catalog lock before
+the controller lock. Profiles attached to the same node share position,
+presets, home, and accessories. Tours belong to the profile that created them.
+
+The controller publishes a sampled view of motion, latest recall outcome,
+active tour owner and spot, and timed washer activity. These observations live
+in memory. Preset and tour writes save through the same controller. The
+admin API compares definition versions while holding its lock and creates a
+complete tour in one durable transaction. The scheduler advances motion and
+publishes committed notifications through the shared Event source. HTTP
+shutdown joins the scheduler and checkpoints the last sampled position.
+See [PTZ configuration and behavior](PTZ.md).
 
 ## Network Addresses
 

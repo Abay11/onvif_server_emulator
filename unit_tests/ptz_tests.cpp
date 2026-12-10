@@ -278,12 +278,17 @@ BOOST_AUTO_TEST_CASE(ptz_auxiliary_modes_do_not_interrupt_motion)
 		BOOST_CHECK(controller.Read(FirstNode).PanTiltMoving());
 	}
 	controller.Auxiliary(FirstNode, "tt:WashingProcedure|On");
+	BOOST_CHECK_EQUAL(controller.Read(FirstNode).accessories.at("tt:Washer"), "On");
 	now += 2s;
 	const auto rinsing = controller.Read(FirstNode);
+	BOOST_CHECK(rinsing.washing);
 	BOOST_CHECK_EQUAL(rinsing.accessories.at("tt:Washer"), "Off");
 	BOOST_CHECK_EQUAL(rinsing.accessories.at("tt:Wiper"), "On");
 	now += 2s;
-	BOOST_CHECK_EQUAL(controller.Read(FirstNode).accessories.at("tt:WashingProcedure"), "Off");
+	const auto washed = controller.Read(FirstNode);
+	BOOST_CHECK(!washed.washing);
+	BOOST_CHECK_EQUAL(washed.accessories.at("tt:Wiper"), "Off");
+	BOOST_CHECK_EQUAL(washed.auxiliaryCommand, "tt:WashingProcedure|On");
 	BOOST_CHECK_THROW(controller.Auxiliary(FirstNode, "tt:IRLamp|Invalid"), ControlFault);
 	controller.Auxiliary(FirstNode, "tt:WashingProcedure|On");
 	controller.Auxiliary(FirstNode, "tt:WashingProcedure|Off");
@@ -310,17 +315,32 @@ BOOST_AUTO_TEST_CASE(ptz_recall_invoked_is_followed_by_reached_or_aborted)
 	const auto preset = controller.SetPreset(FirstNode, {}, "Origin");
 	const Move target{Motion::Absolute, {.5, -.5, .5}, {1, 1, 1}, TestLimits};
 	const Move recall{Motion::Absolute, {}, {1, 1, 1}, TestLimits};
+	controller.Recall(FirstNode, preset, recall, "profile");
+	const auto immediate = controller.Read(FirstNode).recall;
+	BOOST_CHECK_EQUAL(immediate.token, preset);
+	BOOST_CHECK_EQUAL(immediate.profile, "profile");
+	BOOST_CHECK_EQUAL(immediate.outcome, "Reached");
+	seen.clear();
 	controller.Command(FirstNode, target);
 	now += 1s;
+	controller.Read(FirstNode);
+	seen.clear();
 	controller.Recall(FirstNode, preset, recall, "profile");
 	now += 100ms;
 	controller.Stop(FirstNode, true, true);
+	const auto aborted = controller.Read(FirstNode).recall;
+	BOOST_CHECK_EQUAL(aborted.outcome, "Aborted");
+	BOOST_CHECK_EQUAL(aborted.sequence, immediate.sequence + 1);
 	controller.Recall(FirstNode, preset, recall, "profile");
 	now += 1s;
 	BOOST_CHECK_EQUAL(controller.Read(FirstNode).preset, preset);
 	controller.Command(FirstNode, target);
 	now += 100ms;
-	BOOST_CHECK(controller.Read(FirstNode).preset.empty());
+	const auto afterDeparture = controller.Read(FirstNode);
+	BOOST_CHECK(afterDeparture.preset.empty());
+	BOOST_CHECK_EQUAL(afterDeparture.recall.token, preset);
+	BOOST_CHECK_EQUAL(afterDeparture.recall.outcome, "Reached");
+	BOOST_CHECK_EQUAL(afterDeparture.recall.sequence, immediate.sequence + 2);
 	const std::vector<std::string> expected{"Invoked", "Aborted", "Invoked", "Reached", "Left"};
 	BOOST_CHECK_EQUAL_COLLECTIONS(seen.begin(), seen.end(), expected.begin(), expected.end());
 }
@@ -388,4 +408,92 @@ BOOST_AUTO_TEST_CASE(ptz_zero_velocity_and_zoom_stop_leave_other_axes_running)
 	BOOST_CHECK(sample.PanTiltMoving() && !sample.ZoomMoving());
 	controller.Stop(FirstNode, true, true);
 	BOOST_CHECK(!controller.Read(FirstNode).PanTiltMoving());
+}
+
+BOOST_AUTO_TEST_CASE(ptz_snapshot_reports_tour_owner_and_spot_during_travel_and_dwell)
+{
+	using namespace osrv::ptz;
+	using namespace std::chrono_literals;
+	Controller::Time now{};
+	Controller controller(TestNodes(), [&] { return now; }, false);
+	controller.Routes({{"owner", {FirstNode, "PTZ", "Source", TestLimits, {1, 1, 1}}}});
+	Tour draft;
+	draft.profile = "owner";
+	TourSpot spot;
+	spot.position = {.5, 0, {}};
+	spot.stay = 2;
+	draft.spots = {spot};
+	const auto token = controller.CreateTour(FirstNode, draft);
+	controller.OperateTour(FirstNode, "owner", token, "Start");
+	now += 250ms;
+	const auto travel = controller.Read(FirstNode);
+	BOOST_CHECK_EQUAL(travel.tour, token);
+	BOOST_CHECK_EQUAL(travel.tourProfile, "owner");
+	BOOST_REQUIRE(travel.tourSpot);
+	BOOST_CHECK_EQUAL(*travel.tourSpot, 0);
+	BOOST_CHECK_EQUAL(travel.tourPhase, "Travel");
+	now += 250ms;
+	BOOST_CHECK_EQUAL(controller.Read(FirstNode).tourPhase, "Dwell");
+	controller.OperateTour(FirstNode, "owner", token, "Pause");
+	BOOST_CHECK_EQUAL(controller.Read(FirstNode).tourPhase, "Paused");
+	controller.OperateTour(FirstNode, "owner", token, "Start", true);
+	BOOST_CHECK_EQUAL(controller.Read(FirstNode).tourPhase, "Dwell");
+	controller.OperateTour(FirstNode, "owner", token, "Stop");
+	BOOST_CHECK(controller.Read(FirstNode).tour.empty());
+}
+
+BOOST_AUTO_TEST_CASE(ptz_full_tour_and_versioned_edits_commit_atomically)
+{
+	using namespace osrv::ptz;
+	auto nodes = TestNodes();
+	nodes.front().second.put("MaximumNumberOfPresetTours", 2);
+	const auto route = Route{FirstNode, "PTZ", "Source", TestLimits, {1, 1, 1}};
+	Controller controller(nodes, Controller::Clock::now, false);
+	controller.Routes({{"owner", route}, {"other", route}});
+	const auto preset = controller.SetPreset(FirstNode, {}, "Origin");
+	const auto version = Controller::Version(controller.Presets(FirstNode).at(preset));
+	BOOST_CHECK_EQUAL(controller.SetPreset(FirstNode, preset, "Updated", version), preset);
+	BOOST_CHECK_THROW(controller.RemovePreset(FirstNode, preset, version), DefinitionConflict);
+
+	Tour draft;
+	draft.profile = "owner";
+	draft.automatic = true;
+	TourSpot spot;
+	spot.preset = "unknown";
+	draft.spots = {spot};
+	BOOST_CHECK_THROW(controller.CreateTour(FirstNode, draft), ControlFault);
+	BOOST_CHECK(controller.Tours(FirstNode, "owner").empty());
+	draft.spots.front().preset = preset;
+	const auto token = controller.CreateTour(FirstNode, draft);
+	auto stored = controller.GetTour(FirstNode, "owner", token).definition;
+	BOOST_CHECK_EQUAL(stored.spots.size(), 1);
+	const auto tourVersion = Controller::Version(stored);
+	draft.profile = "other";
+	const auto second = controller.CreateTour(FirstNode, draft);
+	BOOST_CHECK(controller.GetTour(FirstNode, "other", second).definition.automatic);
+	BOOST_CHECK_THROW(controller.ModifyTour(FirstNode, stored, tourVersion), DefinitionConflict);
+	BOOST_CHECK_THROW(controller.RemoveTour(FirstNode, "owner", token, tourVersion), DefinitionConflict);
+	BOOST_CHECK_THROW(controller.CreateTour(FirstNode, draft), ControlFault);
+	stored = controller.GetTour(FirstNode, "owner", token).definition;
+	BOOST_CHECK(!stored.automatic);
+	stored.name = "Renamed";
+	controller.ModifyTour(FirstNode, stored,
+		Controller::Version(controller.GetTour(FirstNode, "owner", token).definition));
+	BOOST_CHECK_EQUAL(controller.GetTour(FirstNode, "owner", token).definition.name, "Renamed");
+	BOOST_CHECK_THROW(controller.RemovePreset(FirstNode, preset), ControlFault);
+
+	const auto missing = std::filesystem::temp_directory_path() /
+			boost::uuids::to_string(boost::uuids::random_generator()()) / "state.json";
+	Controller failing(nodes, Controller::Clock::now, false, missing.string());
+	failing.Routes({{"other", route}});
+	draft.spots.front().preset.reset();
+	draft.spots.front().home = true;
+	if (!failing.HasHome(FirstNode))
+	{
+		draft.spots.front().home = false;
+		draft.spots.front().position = {.5, 0, {}};
+	}
+	BOOST_CHECK_THROW(failing.CreateTour(FirstNode, draft), SaveFault);
+	BOOST_CHECK(failing.Tours(FirstNode, "other").empty());
+	BOOST_CHECK(failing.Read(FirstNode).tour.empty());
 }

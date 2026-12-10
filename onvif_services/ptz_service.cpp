@@ -159,8 +159,7 @@ AxisValues ReadVector(ArgumentReader input, const Tree& node, Space category, st
 
 Coordinates ReadSpeed(ArgumentReader& args, const Tree& config, const Tree& node)
 {
-	Coordinates speed{config.get<double>("DefaultPTZSpeed.PanTilt.x"), config.get<double>("DefaultPTZSpeed.PanTilt.y"),
-										config.get<double>("DefaultPTZSpeed.Zoom.x")};
+	auto speed = ConfigurationSpeed(config);
 	if (auto input = args.Optional("Speed", ServiceNamespace))
 	{
 		const auto requested = ReadVector(*input, node, SpeedPanTilt, "ter:InvalidSpeed");
@@ -168,13 +167,6 @@ Coordinates ReadSpeed(ArgumentReader& args, const Tree& config, const Tree& node
 			speed[i] = requested[i].value_or(speed[i]);
 	}
 	return speed;
-}
-
-Limits ConfigurationLimits(const Tree& config)
-{
-	return {ReadRange(config.get_child("PanTiltLimits.Range.XRange")),
-					ReadRange(config.get_child("PanTiltLimits.Range.YRange")),
-					ReadRange(config.get_child("ZoomLimits.Range.XRange"))};
 }
 
 Tree WritePosition(const Coordinates& position)
@@ -403,23 +395,20 @@ private:
 		else if (name() == "SetConfiguration")
 			SetConfiguration(args, nodes);
 		else
-			result = Control(args, nodes, catalog);
+			result = Control(args, nodes);
 		args.Finish();
 		return result;
 	}
 
-	Tree Control(ArgumentReader& args, const Tree& nodes, const Tree& catalog)
+	Tree Control(ArgumentReader& args, const Tree& nodes)
 	{
 		const auto profileToken = args.Required("ProfileToken", ServiceNamespace).Text(64);
-		const auto& profile = manager_.GetProfileByToken(profileToken);
-		const auto token = profile.get<std::string>("PTZ", "");
-		if (token.empty() || !manager_.Compatible(profile, "PTZ", token))
+		const auto resolved = ResolveProfile(manager_, nodes, manager_.GetProfileByToken(profileToken));
+		if (!resolved)
 			throw Fault{"ter:NoPTZProfile", "The requested profile has no compatible PTZ configuration"};
-		auto config = manager_.GetConfigByToken(token, "PTZ");
-		const auto nodeToken = config.get<std::string>("NodeToken");
+		const auto& config = resolved->configuration;
+		const auto& nodeToken = resolved->route.node;
 		const auto& node = ByToken(nodes, nodeToken);
-		const auto& options = ByToken(catalog.get_child("PTZConfigurationOptions"), token);
-		NormalizeConfiguration(config, node, options);
 
 		if (name() == "SendAuxiliaryCommand")
 		{
@@ -521,9 +510,7 @@ private:
 			try
 			{
 				move.timeout = Seconds(timeout ? timeout->Text() : config.get<std::string>("DefaultPTZTimeout"));
-				const Range range{Seconds(options.get<std::string>("PTZTimeout.Min")),
-													Seconds(options.get<std::string>("PTZTimeout.Max"))};
-				if (!range.Contains(move.timeout))
+				if (!resolved->timeout.Contains(move.timeout))
 					throw std::invalid_argument("timeout range");
 			}
 			catch (const std::exception&)
@@ -727,25 +714,8 @@ void UpdateRoutes(const utility::media::MediaProfilesManager& manager, Controlle
 	const auto& catalog = manager.ReaderWriter()->ConfigsTree();
 	std::map<std::string, Route> routes;
 	for (const auto& [_, profile] : catalog.get_child("MediaProfiles"))
-	{
-		const auto token = profile.get<std::string>("PTZ", "");
-		if (token.empty() || !manager.Compatible(profile, "PTZ", token))
-			continue;
-		auto config = manager.GetConfigByToken(token, "PTZ");
-		const auto nodeToken = config.get<std::string>("NodeToken");
-		const auto& options = ByToken(catalog.get_child("PTZConfigurationOptions"), token);
-		NormalizeConfiguration(config, ByToken(nodes, nodeToken), options);
-		const auto video = profile.get<std::string>("VideoSource", "");
-		const auto source =
-				video.empty() ? std::string{} : manager.GetConfigByToken(video, "VideoSource").get<std::string>("SourceToken");
-		routes.emplace(profile.get<std::string>("token"), Route{nodeToken,
-																														token,
-																														source,
-																														ConfigurationLimits(config),
-																														{config.get<double>("DefaultPTZSpeed.PanTilt.x"),
-																														 config.get<double>("DefaultPTZSpeed.PanTilt.y"),
-																														 config.get<double>("DefaultPTZSpeed.Zoom.x")}});
-	}
+		if (auto resolved = ResolveProfile(manager, nodes, profile))
+			routes.emplace(profile.get<std::string>("token"), std::move(resolved->route));
 	controller.Routes(std::move(routes));
 }
 

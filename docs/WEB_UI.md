@@ -24,6 +24,7 @@ discard confirmation. Cancel to keep editing the current draft.
 | Network configuration | `/admin/network` |
 | Users & authentication | `/admin/users` |
 | Recording Storage | `/admin/recordings` |
+| PTZ | `/admin/ptz` |
 | Detectors | `/admin/detectors` |
 | Event journal | `/admin/journal` |
 | System | `/admin/system` |
@@ -84,6 +85,67 @@ uses `kind: "randomized"` and positive integer-second values for
 A successful request returns `{"status":"saved"}`. Invalid input returns
 400, a cross-origin mutation returns 403, and a failed archive write returns
 507. Fill commits the complete selection in one write.
+
+## PTZ
+
+Open **PTZ** and select a channel and a compatible media profile. Channels
+without an available PTZ profile remain listed. In legacy catalog mode, the
+channel selector uses the active video source. Profiles on the same node share
+presets, coordinates, and accessories. The saved tour list belongs to the
+selected profile. Live status identifies the owner and spot of any active tour
+on the node, including a tour started through another profile.
+
+Move the node through ONVIF or recall a saved preset, then wait for the axes
+to stop. Enter a name and choose **Capture current position**. To capture new
+coordinates under an existing token, optionally change its name and choose
+**Capture update**. A preset referenced by a saved tour cannot be removed.
+
+Use **New tour** or **Edit** to fill an ordered draft. A spot can select a
+preset, the node's home when available, or explicit coordinates within the
+profile's limits. Set optional speed and dwell overrides. Direction,
+recurrence count or duration, and auto-start apply to the entire tour.
+Use the spot's **Move up** and **Move down** controls to set its order.
+Saving commits the definition immediately. Cancelling a discard prompt on
+navigation or selection change keeps the draft open. A rejected write leaves
+the draft available for correction.
+
+Use **Start**, **Pause**, **Resume**, and **Stop** on a saved tour. The
+request acknowledgement and the sampled travel, dwell, paused or idle phase
+are shown separately. Samples include UTC time, coordinates, axis movement,
+and the latest preset recall outcome. A failed refresh marks the last sample
+stale. Select an advertised auxiliary command to exercise the accessory model.
+The bundled washing procedure shows the washer for one second and the wiper
+for three seconds. The last accepted command remains visible after completion.
+
+### PTZ API and verification
+
+`GET /admin/api/ptz` returns the channel and profile catalog. Add both
+`channel` and `profile` query parameters to read a node and its state,
+definitions, limits, and advertised commands. The response includes opaque
+versions for saved presets and tours.
+
+`POST /admin/api/ptz` requires an administrator session,
+`X-ONVIF-Admin: ptz`, and an `application/json` object of at most 32 KiB.
+Every action carries the selected channel and profile. For example, a
+stationary node accepts this request body.
+
+```json
+{"action":"capture-preset","channel":"Channel0","profile":"ProfileToken0","name":"Entrance"}
+```
+
+Update and remove requests include the definition's `token` and `version`.
+An accepted request returns `status: "accepted"` and the selected `view`
+with the committed definitions and sampled state. Errors include a
+`code`, an `error` message, and a `field` when applicable. Invalid fields
+or targets return 400, an unavailable selector returns 404, a stale definition
+or conflicting controller state returns 409, and a failed state write returns
+500. Missing sessions return 401 and rejected cross-origin writes return 403.
+
+Use a disposable config copy with the [development validation commands](../BUILD.md#reusable-development-environment).
+The [PTZ smoke test](PTZ.md#verification) exercises WebUI and SOAP state across
+two channels, same-node profiles, and a restart. In the Chromium/Selenium
+environment, run `python3 unit_tests/web_login_browser.py --binary build/main`
+to check direct sign-in, draft navigation and live updates.
 
 ## Access and restart
 

@@ -10,18 +10,20 @@ import tempfile
 from urllib.parse import urlencode
 
 from selenium import webdriver
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 from config_validation_smoke import wait
-from admin_session import sidebar_link
+from admin_session import navigate_sidebar, sidebar_link
+from ptz_smoke import ptz, vector
 
 ADMIN = "http://127.0.0.1:8080/admin/"
 PAGES = {
     "": "overview", "configuration": "configuration", "channels": "channels",
     "network": "network", "users": "users", "recordings": "recordings",
-    "detectors": "detectors", "journal": "journal", "system": "system",
+    "ptz": "ptz", "detectors": "detectors", "journal": "journal", "system": "system",
 }
 
 
@@ -80,6 +82,99 @@ def check_page_activity(browser, ready):
         check_page(browser, ready, destination)
         ready.until(lambda driver: request_count(driver, "status") >= 2)
         assert request_count(browser, source) == 0
+
+
+def check_ptz(browser, ready):
+    browser.get(ADMIN + "ptz")
+    check_page(browser, ready, "ptz")
+
+    def by_id(name):
+        return browser.find_element("id", "ptz-" + name)
+
+    def click(control):
+        browser.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'})", control)
+        control.click()
+
+    ready.until(lambda _: by_id("view").is_displayed())
+    assert browser.find_elements("css selector", 'script[src="/admin/ptz.js"]')
+
+    capture = by_id("capture")
+    capture.find_element("name", "name").send_keys("Browser preset")
+    click(capture.find_element("css selector", "button"))
+    ready.until(lambda _: by_id("message").text == "Preset captured.")
+    ready.until(lambda _: by_id("presets").find_element("css selector", "input").get_property("value") == "Browser preset")
+
+    click(by_id("new-tour"))
+    editor = by_id("editor")
+    editor.find_element("name", "name").send_keys("Browser draft")
+    spots = by_id("spots")
+    first = spots.find_element("tag name", "li")
+    Select(first.find_element("name", "target")).select_by_value("position")
+    click(editor.find_element("css selector", 'button[type="submit"]'))
+    ready.until(lambda _: "explicit position" in by_id("message").text)
+    assert editor.find_element("name", "name").get_property("value") == "Browser draft"
+    assert by_id("draft-status").text == "Unsaved tour edits"
+
+    browser.execute_script("window.ptzConfirmations = 0; window.confirm = () => { window.ptzConfirmations++; return false; }")
+    initial_profile = by_id("profile").get_property("value")
+    Select(by_id("profile")).select_by_index(2)
+    assert by_id("profile").get_property("value") == initial_profile
+    assert browser.execute_script("return window.ptzConfirmations") == 1
+    navigate_sidebar(browser, "detectors", accept=False)
+    assert browser.current_url == ADMIN + "ptz"
+    assert editor.find_element("name", "name").get_property("value") == "Browser draft"
+
+    ptz("ContinuousMove", arguments=vector("Velocity", (.2, 0), .1))
+    ready.until(lambda _: "Moving" in by_id("motion").text)
+    assert editor.find_element("name", "name").get_property("value") == "Browser draft"
+    ptz("Stop")
+    first.find_element("name", "position-pan").send_keys(".75")
+    first.find_element("name", "position-tilt").send_keys(".5")
+    first.find_element("name", "stay").send_keys("2")
+    click(by_id("add-spot"))
+    second = spots.find_elements("tag name", "li")[1]
+    Select(second.find_element("name", "preset")).select_by_index(1)
+    click(next(button for button in second.find_elements("tag name", "button") if button.text == "Move up"))
+    assert [row.find_element("name", "target").get_property("value")
+            for row in spots.find_elements("tag name", "li")] == ["preset", "position"]
+    click(editor.find_element("css selector", 'button[type="submit"]'))
+    ready.until(lambda _: by_id("message").text == "Tour saved.")
+    ready.until(lambda _: "Browser draft" in by_id("tours").text)
+
+    Select(by_id("command")).select_by_value("tt:WashingProcedure|On")
+    click(by_id("auxiliary").find_element("css selector", "button"))
+    ready.until(lambda _: by_id("message").text == "Accepted tt:WashingProcedure|On.")
+    ready.until(lambda _: "Running" in by_id("accessories").text)
+    ready.until(lambda _: "Idle" in by_id("accessories").text)
+    assert "tt:WashingProcedure|On" in by_id("accessories").text
+
+    switch_time = browser.execute_script("""
+        performance.clearResourceTimings();
+        const started = performance.now();
+        arguments[0].selectedIndex = 2;
+        arguments[0].dispatchEvent(new Event('change'));
+        return started;
+    """, by_id("profile"))
+    ready.until(lambda _: "No saved tours for this profile" in by_id("tours").text)
+    ready.until(lambda driver: request_count(driver, "ptz") >= 2)
+    assert browser.execute_script("""
+        const requests = performance.getEntriesByType('resource')
+            .filter(entry => entry.startTime >= arguments[1])
+            .map(entry => new URL(entry.name))
+            .filter(url => url.pathname === '/admin/api/ptz');
+        return requests.length > 0 && requests.every(url => url.searchParams.get('profile') === arguments[0]);
+    """, by_id("profile").get_property("value"), switch_time)
+
+    browser.execute_script("""
+        const original = window.adminFetch;
+        window.adminFetch = (url, options) => url.startsWith('/admin/api/ptz?')
+            ? Promise.reject(new Error('Simulated refresh failure')) : original(url, options);
+    """)
+    ready.until(lambda _: by_id("freshness").text.startswith("Stale sample"))
+    navigate_sidebar(browser, "detectors")
+    check_page(browser, ready, "detectors")
+    ready.until(lambda driver: request_count(driver, "status") >= 2)
+    assert request_count(browser, "ptz") == 0
 
 
 def check_sidebar(browser, ready):
@@ -147,7 +242,7 @@ def run(binary, screenshots):
             for argument in ("--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking", "--window-size=1440,1000"):
                 options.add_argument(argument)
             browser = webdriver.Chrome(service=Service("/usr/bin/chromedriver"), options=options)
-            ready = WebDriverWait(browser, 20)
+            ready = WebDriverWait(browser, 20, ignored_exceptions=(StaleElementReferenceException,))
             try:
                 browser.get("http://127.0.0.1:8080/admin/")
                 assert browser.current_url.endswith("/admin/login")
@@ -193,6 +288,7 @@ def run(binary, screenshots):
                 check_status_rendering(browser, ready)
                 check_page_activity(browser, ready)
                 check_sidebar(browser, ready)
+                check_ptz(browser, ready)
                 browser.get("http://127.0.0.1:8080/admin/#network")
                 ready.until(lambda driver: driver.current_url.endswith("/admin/network"))
                 browser.get("http://127.0.0.1:8080/admin/#unknown")
@@ -216,6 +312,12 @@ def run(binary, screenshots):
                 ready.until(lambda driver: driver.current_url.endswith("/admin/"))
                 sign_out()
 
+                browser.get(ADMIN + "ptz")
+                assert browser.current_url.endswith("/admin/login?page=ptz")
+                login("a", "a1")
+                check_page(browser, ready, "ptz")
+                sign_out()
+
                 browser.get("http://127.0.0.1:8080/admin/system")
                 system_login = "/admin/login?page=system"
                 assert browser.current_url.endswith(system_login)
@@ -228,7 +330,7 @@ def run(binary, screenshots):
                 login("a", "a1")
                 ready.until(lambda driver: driver.current_url.endswith("/admin/system"))
                 print("PASS Chromium: authentication and bookmarks, scoped status and polling, direct recording controls, "
-                      "sidebar, reload, history and desktop/narrow keyboard navigation")
+                      "PTZ drafts and polling, sidebar, reload, history and desktop/narrow keyboard navigation")
             except BaseException:
                 log.flush(); log.seek(0); print(log.read())
                 raise

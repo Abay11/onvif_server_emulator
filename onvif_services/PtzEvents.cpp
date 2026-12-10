@@ -82,11 +82,15 @@ void Controller::ReportRecall(Node& node)
 		return;
 	if (node.position == node.recalling->target)
 	{
+		node.recall.outcome = "Reached";
 		PresetEvent(*node.recalling, "Reached");
 		node.reached = std::move(node.recalling);
 	}
 	else
-		PresetEvent(*node.recalling, "Aborted");
+	{
+		CancelRecall(node);
+		return;
+	}
 	node.recalling.reset();
 }
 
@@ -94,6 +98,7 @@ void Controller::CancelRecall(Node& node)
 {
 	if (!node.recalling)
 		return;
+	node.recall.outcome = "Aborted";
 	PresetEvent(*node.recalling, "Aborted");
 	node.recalling.reset();
 }

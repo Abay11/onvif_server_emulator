@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -14,9 +15,7 @@
 
 namespace osrv::ptz
 {
-using Coordinates = std::array<double, 3>;
 using AxisValues = std::array<std::optional<double>, 3>;
-using Limits = std::array<Range, 3>;
 
 enum class Motion
 {
@@ -52,6 +51,22 @@ public:
 	std::string subcode;
 };
 
+class DefinitionConflict : public ControlFault
+{
+public:
+	DefinitionConflict() : ControlFault("ter:ConfigurationConflict", "The definition changed. Reload it before editing.")
+	{
+	}
+};
+
+class SaveFault : public ControlFault
+{
+public:
+	SaveFault(const char* detail, const char* message) : ControlFault(detail, message, true, "ter:Action")
+	{
+	}
+};
+
 inline constexpr int MaxTourSpots = 64;
 inline constexpr int MaxTourRepeats = 10000;
 inline constexpr double MaxTourDuration = 86400;
@@ -85,13 +100,13 @@ struct TourStatus
 	std::optional<std::size_t> current;
 };
 
-struct Route
+struct PresetRecall
 {
-	std::string node;
-	std::string configuration;
-	std::string source;
-	Limits limits;
-	Coordinates speed;
+	std::string token;
+	std::string name;
+	std::string profile;
+	std::uint64_t sequence = 0;
+	std::string_view outcome;
 };
 
 struct Snapshot
@@ -102,7 +117,11 @@ struct Snapshot
 	std::map<std::string, std::string> accessories;
 	std::string auxiliaryCommand;
 	std::string preset;
+	PresetRecall recall;
+	bool washing = false;
 	std::string tour;
+	std::string tourProfile;
+	std::optional<std::size_t> tourSpot;
 	std::string_view tourState = "Idle";
 	std::string_view tourPhase = "Idle";
 	std::array<std::optional<Motion>, 3> motion;
@@ -134,8 +153,8 @@ public:
 	void Checkpoint();
 	std::map<std::string, Preset> Presets(const std::string& token);
 	std::string SetPreset(const std::string& token, const std::optional<std::string>& preset,
-												const std::optional<std::string>& name);
-	void RemovePreset(const std::string& token, const std::string& preset);
+												const std::optional<std::string>& name, std::string_view expected = {});
+	void RemovePreset(const std::string& token, const std::string& preset, std::string_view expected = {});
 	void Recall(const std::string& token, const std::optional<std::string>& preset, Move move,
 							const std::string& profile = {});
 	bool HasHome(const std::string& token);
@@ -149,10 +168,14 @@ public:
 	std::vector<TourStatus> Tours(const std::string& node, const std::string& profile);
 	TourStatus GetTour(const std::string& node, const std::string& profile, const std::string& token);
 	std::string CreateTour(const std::string& node, const std::string& profile);
-	void ModifyTour(const std::string& node, Tour tour);
-	void RemoveTour(const std::string& node, const std::string& profile, const std::string& token);
+	std::string CreateTour(const std::string& node, Tour tour);
+	void ModifyTour(const std::string& node, Tour tour, std::string_view expected = {});
+	static std::string Version(const Preset& preset);
+	static std::string Version(const Tour& tour);
+	void RemoveTour(const std::string& node, const std::string& profile, const std::string& token,
+									std::string_view expected = {});
 	void OperateTour(const std::string& node, const std::string& profile, const std::string& token,
-									 std::string_view operation);
+									 std::string_view operation, bool resumeOnly = false);
 
 private:
 	struct Axis
@@ -192,6 +215,7 @@ private:
 		std::string source;
 		std::optional<RecallContext> recalling;
 		std::optional<RecallContext> reached;
+		PresetRecall recall;
 		std::array<bool, 3> reportedMoving{};
 		int maxPresets = 0;
 		bool homeSupported = false, fixedHome = false;
@@ -224,6 +248,8 @@ private:
 	void EndTour(Node& node, bool stopMotion);
 	void AutoStart(Node& node, Time now);
 	void SaveTours(Node& node, std::map<std::string, Tour> updated);
+	void CommitTour(Node& node, const Tour& tour, bool creating);
+	static std::string DefinitionVersion(const Tree& definition);
 	void Emit(event::NotificationMessage message);
 	void ReportMovement(Node& node);
 	void ReportRecall(Node& node);

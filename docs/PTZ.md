@@ -54,6 +54,13 @@ and channel identities, starts with idle axes and accessory defaults, and
 evaluates configured auto-start tours. Save errors during autonomous motion
 are logged and retried. Video framing stays fixed during simulated movement.
 
+SOAP, the [PTZ administration page](WEB_UI.md#ptz), and the tour scheduler
+resolve live profiles through the shared media catalog. The administration API
+also verifies the requested channel before accessing the controller. Position,
+presets, home, and accessories belong to the node. Tours belong to the
+profile. The browser observes recall outcomes, tour travel and dwell, and
+washing activity from the controller. These observations reset at restart.
+
 ## Preset tours
 
 `MaximumNumberOfPresetTours` sets the node's capacity. Each tour belongs to the
@@ -70,6 +77,14 @@ resumes its current spot. `Pause` freezes travel and dwell. A node permits one
 running or paused tour and one auto-start selection. Setting a new auto-start
 selection clears the previous one. Explicit start and stop clear the affected
 tour's auto-start flag. Pause and resume preserve it.
+
+SOAP retains the ONVIF PTZ 26.06 empty `CreatePresetTour` flow. The browser
+commits a complete tour in one write before publishing its initialization event.
+Browser updates and deletes compare a version of the saved definition under
+the controller lock. Motion and tour progression leave those versions stable.
+The browser's Resume command uses the same paused-tour `Start` transition.
+See [PTZ 26.06 §§5.3–5.8 and §5.11](https://www.onvif.org/specs/2606/ONVIF-PTZ-Service-Spec-v2606.pdf)
+and the pinned message contract above.
 
 ## Accessories
 
@@ -120,6 +135,7 @@ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/contract/
 ```
 
 The smoke test creates disposable configurations. It checks Media and Media2
-PTZ associations across two channels, selected PTZ messages against the pinned
-WSDL and imports, PullPoint filtering, and restart. The network option also
+PTZ associations across two channels, shared preset and tour definitions through
+WebUI and SOAP, selected SOAP messages against the pinned WSDL and imports,
+PullPoint filtering, and restart. The network option also
 runs the general network and Event delivery suites on loopback.

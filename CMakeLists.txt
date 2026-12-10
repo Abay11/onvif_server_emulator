@@ -182,6 +182,8 @@ add_library(onvif_server STATIC
 	Server.h
 	web/AdminUi.cpp
 	web/AdminUi.h
+	web/PtzUi.cpp
+	web/PtzUi.h
 	web/WebAuthentication.cpp
 	web/WebAuthentication.h
 	utility/ConfigValidation.cpp
@@ -253,7 +255,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/web/journal.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/detectors.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js")
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html" ADMIN_SHELL)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/login.html" LOGIN_HTML)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/login.js" LOGIN_JS)
@@ -264,7 +267,8 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/journal.js" JOURNAL_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/detectors.js" DETECTORS_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js" CONFIGURATION_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js" USERS_JS)
-foreach(page overview configuration channels network users recordings detectors journal system)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js" PTZ_JS)
+foreach(page overview configuration channels network users recordings ptz detectors journal system)
     set(fragment "${CMAKE_CURRENT_SOURCE_DIR}/web/pages/${page}.html")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fragment}")
     string(TOUPPER "${page}" page_name)

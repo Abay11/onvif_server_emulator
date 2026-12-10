@@ -1,4 +1,6 @@
 #include "PtzInventory.h"
+#include "ChannelTopology.h"
+#include "MediaProfilesManager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -256,5 +258,42 @@ void NormalizeNodes(Tree& nodes, const Tree& catalog, bool useChannelTemplates)
 		Require(configTokens.contains(token) && optionTokens.insert(token).second, "configuration options token");
 	}
 	nodes.swap(active);
+}
+
+Limits ConfigurationLimits(const Tree& config)
+{
+	return {ReadRange(config.get_child("PanTiltLimits.Range.XRange")),
+					ReadRange(config.get_child("PanTiltLimits.Range.YRange")),
+					ReadRange(config.get_child("ZoomLimits.Range.XRange"))};
+}
+
+Coordinates ConfigurationSpeed(const Tree& config)
+{
+	return {config.get<double>("DefaultPTZSpeed.PanTilt.x"), config.get<double>("DefaultPTZSpeed.PanTilt.y"),
+					config.get<double>("DefaultPTZSpeed.Zoom.x")};
+}
+
+std::optional<ProfileRoute> ResolveProfile(const utility::media::MediaProfilesManager& manager, const Tree& nodes,
+																					const Tree& profile)
+{
+	const auto token = profile.get<std::string>("PTZ", "");
+	if (token.empty() || !manager.Compatible(profile, "PTZ", token))
+		return {};
+	auto config = manager.GetConfigByToken(token, "PTZ");
+	const auto node = config.get<std::string>("NodeToken");
+	const auto& catalog = manager.ReaderWriter()->ConfigsTree();
+	const auto& options = ByToken(catalog.get_child("PTZConfigurationOptions"), token);
+	NormalizeConfiguration(config, ByToken(nodes, node), options);
+	const auto video = profile.get<std::string>("VideoSource", "");
+	const auto source =
+			video.empty() ? std::string{} : manager.GetConfigByToken(video, "VideoSource").get<std::string>("SourceToken");
+	const auto* topology = manager.Topology();
+	const auto channel = topology ? std::string(topology->Owner("PTZNodes", node)) : source;
+	if (topology && (channel.empty() || channel != topology->Owner("PTZ", token)))
+		return {};
+	return ProfileRoute{{node, token, source, ConfigurationLimits(config), ConfigurationSpeed(config)},
+											channel, std::move(config),
+											{Seconds(options.get<std::string>("PTZTimeout.Min")),
+											 Seconds(options.get<std::string>("PTZTimeout.Max"))}};
 }
 } // namespace osrv::ptz

@@ -1,3 +1,4 @@
+#include "PtzUi.h"
 #include "AdminUi.h"
 #include "WebAuthentication.h"
 #include "../Server.h"
@@ -58,6 +59,7 @@ constexpr Page Pages[] = {
 	{"/admin/network", "Network configuration", "⌘", admin_assets::page::Network, "configuration.js"},
 	{"/admin/users", "Users &amp; authentication", "♙", admin_assets::page::Users, "users.js"},
 	{"/admin/recordings", "Recording Storage", "▣", admin_assets::page::Recordings, "configuration.js"},
+	{"/admin/ptz", "PTZ", "⊹", admin_assets::page::Ptz, "ptz.js"},
 	{"/admin/detectors", "Detectors", "◇", admin_assets::page::Detectors, "detectors.js"},
 	{"/admin/journal", "Event journal", "☷", admin_assets::page::Journal, "journal.js"},
 	{"/admin/system", "System", "⏻", admin_assets::page::System},
@@ -440,6 +442,7 @@ void RegisterAdminUi(IOnvifServer& server)
 	asset(R"(^/admin/journal\.js$)", admin_assets::Journal, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/detectors\.js$)", admin_assets::Detectors, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/configuration\.js$)", admin_assets::Configuration, "text/javascript; charset=utf-8");
+	asset(R"(^/admin/ptz\.js$)", admin_assets::Ptz, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/users\.js$)", admin_assets::Users, "text/javascript; charset=utf-8");
 	asset("^/admin/login/?$", admin_assets::Login, "text/html; charset=utf-8");
 	asset(R"(^/admin/login\.js$)", admin_assets::LoginJs, "text/javascript; charset=utf-8");
@@ -812,6 +815,85 @@ void RegisterAdminUi(IOnvifServer& server)
 			headers.emplace("Allow", std::string(method) == "GET" ? "POST" : "GET");
 			response->write(Status::client_error_method_not_allowed, "{\"error\":\"Method not allowed\"}", headers);
 		};
+	const auto ptzRequest = [&server, cfg, manager](Response response, Request request, bool write) {
+		const auto error = [&](Status status, std::string_view code, std::string_view message,
+													 std::string_view field = {}) {
+			Tree payload;
+			payload.put("code", std::string(code));
+			payload.put("error", std::string(message));
+			if (!field.empty())
+				payload.put("field", std::string(field));
+			Json(response, status, Encode(payload));
+		};
+		if (write && !SameOrigin(request, "ptz"))
+			return error(Status::client_error_forbidden, "origin", "Same-origin admin request required");
+		if (!cfg->ptz_controller)
+			return error(Status::server_error_service_unavailable, "unavailable", "PTZ is unavailable");
+		try
+		{
+			const auto& nodes = server.PTZService()->Configs()->get_child("Nodes");
+			auto& controller = *cfg->ptz_controller;
+			if (write)
+			{
+				const auto type = request->header.find("Content-Type");
+				if (type == request->header.end() || type->second != "application/json")
+					return error(Status::client_error_unsupported_media_type, "content_type", "Expected application/json");
+				if (request->content.size() > 32768)
+					return error(Status::client_error_payload_too_large, "body_size", "PTZ requests are limited to 32 KiB");
+				const auto body = request->content.string();
+				const auto first = body.find_first_not_of(" \t\n\r");
+				if (first == std::string::npos || body[first] != '{')
+					return error(Status::client_error_bad_request, "json", "Expected a JSON object");
+				Tree command;
+				std::istringstream input(body);
+				boost::property_tree::read_json(input, command);
+				return Json(response, Status::success_ok, web::PtzCommand(*manager, nodes, controller, command));
+			}
+			if (request->query_string.empty())
+				return Json(response, Status::success_ok, web::PtzCatalog(*manager, nodes));
+			if (request->query_string.size() > 1024)
+				throw web::PtzFieldError("profile", "Select a channel and profile");
+			const auto query = request->parse_query_string();
+			if (query.size() != 2 || query.count("channel") != 1 || query.count("profile") != 1)
+				throw web::PtzFieldError("profile", "Select exactly one channel and profile");
+			Json(response, Status::success_ok,
+					 web::PtzStatus(*manager, nodes, controller, query.find("channel")->second, query.find("profile")->second));
+		}
+		catch (const boost::property_tree::json_parser_error&)
+		{
+			error(Status::client_error_bad_request, "json", "Expected a valid JSON object");
+		}
+		catch (const web::PtzFieldError& failure)
+		{
+			error(failure.field == "profile" ? Status::client_error_not_found : Status::client_error_bad_request,
+						failure.field == "profile" ? "target" : "field", failure.what(), failure.field);
+		}
+		catch (const ptz::DefinitionConflict& failure)
+		{
+			error(Status::client_error_conflict, "conflict", failure.what());
+		}
+		catch (const ptz::SaveFault& failure)
+		{
+			error(Status::server_error_internal_server_error, "save", failure.what());
+		}
+		catch (const ptz::ControlFault& failure)
+		{
+			const auto conflict = failure.detail == "ter:ConfigurationConflict" || failure.detail == "ter:MovingPTZ" ||
+														failure.detail == "ter:ActivationFailed";
+			error(conflict ? Status::client_error_conflict : Status::client_error_bad_request, failure.detail, failure.what());
+		}
+		catch (const boost::property_tree::ptree_error&)
+		{
+			error(Status::client_error_bad_request, "field", "The PTZ request is missing a required field");
+		}
+	};
+	http->resource["^/admin/api/ptz$"]["GET"] = [ptzRequest](Response response, Request request) {
+		ptzRequest(response, request, false);
+	};
+	http->resource["^/admin/api/ptz$"]["POST"] = [ptzRequest](Response response, Request request) {
+		ptzRequest(response, request, true);
+	};
+
 	// Wrap every registered administration handler, including write APIs and method errors.
 	// Only the sign-in page/API and non-secret static assets are public.
 	for (auto& [resource, methods] : http->resource)

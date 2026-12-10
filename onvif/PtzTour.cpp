@@ -8,10 +8,10 @@ namespace osrv::ptz
 {
 namespace
 {
-void Require(bool condition)
+void Require(bool condition, const char* message = "The preset tour parameters are invalid")
 {
 	if (!condition)
-		throw ControlFault("ter:InvalidPresetTour", "The preset tour parameters are invalid");
+		throw ControlFault("ter:InvalidPresetTour", message);
 }
 
 double Elapsed(Controller::Time start, Controller::Time end)
@@ -138,24 +138,34 @@ void Controller::SaveTours(Node& node, std::map<std::string, Tour> updated)
 	catch (...)
 	{
 		node.tours.swap(updated);
-		throw ControlFault("ter:ConfigurationConflict", "The preset tour could not be saved", true, "ter:Action");
+		throw SaveFault("ter:ConfigurationConflict", "The preset tour could not be saved");
 	}
 }
 
 std::string Controller::CreateTour(const std::string& node, const std::string& profile)
 {
+	Tour tour;
+	tour.profile = profile;
+	return CreateTour(node, std::move(tour));
+}
+
+std::string Controller::CreateTour(const std::string& node, Tour tour)
+{
 	std::lock_guard lock(mutex_);
 	auto& state = nodes_.at(node);
+	const auto route = routes_.find(tour.profile);
+	Require(route != routes_.end() && route->second.node == node);
 	if (state.tours.size() >= static_cast<std::size_t>(state.maxTours))
 		throw ControlFault("ter:TooManyPresetTours", "The node has reached its preset tour capacity");
-	Tour tour;
 	tour.token = boost::uuids::to_string(boost::uuids::random_generator()());
-	tour.profile = profile;
-	auto next = state.tours;
-	next.emplace(tour.token, tour);
-	SaveTours(state, std::move(next));
-	TourEvent(state, tour, "Initialized", false);
+	ValidateTour(state, tour);
+	CommitTour(state, tour, true);
 	return tour.token;
+}
+
+std::string Controller::Version(const Tour& tour)
+{
+	return DefinitionVersion(WriteTourState(tour));
 }
 
 Move Controller::ResolveSpot(const Node& node, const Tour& tour, const TourSpot& spot) const
@@ -169,16 +179,16 @@ Move Controller::ResolveSpot(const Node& node, const Tour& tour, const TourSpot&
 		if (spot.preset)
 		{
 			const auto found = node.presets.find(*spot.preset);
-			Require(found != node.presets.end());
+			Require(found != node.presets.end(), "A tour spot references an unavailable preset");
 			target = found->second.position;
 		}
-		Require(target.has_value());
+		Require(target.has_value(), "The node has no home position for this tour spot");
 		for (std::size_t i = 0; i < target->size(); ++i)
 			move.values[i] = (*target)[i];
 	}
 	for (std::size_t i = 0; i < move.values.size(); ++i)
 	{
-		Require(!move.values[i] || move.limits[i].Contains(*move.values[i]));
+		Require(!move.values[i] || move.limits[i].Contains(*move.values[i]), "A tour spot exceeds the profile position limits");
 		move.speed[i] = spot.speed[i].value_or(move.speed[i]);
 		Require(Range{0, 1}.Contains(move.speed[i]));
 	}
@@ -196,19 +206,32 @@ void Controller::ValidateTour(const Node& node, const Tour& tour) const
 	for (const auto& spot : tour.spots)
 	{
 		const auto position = std::ranges::any_of(spot.position, [](const auto& axis) { return axis.has_value(); });
-		Require(int(spot.home) + int(spot.preset.has_value()) + int(position) == 1);
-		Require(bool(spot.position[0]) == bool(spot.position[1]));
+		Require(int(spot.home) + int(spot.preset.has_value()) + int(position) == 1,
+						"Choose one preset, home, or explicit position for each tour spot");
+		Require(bool(spot.position[0]) == bool(spot.position[1]), "Enter both pan and tilt for the spot position");
 		Require(!spot.stay || Range{0, MaxSpotStay}.Contains(*spot.stay));
 		ResolveSpot(node, tour, spot);
 	}
 }
 
-void Controller::ModifyTour(const std::string& node, Tour tour)
+void Controller::ModifyTour(const std::string& node, Tour tour, std::string_view expected)
 {
 	std::lock_guard lock(mutex_);
 	auto& state = nodes_.at(node);
+	if (!expected.empty())
+	{
+		const auto previous = state.tours.find(tour.token);
+		if (previous == state.tours.end() || previous->second.profile != tour.profile ||
+				Version(previous->second) != expected)
+			throw DefinitionConflict();
+	}
 	FindTour(state, tour.profile, tour.token);
 	ValidateTour(state, tour);
+	CommitTour(state, tour, false);
+}
+
+void Controller::CommitTour(Node& state, const Tour& tour, bool creating)
+{
 	const auto oldTours = state.tours;
 	auto next = oldTours;
 	if (tour.automatic)
@@ -216,22 +239,34 @@ void Controller::ModifyTour(const std::string& node, Tour tour)
 			other.automatic = false;
 	next[tour.token] = tour;
 	SaveTours(state, std::move(next));
+	if (creating)
+		TourEvent(state, tour, "Initialized", false);
+	// Empty SOAP creations do not affect the node's execution.
+	if (creating && !tour.automatic)
+		return;
 	const auto now = now_();
 	Update(state, now);
 	if (state.execution && state.execution->token == tour.token)
 		EndTour(state, true);
-	else
+	else if (!creating)
 		TourEvent(state, tour, "Changed", false);
-	for (const auto& [key, other] : state.tours)
-		if (key != tour.token && other.automatic != oldTours.at(key).automatic)
-			TourEvent(state, other, "Changed", false);
+	for (const auto& [key, other] : oldTours)
+		if (key != tour.token && other.automatic != state.tours.at(key).automatic)
+			TourEvent(state, state.tours.at(key), "Changed", false);
 	AutoStart(state, now);
 }
 
-void Controller::RemoveTour(const std::string& node, const std::string& profile, const std::string& token)
+void Controller::RemoveTour(const std::string& node, const std::string& profile, const std::string& token,
+														std::string_view expected)
 {
 	std::lock_guard lock(mutex_);
 	auto& state = nodes_.at(node);
+	if (!expected.empty())
+	{
+		const auto previous = state.tours.find(token);
+		if (previous == state.tours.end() || previous->second.profile != profile || Version(previous->second) != expected)
+			throw DefinitionConflict();
+	}
 	const auto previous = FindTour(state, profile, token);
 	const auto deleted = TourMessage(state, previous, "Deleted", false);
 	auto next = state.tours;
@@ -366,7 +401,7 @@ void Controller::AdvanceTour(Node& node, Time now)
 }
 
 void Controller::OperateTour(const std::string& node, const std::string& profile, const std::string& token,
-														 std::string_view operation)
+														 std::string_view operation, bool resumeOnly)
 {
 	std::lock_guard lock(mutex_);
 	auto& state = nodes_.at(node);
@@ -376,6 +411,8 @@ void Controller::OperateTour(const std::string& node, const std::string& profile
 	AdvanceTour(state, now);
 	const bool active = state.execution && state.execution->token == token;
 	const bool resume = active && state.execution->paused;
+	if (resumeOnly && !resume)
+		throw ControlFault("ter:ActivationFailed", "The selected tour is not paused", true);
 	if (operation == "Start")
 	{
 		Require(!tour.spots.empty());

@@ -49,7 +49,7 @@ struct Endpoint
 	std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client;
 	std::atomic_uint reboots{0};
 	std::string cookie;
-	Endpoint(bool available = true, bool signed_in = true, bool recordings = false)
+	Endpoint(bool available = true, bool signed_in = true, bool recordings = false, bool ptz = false)
 	{
 		fs::copy("../../server_configs", path, fs::copy_options::recursive);
 		Tree common;
@@ -71,6 +71,7 @@ struct Endpoint
 		boost::property_tree::write_json(path + "/common.config", common);
 		server = std::make_shared<TestServer>(path, available ? std::function<void()>([this] { ++reboots; })
 																							: std::function<void()>{}, recordings);
+		if (ptz) server->PTZService();
 		osrv::RegisterAdminUi(*server);
 		auto http = server->GetHttpServer();
 		http->config.address = "127.0.0.1";
@@ -127,6 +128,7 @@ constexpr AdminPage AdminPages[] = {
 	{"/admin/network", "network", "Network configuration"},
 	{"/admin/users", "users", "Users &amp; authentication"},
 	{"/admin/recordings", "recordings", "Recording Storage"},
+	{"/admin/ptz", "ptz", "PTZ"},
 	{"/admin/detectors", "detectors", "Detectors"},
 	{"/admin/journal", "journal", "Event journal"},
 	{"/admin/system", "system", "System"},
@@ -156,6 +158,7 @@ BOOST_AUTO_TEST_CASE(each_admin_page_renders_only_its_own_section_and_marks_its_
 			BOOST_TEST(html.find(std::string("<title>") + page.title + " · ONVIF Server Emulator</title>") !=
 								 std::string::npos);
 			const auto section = html.find("<section ");
+			BOOST_CHECK_EQUAL(html.find("src=\"/admin/ptz.js\"") != std::string::npos, std::string_view(page.section) == "ptz");
 			BOOST_REQUIRE(section != std::string::npos);
 			BOOST_TEST(html.find(std::string("<section id=\"") + page.section + "\"", section) == section);
 			BOOST_TEST(html.find("<section ", section + 1) == std::string::npos);
@@ -167,6 +170,62 @@ BOOST_AUTO_TEST_CASE(each_admin_page_renders_only_its_own_section_and_marks_its_
 			BOOST_TEST(html.find("aria-current=\"page\"", active + 1) == std::string::npos);
 		}
 	}
+}
+
+BOOST_AUTO_TEST_CASE(ptz_administration_validates_selectors_and_preserves_committed_definitions)
+{
+	Endpoint endpoint(true, true, true, true);
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", "/admin/ptz.js")->status_code, "200 OK");
+	const std::string path = "/admin/api/ptz";
+	const auto selected = path + "?channel=Channel0&profile=ProfileToken0";
+	const Headers headers{{"Content-Type", "application/json"}, {"X-ONVIF-Admin", "ptz"}};
+	const std::string capture = R"({"action":"capture-preset","channel":"Channel0","profile":"ProfileToken0","name":"Origin"})";
+	auto post = [&](const std::string& body) { return endpoint.Request("POST", path, body, headers); };
+	auto presets = [&] {
+		const auto response = endpoint.Request("GET", selected);
+		BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+		Tree state;
+		boost::property_tree::read_json(response->content, state);
+		return state.get_child("presets");
+	};
+
+	const auto cookie = std::exchange(endpoint.cookie, "");
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", path)->status_code, "401 Unauthorized");
+	BOOST_CHECK_EQUAL(post(capture)->status_code, "401 Unauthorized");
+	endpoint.cookie = cookie;
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", path)->status_code, "200 OK");
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", path + "?channel=Missing&profile=ProfileToken0")->status_code, "404 Not Found");
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", path + "?channel=Channel0&profile=Missing")->status_code, "404 Not Found");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, capture)->status_code, "403 Forbidden");
+	auto crossOrigin = headers;
+	crossOrigin.emplace("Origin", "https://other.example");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, capture, crossOrigin)->status_code, "403 Forbidden");
+	BOOST_CHECK_EQUAL(post("{")->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(post("[]")->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(post(R"({"action":"capture-preset","channel":"Channel0","profile":"ProfileToken0","name":"\u0001"})")
+												->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(post(R"({"action":"capture-preset","channel":"Missing","profile":"ProfileToken0","name":"Origin"})")
+												->status_code, "404 Not Found");
+	BOOST_CHECK_EQUAL(post(capture)->status_code, "200 OK");
+
+	const auto saved = presets();
+	BOOST_REQUIRE_EQUAL(saved.size(), 1);
+	const auto token = saved.front().second.get<std::string>("token");
+	const auto version = saved.front().second.get<std::string>("version");
+	const auto update = [&](const std::string& expected) {
+		return post(R"({"action":"update-preset","channel":"Channel0","profile":"ProfileToken0","name":"Changed","token":")" +
+								token + R"(","version":")" + expected + R"("})");
+	};
+	BOOST_CHECK_EQUAL(update("stale")->status_code, "409 Conflict");
+	const auto state = endpoint.path + "/ptz_state.json";
+	fs::rename(state, state + ".saved");
+	fs::create_directory(state);
+	BOOST_CHECK_EQUAL(update(version)->status_code, "500 Internal Server Error");
+	BOOST_CHECK_EQUAL(presets().front().second.get<std::string>("name"), "Origin");
+	fs::remove(state);
+	fs::rename(state + ".saved", state);
+	BOOST_CHECK_EQUAL(update(version)->status_code, "200 OK");
+	BOOST_CHECK_EQUAL(presets().front().second.get<std::string>("token"), token);
 }
 
 BOOST_AUTO_TEST_CASE(administration_requires_enabled_administrator_and_revokes_sessions)

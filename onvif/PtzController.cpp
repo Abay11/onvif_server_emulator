@@ -5,6 +5,8 @@
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <filesystem>
+#include <format>
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <cmath>
@@ -149,11 +151,17 @@ Snapshot Controller::Read(const std::string& token)
 {
 	std::lock_guard lock(mutex_);
 	auto& node = nodes_.at(token);
-	Update(node, now_());
+	const auto now = now_();
+	Update(node, now);
+	AdvanceTour(node, now);
 	Snapshot result{node.position, {}, std::chrono::system_clock::now(), node.accessories, node.lastAuxiliary};
+	result.recall = node.recall;
+	result.washing = node.washingSince.has_value();
 	if (node.execution)
 	{
 		result.tour = node.execution->token;
+		result.tourProfile = node.tours.at(result.tour).profile;
+		result.tourSpot = node.execution->spot;
 		result.tourState = node.execution->paused ? "Paused" : "Touring";
 		result.tourPhase = node.execution->paused ? "Paused" : node.execution->dwell ? "Dwell" : "Travel";
 	}
@@ -409,8 +417,28 @@ std::map<std::string, Preset> Controller::Presets(const std::string& token)
 	return nodes_.at(token).presets;
 }
 
+std::string Controller::DefinitionVersion(const Tree& definition)
+{
+	std::ostringstream encoded;
+	boost::property_tree::write_json(encoded, definition, false);
+	const auto bytes = encoded.str();
+	unsigned char digest[SHA256_DIGEST_LENGTH];
+	SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+	std::string version;
+	for (const auto byte : digest)
+		version += std::format("{:02x}", byte);
+	return version;
+}
+
+std::string Controller::Version(const Preset& preset)
+{
+	auto definition = WriteCoordinates(preset.position);
+	definition.put("name", preset.name);
+	return DefinitionVersion(definition);
+}
+
 std::string Controller::SetPreset(const std::string& token, const std::optional<std::string>& preset,
-																	const std::optional<std::string>& name)
+																	const std::optional<std::string>& name, std::string_view expected)
 {
 	std::lock_guard lock(mutex_);
 	auto& node = nodes_.at(token);
@@ -420,6 +448,8 @@ std::string Controller::SetPreset(const std::string& token, const std::optional<
 	const auto key = preset ? *preset : boost::uuids::to_string(boost::uuids::random_generator()());
 	auto candidate = node.presets;
 	const auto found = candidate.find(key);
+	if (!expected.empty() && (found == candidate.end() || Version(found->second) != expected))
+		throw DefinitionConflict();
 	if (preset && found == candidate.end())
 		throw ControlFault("ter:NoToken", "The requested preset does not exist");
 	if (!preset && candidate.size() >= static_cast<std::size_t>(node.maxPresets))
@@ -435,20 +465,33 @@ std::string Controller::SetPreset(const std::string& token, const std::optional<
 	{
 		for (const auto& [_, tour] : node.tours)
 			ValidateTour(node, tour);
+	}
+	catch (...)
+	{
+		node.presets.swap(candidate);
+		if (!expected.empty())
+			throw;
+		throw ControlFault("ter:Action", "The PTZ preset could not be saved", true, "ter:Action");
+	}
+	try
+	{
 		Save();
 	}
 	catch (...)
 	{
 		node.presets.swap(candidate);
-		throw ControlFault("ter:Action", "The PTZ preset could not be saved", true, "ter:Action");
+		throw SaveFault("ter:Action", "The PTZ preset could not be saved");
 	}
 	return key;
 }
 
-void Controller::RemovePreset(const std::string& token, const std::string& preset)
+void Controller::RemovePreset(const std::string& token, const std::string& preset, std::string_view expected)
 {
 	std::lock_guard lock(mutex_);
 	auto& node = nodes_.at(token);
+	const auto found = node.presets.find(preset);
+	if (!expected.empty() && (found == node.presets.end() || Version(found->second) != expected))
+		throw DefinitionConflict();
 	for (const auto& [_, tour] : node.tours)
 		if (std::ranges::any_of(tour.spots, [&](const auto& spot) { return spot.preset == preset; }))
 			throw ControlFault("ter:ConfigurationConflict", "A preset tour uses the preset", true, "ter:Action");
@@ -463,7 +506,7 @@ void Controller::RemovePreset(const std::string& token, const std::string& prese
 	catch (...)
 	{
 		node.presets.swap(candidate);
-		throw ControlFault("ter:Action", "The PTZ preset could not be removed", true, "ter:Action");
+		throw SaveFault("ter:Action", "The PTZ preset could not be removed");
 	}
 }
 
@@ -502,6 +545,7 @@ void Controller::Recall(const std::string& token, const std::optional<std::strin
 	{
 		const auto route = routes_.find(profile);
 		node.recalling = RecallContext{*preset, presetName, route == routes_.end() ? Route{} : route->second, target};
+		node.recall = {*preset, presetName, profile, node.recall.sequence + 1, "Invoked"};
 		PresetEvent(*node.recalling, "Invoked");
 	}
 	Apply(node, move, now);

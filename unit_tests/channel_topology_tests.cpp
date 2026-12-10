@@ -1,5 +1,6 @@
 #include "../utility/ChannelTopology.h"
 #include "../utility/MediaProfilesManager.h"
+#include "../utility/PtzInventory.h"
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/test/unit_test.hpp>
@@ -471,3 +472,49 @@ BOOST_AUTO_TEST_CASE(ForwardAudioOwnershipAndAtomicPersistence)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_CASE(PtzRoutesFollowLiveCatalogAndNodeOwnership)
+{
+	using namespace osrv::ptz;
+	const auto* legacy = "../../server_configs/media_profiles.config";
+	utility::media::MediaProfilesManager manager(legacy);
+	Tree settings;
+	boost::property_tree::read_json("../../server_configs/ptz.config", settings);
+	auto nodes = settings.get_child("Nodes");
+	const auto lock = manager.Lock();
+	NormalizeNodes(nodes, manager.ReaderWriter()->ConfigsTree(), false);
+	const auto resolve = [&](const char* profile) { return ResolveProfile(manager, nodes, manager.GetProfileByToken(profile)); };
+	const auto legacyRoute = resolve("ProfileToken0");
+	BOOST_REQUIRE(legacyRoute);
+	BOOST_CHECK_EQUAL(legacyRoute->channel, "VideoSource0");
+	BOOST_CHECK_EQUAL(legacyRoute->route.source, "VideoSource0");
+
+	auto topology = TopologyWithVideoOnlyChannels(2);
+	auto& second = topology.get_child("channels").back().second.get_child("media");
+	const auto& first = topology.get_child("channels").front().second.get_child("media");
+	second.put_child("PTZ", first.get_child("PTZ"));
+	second.put_child("PTZConfigurationOptions", first.get_child("PTZConfigurationOptions"));
+	auto& config = second.get_child("PTZ").front().second;
+	config.put("token", "SecondPtzConfig");
+	config.put("NodeToken", "SecondPtzNode");
+	second.get_child("PTZConfigurationOptions").front().second.put("token", "SecondPtzConfig");
+	auto& video = second.get_child("VideoSource").front().second;
+	video.get_child("CompatiblePtzNodes").push_back({"", Tree("SecondPtzNode")});
+	second.get_child("MediaProfiles").front().second.put("PTZ", "SecondPtzConfig");
+	TemporaryTopology file;
+	file.Write(topology);
+	manager.ActivateTopology(file.path.string());
+	nodes = settings.get_child("Nodes");
+	NormalizeNodes(nodes, manager.ReaderWriter()->ConfigsTree(), true);
+	const auto main = resolve("ProfileToken0"), sub = resolve("ProfileToken1"), other = resolve("Profile1");
+	BOOST_REQUIRE(main && sub && other);
+	BOOST_CHECK_EQUAL(main->route.node, sub->route.node);
+	BOOST_CHECK_EQUAL(main->channel, "Channel0");
+	BOOST_CHECK_EQUAL(other->route.node, "SecondPtzNode");
+	BOOST_CHECK_EQUAL(other->channel, "Channel1");
+	auto detached = manager.GetProfileByToken("Profile1");
+	detached.erase("PTZ");
+	BOOST_CHECK(!ResolveProfile(manager, nodes, detached));
+	detached.put("PTZ", main->route.configuration);
+	BOOST_CHECK(!ResolveProfile(manager, nodes, detached));
+}

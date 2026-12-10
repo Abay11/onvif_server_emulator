@@ -1,0 +1,54 @@
+      <section id="ptz" aria-labelledby="ptz-title">
+        <div class="section-heading"><h1 id="ptz-title">PTZ</h1></div>
+        <div class="panel ptz-fields">
+          <label>Channel <select id="ptz-channel"></select></label>
+          <label>Media profile <select id="ptz-profile"></select></label>
+          <button type="button" class="button secondary" id="ptz-refresh">Refresh selections</button>
+        </div>
+        <p id="ptz-message" class="notice" role="status" hidden></p>
+        <div id="ptz-view" hidden>
+          <article class="panel">
+            <h2>Live status</h2>
+            <p id="ptz-freshness"></p>
+            <dl class="ptz-fields" id="ptz-motion"></dl>
+          </article>
+          <article class="panel">
+            <h2>Presets</h2>
+            <form id="ptz-capture" class="ptz-fields">
+              <label>Preset name <input name="name" maxlength="64"></label>
+              <button type="submit" class="button">Capture current position</button>
+            </form>
+            <div id="ptz-presets"></div>
+          </article>
+          <article class="panel">
+            <h2>Preset tours</h2>
+            <div id="ptz-tours"></div>
+            <button type="button" class="button secondary" id="ptz-new-tour">New tour</button>
+            <form id="ptz-editor" hidden>
+              <h3 id="ptz-editor-title">Tour draft</h3>
+              <p id="ptz-draft-status"></p>
+              <div class="ptz-fields">
+                <label>Name <input name="name" maxlength="64"></label>
+                <label>Direction <select name="backward"><option value="false">Forward</option><option value="true">Backward</option></select></label>
+                <label>Recurrence count <input name="repeats" type="number" min="1" max="10000"></label>
+                <label>Recurrence duration (seconds) <input name="duration" type="number" min="0.001" max="86400" step="any"></label>
+                <label><input name="automatic" type="checkbox"> Auto-start</label>
+              </div>
+              <ol id="ptz-spots"></ol>
+              <div class="ptz-fields">
+                <button type="button" class="button secondary" id="ptz-add-spot">Add spot</button>
+                <button type="submit" class="button">Save tour</button>
+                <button type="button" class="button secondary" id="ptz-cancel-tour">Close editor</button>
+              </div>
+            </form>
+          </article>
+          <article class="panel">
+            <h2>Accessories</h2>
+            <form id="ptz-auxiliary" class="ptz-fields">
+              <label>Advertised command <select id="ptz-command"></select></label>
+              <button type="submit" class="button">Send command</button>
+            </form>
+            <dl class="ptz-fields" id="ptz-accessories"></dl>
+          </article>
+        </div>
+      </section>
