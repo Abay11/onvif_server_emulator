@@ -24,6 +24,7 @@
 namespace osrv
 {
 namespace event { class EventSource; }
+namespace ptz { class Controller; }
 namespace rtsp { class ReceiverConnections; }
 enum class AUTH_SCHEME
 {
@@ -37,6 +38,7 @@ enum class AUTH_SCHEME
 struct ServerConfigs
 {
 	std::weak_ptr<event::EventSource> event_source;
+	std::shared_ptr<ptz::Controller> ptz_controller;
 	std::shared_ptr<RecordingArchive> archive;
 	std::shared_ptr<const RecordingArchive::Tree> recording_capabilities;
 	bool receiver_enabled = false;

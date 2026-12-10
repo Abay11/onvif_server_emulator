@@ -459,6 +459,18 @@
           "NodeToken": {
             "$ref": "types.schema.json#/$defs/token"
           },
+          "DefaultAbsolutePantTiltPositionSpace": {
+            "const": "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"
+          },
+          "DefaultAbsoluteZoomPositionSpace": {
+            "const": "http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace"
+          },
+          "DefaultRelativePanTiltTranslationSpace": {
+            "const": "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"
+          },
+          "DefaultRelativeZoomTranslationSpace": {
+            "const": "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace"
+          },
           "DefaultContinuousPanTiltVelocitySpace": {
             "type": "string"
           },

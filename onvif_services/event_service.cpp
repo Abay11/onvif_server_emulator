@@ -2,6 +2,7 @@
 #include "../utility/RequestAuthentication.h"
 #include "event_service.h"
 #include "RecordingEvents.h"
+#include "PtzEvents.h"
 
 #include "../Logger.h"
 #include "../Server.h"
@@ -548,6 +549,21 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 			auto* properties = body ? FindElement(*body, EventsNamespace, "GetEventPropertiesResponse", scope) : nullptr;
 			if (!properties)
 				throw std::runtime_error("Invalid GetEventProperties response file: " + response_filename);
+			if (server_configs->ptz_controller)
+			{
+				auto* topics = FindElement(*properties, "http://docs.oasis-open.org/wsn/t-1", "TopicSet", scope);
+				if (!topics)
+					throw std::runtime_error("Missing TopicSet in GetEventProperties response file");
+				for (const auto* prefix : {"tns1", "tt", "xsd", "wstop", "osrv"})
+					topics->put(std::string("<xmlattr>.xmlns:") + prefix, XML_NAMESPACES.at(prefix));
+				for (const auto& description : PtzEventTopics())
+				{
+					EventPropertiesSerializer serializer(description.topic, description.source_properties,
+							description.data_properties, description.is_property, description.data_elements);
+					topics->put_child(serializer.Path() + "." + serializer.Name(),
+							serializer.Ptree().get_child(serializer.Name()));
+				}
+			}
 			SetFilterDialects(*properties, scope);
 			std::ostringstream xml;
 			pt::write_xml(xml, document);
@@ -761,6 +777,7 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	auto namespaces_tree = EVENT_CONFIGS_TREE.get_child("Namespaces");
 	for (const auto& n : namespaces_tree)
 		XML_NAMESPACES.insert({n.first, n.second.get_value<std::string>()});
+	XML_NAMESPACES["osrv"] = PtzTopicNamespace;
 	source->SetNamespaces(XML_NAMESPACES);
 
 	notifications_manager =
@@ -829,6 +846,13 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 		const auto topics = RecordingEventTopics(server_configs->receiver_enabled);
 		additional_event_topics.insert(additional_event_topics.end(), topics.begin(), topics.end());
 		ConnectRecordingEvents(server_configs->archive, source, server_configs->receiver_enabled);
+	}
+
+	if (server_configs->ptz_controller)
+	{
+		const auto topics = PtzEventTopics();
+		additional_event_topics.insert(additional_event_topics.end(), topics.begin(), topics.end());
+		ConnectPtzEvents(server_configs->ptz_controller, source);
 	}
 
 	for (auto index = dynamic_topic_begin; index < additional_event_topics.size(); ++index)

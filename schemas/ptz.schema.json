@@ -29,7 +29,16 @@
               "type": "object",
               "properties": {
                 "space": {
-                  "$ref": "types.schema.json#/$defs/token"
+                  "enum": [
+                    "AbsolutePanTiltPositionSpace",
+                    "AbsoluteZoomPositionSpace",
+                    "RelativePanTiltTranslationSpace",
+                    "RelativeZoomTranslationSpace",
+                    "ContinuousPanTiltVelocitySpace",
+                    "ContinuousZoomVelocitySpace",
+                    "PanTiltSpeedSpace",
+                    "ZoomSpeedSpace"
+                  ]
                 },
                 "URI": {
                   "type": "string",
@@ -48,11 +57,38 @@
                 "URI",
                 "XRange"
               ],
+              "allOf": [
+                {"if": {"properties": {"space": {"const": "AbsolutePanTiltPositionSpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"}, "XRange": {"$ref": "#/$defs/signedRange"}, "YRange": {"$ref": "#/$defs/signedRange"}}, "required": ["YRange"]}},
+                {"if": {"properties": {"space": {"const": "AbsoluteZoomPositionSpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace"}, "XRange": {"$ref": "#/$defs/unsignedRange"}}, "not": {"required": ["YRange"]}}},
+                {"if": {"properties": {"space": {"const": "RelativePanTiltTranslationSpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"}, "XRange": {"$ref": "#/$defs/signedRange"}, "YRange": {"$ref": "#/$defs/signedRange"}}, "required": ["YRange"]}},
+                {"if": {"properties": {"space": {"const": "RelativeZoomTranslationSpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace"}, "XRange": {"$ref": "#/$defs/signedRange"}}, "not": {"required": ["YRange"]}}},
+                {"if": {"properties": {"space": {"const": "ContinuousPanTiltVelocitySpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"}, "XRange": {"$ref": "#/$defs/signedRange"}, "YRange": {"$ref": "#/$defs/signedRange"}}, "required": ["YRange"]}},
+                {"if": {"properties": {"space": {"const": "ContinuousZoomVelocitySpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace"}, "XRange": {"$ref": "#/$defs/signedRange"}}, "not": {"required": ["YRange"]}}},
+                {"if": {"properties": {"space": {"const": "PanTiltSpeedSpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace"}, "XRange": {"$ref": "#/$defs/unsignedRange"}}, "not": {"required": ["YRange"]}}},
+                {"if": {"properties": {"space": {"const": "ZoomSpeedSpace"}}}, "then": {"properties": {"URI": {"const": "http://www.onvif.org/ver10/tptz/ZoomSpaces/ZoomGenericSpeedSpace"}, "XRange": {"$ref": "#/$defs/unsignedRange"}}, "not": {"required": ["YRange"]}}}
+              ],
               "additionalProperties": false
             }
           },
           "MaximumNumberOfPresets": {
             "$ref": "types.schema.json#/$defs/nonNegativeInteger"
+          },
+          "StartingPosition": {
+            "$ref": "#/$defs/position"
+          },
+          "HomePosition": {
+            "$ref": "#/$defs/position"
+          },
+          "MaximumNumberOfPresetTours": {
+            "$ref": "types.schema.json#/$defs/nonNegativeInteger"
+          },
+          "AuxiliaryCommands": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^(tt:(Wiper|Washer|WashingProcedure)\\|(On|Off)|tt:IRLamp\\|(On|Off|Auto)|osrv:(Heater|Fan|VisibleIlluminator|Defogger)\\|(On|Off))$"
+            }
           },
           "HomeSupported": {
             "$ref": "types.schema.json#/$defs/boolean"
@@ -75,5 +111,29 @@
     "Namespaces",
     "Nodes"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "signedRange": {
+      "properties": {
+        "Min": {"minimum": -1, "maximum": 1},
+        "Max": {"minimum": -1, "maximum": 1}
+      }
+    },
+    "unsignedRange": {
+      "properties": {
+        "Min": {"minimum": 0, "maximum": 1},
+        "Max": {"minimum": 0, "maximum": 1}
+      }
+    },
+    "position": {
+      "type": "object",
+      "properties": {
+        "pan": {"$ref": "types.schema.json#/$defs/number"},
+        "tilt": {"$ref": "types.schema.json#/$defs/number"},
+        "zoom": {"$ref": "types.schema.json#/$defs/number"}
+      },
+      "required": ["pan", "tilt", "zoom"],
+      "additionalProperties": false
+    }
+  }
 }

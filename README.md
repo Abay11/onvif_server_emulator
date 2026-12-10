@@ -225,7 +225,7 @@ Shared settings are stored in `common.config`; service-specific settings are
 stored in files such as `device.config` and `event.config`.
 
 Existing configuration directories must use the same names: `device.config`,
-`device_io.config`, `imaging.config`, `media.config`, `media2.config`, `ptz.config`,
+`device_io.config`, `imaging.config`, `media.config`, `media2.config`, [`ptz.config`](docs/PTZ.md),
 `recording_control.config`, `recording_search.config`, `receiver.config`, and `replay_control.config`. Rename older capitalized
 filenames and replace spaces with underscores before running this version.
 

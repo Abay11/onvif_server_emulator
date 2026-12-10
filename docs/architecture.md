@@ -220,6 +220,16 @@ Profile mutation and archive writes require a writable configuration directory.
 Snapshots are served from `rs/snapshot.jpeg`, rather than extracted from the
 current RTSP stream.
 
+## PTZ simulation
+
+The server owns a PTZ controller keyed by the node tokens in the channel
+catalog. PTZ SOAP resolves the profile and configuration under the same catalog
+lock used by Media and Media2. The controller serializes position, motion,
+presets, home, tour, and accessory state on its own lock. Its scheduler
+advances motion and publishes committed notifications through the shared Event
+source. HTTP shutdown joins the scheduler and checkpoints the last sampled
+position. See [PTZ configuration and behavior](PTZ.md).
+
 ## Network Addresses
 
 `ServerConfigs` separates socket binding from addresses returned to clients:

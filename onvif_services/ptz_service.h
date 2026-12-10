@@ -14,6 +14,11 @@ namespace osrv
 {
 namespace ptz
 {
+struct TourStatus;
+class Controller;
+pt::ptree Capabilities();
+pt::ptree WriteTour(const TourStatus& tour);
+void UpdateRoutes(const utility::media::MediaProfilesManager& manager, Controller& controller, const pt::ptree& nodes);
 void fillPtzConfig(const pt::ptree& config, pt::ptree& response, const utility::media::MediaProfilesManager& manager);
 }
 class PTZService : public IOnvifService

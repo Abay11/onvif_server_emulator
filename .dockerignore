@@ -18,3 +18,4 @@ docker/.devcontainer/
 .env.*
 output/
 server_configs/recording_archive.json
+server_configs/ptz_state.json

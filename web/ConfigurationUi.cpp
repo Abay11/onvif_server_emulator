@@ -1,3 +1,4 @@
+#include "../utility/PtzInventory.h"
 #include "ConfigurationUi.h"
 #include "../Server.h"
 #include "../utility/AnalyticsRules.h"
@@ -315,6 +316,8 @@ std::string ConfigurationUi::Change(const Tree& command)
 			throw utility::ConfigValidationError(std::move(issues));
 		}
 		const auto& media = topology.Media();
+		auto nodes = Parse(ReadDocument(server_, "ptz.config")).get_child("Nodes");
+		ptz::NormalizeNodes(nodes, media, true);
 		ValidateMedia(media, media, server_.GetServerConfigs()->rtsp_metadata_enabled_, server_.ConfigsPath(),
 									server_.GetServerConfigs()->HttpAddress());
 	}
@@ -339,6 +342,11 @@ std::string ConfigurationUi::Change(const Tree& command)
 		utility::ValidateConfig(file, bytes);
 	}
 	const auto media = server_.MediaProfilesManager();
+	if (file == "ptz.config")
+	{
+		auto nodes = candidate.get_child("Nodes");
+		ptz::NormalizeNodes(nodes, media->ReaderWriter()->ConfigsTree(), media->Topology());
+	}
 	const bool isMedia = file == "media_profiles.config";
 	bool restart = !isMedia;
 	if (isMedia)
@@ -357,6 +365,8 @@ std::string ConfigurationUi::Change(const Tree& command)
 						break;
 					}
 			}
+		auto nodes = Parse(ReadDocument(server_, "ptz.config")).get_child("Nodes");
+		ptz::NormalizeNodes(nodes, candidate, media->Topology());
 		ValidateMedia(candidate, media->ReaderWriter()->ConfigsTree(), server_.GetServerConfigs()->rtsp_metadata_enabled_,
 									server_.ConfigsPath(), server_.GetServerConfigs()->HttpAddress());
 		restart = !OnlyLiveMedia(candidate, media->ReaderWriter()->ConfigsTree());

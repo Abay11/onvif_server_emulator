@@ -6,3 +6,4 @@ build/*
 __pycache__/
 output/
 server_configs/recording_archive.json
+server_configs/ptz_state.json

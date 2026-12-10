@@ -1,3 +1,4 @@
+#include "onvif/PtzController.h"
 #include <filesystem>
 #include <set>
 #include "Server.h"
@@ -57,6 +58,7 @@ Server::~Server()
 	archiveScheduler_ = {};
 	if (https_server_) https_server_->stop();
 	if (http_server_) http_server_->stop();
+	if (server_configs_ && server_configs_->ptz_controller) server_configs_->ptz_controller->Shutdown();
 	discovery::stop();
 	event::stop_service();
 
@@ -165,7 +167,8 @@ void Server::init(std::function<void()> reboot)
 	else
 		archive->Resume({});
 	if (reboot)
-		server_configs_->reboot = [archive, reboot = std::move(reboot)] {
+		server_configs_->reboot = [archive, settings = server_configs_.get(), reboot = std::move(reboot)] {
+			if (settings->ptz_controller) settings->ptz_controller->Checkpoint();
 			archive->Suspend();
 			try
 			{
@@ -310,6 +313,8 @@ void Server::init(std::function<void()> reboot)
 	Metadata()->Refresh();
 	MediaProfilesManager()->ReaderWriter()->BeforePublish([this] { Metadata()->Refresh(true); });
 	MediaProfilesManager()->ReaderWriter()->OnSave([this] {
+		ptz::UpdateRoutes(*MediaProfilesManager(), *server_configs_->ptz_controller,
+				PTZService()->Configs()->get_child("Nodes"));
 		Metadata()->Refresh();
 		try
 		{
@@ -379,6 +384,7 @@ void Server::run()
 		io->run();
 		receiverConnections_.reset();
 		archiveScheduler_ = {};
+		if (server_configs_->ptz_controller) server_configs_->ptz_controller->Shutdown();
 		rtspServer_->StopBackchannels();
 		server_configs_->archive->Suspend();
 	}

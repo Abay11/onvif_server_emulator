@@ -466,7 +466,7 @@ void MediaProfilesManager::RemoveConfigurations(
 	{
 		if (std::ranges::find(osrv::CONFIGURATION_ENUMERATION, type) == osrv::CONFIGURATION_ENUMERATION.end())
 			throw osrv::invalid_config_type();
-		if (media2 && (type == "AudioOutput" || type == "AudioDecoder"))
+		if (media2 && (type == "AudioOutput" || type == "AudioDecoder" || type == "PTZ"))
 			updated.erase(type);
 		else if (!token.empty())
 		{

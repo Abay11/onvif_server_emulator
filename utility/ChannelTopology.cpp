@@ -225,6 +225,12 @@ ChannelTopology::ChannelTopology(const Tree& document) : channels_(document.get_
 			else if (owner != channelToken)
 				Invalid("PTZ.NodeToken", node);
 		}
+		for (const auto& [unused, options] : catalog.get_child("PTZConfigurationOptions"))
+		{
+			const auto token = options.get<std::string>("token");
+			if (Owner("PTZ", token) != channelToken)
+				Invalid("PTZConfigurationOptions", token);
+		}
 		for (const auto& [unused, source] : catalog.get_child("VideoSource"))
 		{
 			if (source.get<std::string>("SourceToken") != videoSource)
@@ -249,6 +255,19 @@ ChannelTopology::ChannelTopology(const Tree& document) : channels_(document.get_
 				const auto token = profile.get<std::string>(type, "");
 				if (!token.empty() && Owner(type, token) != channelToken)
 					Invalid(type, token);
+			}
+			const auto ptz = profile.get<std::string>("PTZ", "");
+			const auto video = profile.get<std::string>("VideoSource", "");
+			if (!ptz.empty() && !video.empty())
+			{
+				const auto& configurations = catalog.get_child("PTZ");
+				const auto& sources = catalog.get_child("VideoSource");
+				const auto& config = FindToken(configurations, ptz, "token")->second;
+				const auto& source = FindToken(sources, video, "token")->second;
+				const auto node = config.get<std::string>("NodeToken");
+				if (!std::ranges::any_of(source.get_child("CompatiblePtzNodes", empty),
+							[&](const auto& entry) { return entry.second.data() == node; }))
+					Invalid("MediaProfiles.PTZ", ptz);
 			}
 			if (auto owner = profile.get_optional<std::string>("channel"); owner && *owner != channelToken)
 				Invalid("MediaProfiles.channel", *owner);
