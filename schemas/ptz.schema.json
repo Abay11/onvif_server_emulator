@@ -6,6 +6,25 @@
     "Namespaces": {
       "$ref": "types.schema.json#/$defs/namespaces"
     },
+    "InitialState": {
+      "type": "object",
+      "properties": {
+        "token": {"$ref": "#/$defs/definitionToken"},
+        "channel": {"$ref": "types.schema.json#/$defs/token"},
+        "presets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/initialPreset"}
+        },
+        "tours": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/initialTour"}
+        }
+      },
+      "required": ["token", "channel", "presets", "tours"],
+      "additionalProperties": false
+    },
     "Nodes": {
       "type": "array",
       "items": {
@@ -113,6 +132,61 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "definitionToken": {"type": "string", "minLength": 1, "maxLength": 64},
+    "initialPreset": {
+      "type": "object",
+      "properties": {
+        "token": {"$ref": "#/$defs/definitionToken"},
+        "name": {"type": "string", "maxLength": 64},
+        "position": {"$ref": "#/$defs/position"}
+      },
+      "required": ["token", "name", "position"],
+      "additionalProperties": false
+    },
+    "initialTour": {
+      "type": "object",
+      "properties": {
+        "token": {"$ref": "#/$defs/definitionToken"},
+        "profile": {"$ref": "types.schema.json#/$defs/token"},
+        "name": {"type": "string", "maxLength": 64},
+        "automatic": {"type": "boolean"},
+        "backward": {"type": "boolean"},
+        "repeats": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "duration": {"type": "number", "minimum": 0.001, "maximum": 86400},
+        "spots": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/initialTourSpot"}
+        }
+      },
+      "required": ["token", "profile", "name", "automatic", "backward", "spots"],
+      "if": {"properties": {"automatic": {"const": true}}},
+      "then": {"properties": {"spots": {"minItems": 1}}},
+      "additionalProperties": false
+    },
+    "initialTourSpot": {
+      "type": "object",
+      "properties": {
+        "preset": {"$ref": "#/$defs/definitionToken"},
+        "home": {"const": true},
+        "position": {"$ref": "#/$defs/axisValues"},
+        "speed": {"$ref": "#/$defs/axisValues", "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}},
+        "stay": {"type": "number", "minimum": 0, "maximum": 3600}
+      },
+      "oneOf": [
+        {"required": ["preset"]},
+        {"required": ["home"]},
+        {"required": ["position"]}
+      ],
+      "additionalProperties": false
+    },
+    "axisValues": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"enum": ["0", "1", "2"]},
+      "dependentRequired": {"0": ["1"], "1": ["0"]},
+      "additionalProperties": {"type": "number"}
+    },
     "signedRange": {
       "properties": {
         "Min": {"minimum": -1, "maximum": 1},

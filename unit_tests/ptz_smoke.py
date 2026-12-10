@@ -43,14 +43,17 @@ def ptz(operation, profile=MAIN, arguments="", expected=200):
     return soap("http", 8080, "ptz", operation, body + arguments, expected=expected)
 
 
+def soap_coordinates(position):
+    pan_tilt = position.find(f"{{{T}}}PanTilt")
+    zoom = position.find(f"{{{T}}}Zoom")
+    return tuple(float(value) for value in (pan_tilt.get("x"), pan_tilt.get("y"), zoom.get("x")))
+
+
 def status(profile=MAIN):
     response = ptz("GetStatus", profile)
     position = response.find(f".//{{{T}}}Position")
-    pan_tilt = position.find(f"{{{T}}}PanTilt")
-    zoom = position.find(f"{{{T}}}Zoom")
-    coordinates = tuple(float(value) for value in (pan_tilt.get("x"), pan_tilt.get("y"), zoom.get("x")))
     movement = response.find(f".//{{{T}}}MoveStatus")
-    return coordinates, [item.text for item in movement]
+    return soap_coordinates(position), [item.text for item in movement]
 
 
 def vector(name, pan_tilt=None, zoom=None):
@@ -71,9 +74,10 @@ def wait_position(expected, profile=MAIN):
     raise AssertionError((expected, position, movement))
 
 
-def configure(directory):
+def copy_configuration(directory):
     config = directory / "config"
-    shutil.copytree(ROOT / "server_configs", config)
+    shutil.copytree(ROOT / "server_configs", config,
+                    ignore=shutil.ignore_patterns("ptz_state.json", "recording_archive.json"))
     path = config / "common.config"
     common = json.loads(path.read_text())
     common["authentication"] = "none"
@@ -83,6 +87,11 @@ def configure(directory):
     discovery = json.loads(path.read_text())
     discovery["interface_ipv4"] = "127.0.0.1"
     path.write_text(json.dumps(discovery))
+    return config
+
+
+def configure(directory):
+    config = copy_configuration(directory)
     path = config / "media2.config"
     media2 = json.loads(path.read_text())
     media2["GetServiceCapabilities2"]["ProfileCapabilities"]["MaximumNumberOfProfiles"] = 12
@@ -96,6 +105,7 @@ def configure(directory):
     path.write_text(json.dumps(document))
     path = config / "ptz.config"
     document = json.loads(path.read_text())
+    document.pop("InitialState", None)
     second = dict(document["Nodes"][0], token="PTZNodeToken_1_1", FixedHomePosition=True,
                   HomePosition={"pan": -.25, "tilt": 0, "zoom": 0},
                   AuxiliaryCommands=document["Nodes"][0]["AuxiliaryCommands"] + ["osrv:Heater|On", "osrv:Heater|Off"])
@@ -280,6 +290,84 @@ def web_request(profile=None, channel="Channel0", expected=200, **command):
         return payload
 
 
+def web_coordinates(position):
+    return tuple(float(position[axis]) for axis in ("pan", "tilt", "zoom"))
+
+
+def verify_initial_definitions(config):
+    presets = {f"preset-{index}": (f"Preset {index}", (pan, 0, .2))
+               for index, pan in enumerate((-.5, -.25, 0, .25, .5), 1)}
+    tour_token = "tour-1"
+    tour_args = xml("PresetTourToken", tour_token)
+    settings = json.loads((config / "ptz.config").read_text())
+    start = settings["Nodes"][0].get("StartingPosition", {"pan": 0, "tilt": 0, "zoom": 0})
+
+    def check_soap_tour(tour):
+        assert tour.get("token") == tour_token
+        assert values(tour, "Name") == ["Sequential Tour"]
+        assert values(tour, "State") == ["Idle"]
+        assert values(tour, "AutoStart") == ["false"]
+        assert values(tour, "Direction") == ["Forward"]
+        assert values(tour, "RecurringTime") == ["1"]
+        assert values(tour, "PresetToken") == list(presets)
+        assert values(tour, "StayTime") == ["PT1S"] * len(presets)
+        assert not values(tour, "Speed")
+
+    for profile in (MAIN, SIBLING):
+        web = web_request(profile)
+        assert web["node"] == "PTZNodeToken_1"
+        assert {item["token"]: (item["name"], web_coordinates(item["position"]))
+                for item in web["presets"]} == presets
+        assert web["status"]["tour"] == {"phase": "Idle"}
+        assert web_coordinates(web["status"]["position"]) == web_coordinates(start)
+        assert status(profile) == (web_coordinates(start), ["IDLE", "IDLE"])
+        soap_presets = ptz("GetPresets", profile).findall(f".//{{{NS}}}Preset")
+        assert {item.get("token"): (item.findtext(f"{{{T}}}Name"), soap_coordinates(item.find(f"{{{T}}}PTZPosition")))
+                for item in soap_presets} == presets
+        soap_tours = ptz("GetPresetTours", profile).findall(f".//{{{NS}}}PresetTour")
+        if profile == SIBLING:
+            assert web["tours"] == [] and soap_tours == []
+            fault(ptz("GetPresetTour", profile, tour_args, 400), "Sender", "InvalidArgVal", "NoToken")
+            continue
+        web_tour, = web["tours"]
+        assert (web_tour["token"], web_tour["name"]) == (tour_token, "Sequential Tour")
+        assert (web_tour["automatic"], web_tour["backward"], web_tour["repeats"]) == ("false", "false", "1")
+        assert [(spot["target"], spot["preset"], float(spot["stay"])) for spot in web_tour["spots"]] == [
+            ("preset", token, 1) for token in presets]
+        assert all("speed" not in spot for spot in web_tour["spots"])
+        soap_tour, = soap_tours
+        check_soap_tour(soap_tour)
+        check_soap_tour(ptz("GetPresetTour", MAIN, tour_args).find(f".//{{{NS}}}PresetTour"))
+
+    ptz("GotoPreset", MAIN, xml("PresetToken", "preset-5"))
+    wait_position(presets["preset-5"][1], SIBLING)
+    recall = web_request(MAIN)["status"]["recall"]
+    assert (recall["token"], recall["outcome"]) == ("preset-5", "Reached")
+    web_request(MAIN, action="operate-tour", token=tour_token, operation="Start")
+    active = ptz("GetPresetTour", MAIN, tour_args)
+    assert values(active, "State") == ["Touring"]
+    assert values(active.find(f".//{{{T}}}CurrentTourSpot"), "PresetToken") == ["preset-1"]
+
+    visits = []
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        sample = web_request(MAIN)["status"]
+        progress = sample["tour"]
+        if progress["phase"] == "Idle":
+            break
+        assert (progress["token"], progress["profile"]) == (tour_token, MAIN)
+        if progress["phase"] == "Dwell":
+            visit = (int(progress["spot"]), web_coordinates(sample["position"]))
+            if not visits or visit != visits[-1]:
+                visits.append(visit)
+        time.sleep(.05)
+    else:
+        raise AssertionError(f"Sequential Tour did not return to idle after visits {visits}")
+    assert visits == [(index, position) for index, (_, position) in enumerate(presets.values(), 1)]
+    check_soap_tour(ptz("GetPresetTour", MAIN, tour_args).find(f".//{{{NS}}}PresetTour"))
+    assert web_request(MAIN)["tours"] == [web_tour]
+
+
 def verify_webui(soap_preset):
     channels = {row["token"]: row for row in web_request()["channels"]}
     assert {row["token"] for row in channels["Channel0"]["profiles"]} >= {MAIN, SIBLING}
@@ -415,7 +503,13 @@ def main():
         SCHEMAS["ptz"] = load_service_schema(args.contract, "wsdl/ver20/ptz/wsdl/ptz.wsdl", release="26.06")
 
     with tempfile.TemporaryDirectory(prefix="osrv-ptz-") as tmp:
-        config = configure(Path(tmp))
+        pristine = copy_configuration(Path(tmp) / "pristine")
+        assert not (pristine / "ptz_state.json").exists()
+        with running(args.binary.resolve(), pristine):
+            verify_initial_definitions(pristine)
+        print("PASS bundled PTZ presets, main-stream tour, and all five ordered visits")
+
+        config = configure(Path(tmp) / "custom")
         with running(args.binary.resolve(), config):
             verify_inventory()
             verify_associations_and_motion()

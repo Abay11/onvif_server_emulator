@@ -71,7 +71,16 @@ struct Endpoint
 		boost::property_tree::write_json(path + "/common.config", common);
 		server = std::make_shared<TestServer>(path, available ? std::function<void()>([this] { ++reboots; })
 																							: std::function<void()>{}, recordings);
-		if (ptz) server->PTZService();
+		if (ptz)
+		{
+			const auto settings = path + "/ptz.config";
+			Tree config;
+			boost::property_tree::read_json(settings, config);
+			config.erase("InitialState");
+			boost::property_tree::write_json(settings, config);
+			fs::remove(path + "/ptz_state.json");
+			server->PTZService();
+		}
 		osrv::RegisterAdminUi(*server);
 		auto http = server->GetHttpServer();
 		http->config.address = "127.0.0.1";

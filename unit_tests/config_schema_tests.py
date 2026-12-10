@@ -88,6 +88,32 @@ class ConfigSchemaTests(unittest.TestCase):
                     {**channel, "token": f"Channel{index}"} for index in range(count)
                 ]}, 1 <= count <= 32)
 
+    def test_ptz_initial_state_is_optional_and_validates_definitions(self):
+        config = deepcopy(self.configs["ptz.config"])
+        initial = config.pop("InitialState")
+        self.check("ptz.config", config, True)
+        config["InitialState"] = {**initial, "presets": [], "tours": []}
+        self.check("ptz.config", config, True)
+        cases = [
+            (("channel",), ""),
+            (("presets",), {}),
+            (("presets", 0, "position"), {"pan": 0, "tilt": 0}),
+            (("tours", 0, "profile"), ""),
+            (("tours", 0, "automatic"), "false"),
+            (("tours", 0, "repeats"), 0),
+            (("tours", 0, "spots", 0), {"preset": "preset-1", "home": True}),
+            (("tours", 0, "spots", 0, "stay"), -1),
+            (("tours", 0, "spots", 0, "speed"), {"2": 1.1}),
+        ]
+        for path, invalid in cases:
+            with self.subTest(path=path):
+                config["InitialState"] = deepcopy(initial)
+                target = config["InitialState"]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = invalid
+                self.check("ptz.config", config, False)
+
     def test_explicit_audio_output_and_bundled_catalogs(self):
         config = deepcopy(self.configs["channels.config"])
         channel = config["channels"][0]

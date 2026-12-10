@@ -44,6 +44,32 @@ and `HomePosition` accept `pan`, `tilt`, and `zoom` in the node's absolute
 ranges. A fixed home defaults to the starting position. A writable home is
 available after the first successful set or when a home position is configured.
 
+### Bundled presets and tour
+
+On startup without a `ptz_state.json` checkpoint, the optional `InitialState`
+section in `ptz.config` loads saved definitions for `PTZNodeToken_1` on
+`Channel0`. Both streams on that node share the presets below. Startup uses
+the node's configured starting position.
+
+| Token | Name | Pan | Tilt | Zoom |
+| --- | --- | ---: | ---: | ---: |
+| `preset-1` | Preset 1 | -0.50 | 0 | 0.20 |
+| `preset-2` | Preset 2 | -0.25 | 0 | 0.20 |
+| `preset-3` | Preset 3 | 0.00 | 0 | 0.20 |
+| `preset-4` | Preset 4 | 0.25 | 0 | 0.20 |
+| `preset-5` | Preset 5 | 0.50 | 0 | 0.20 |
+
+CH01 main stream (`ProfileToken0`) owns Sequential Tour (`tour-1`). Select
+**Start** in the PTZ WebUI or send ONVIF `OperatePresetTour` with `Start` to
+run it. It visits the five presets in table order at the profile's default
+speed, dwells for one second at each, then returns to idle after one pass.
+
+An existing checkpoint takes precedence, including one with empty definitions.
+Edits and deletions saved in the checkpoint survive restart. Older configurations
+can omit `InitialState` to start with empty lists when no checkpoint exists.
+If the initial definitions are incompatible with the active node or profiles,
+the server logs the reason and skips the entire set.
+
 The emulator atomically replaces `ptz_state.json` in the configuration
 directory. Preset, home, and tour definition requests save before reporting
 success. Position is saved at stops and arrival, approximately every two
@@ -134,8 +160,9 @@ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/contract/
   python3 unit_tests/ptz_smoke.py --binary build/main --contract /contract --network-smoke
 ```
 
-The smoke test creates disposable configurations. It checks Media and Media2
-PTZ associations across two channels, shared preset and tour definitions through
-WebUI and SOAP, selected SOAP messages against the pinned WSDL and imports,
-PullPoint filtering, and restart. The network option also
-runs the general network and Event delivery suites on loopback.
+The smoke test creates disposable configurations. It checks the bundled
+definitions through WebUI and SOAP, recalls a preset, and observes all five tour
+visits and the return to idle. It also checks Media and Media2 PTZ associations
+across two channels, edited definitions, selected SOAP messages against the
+pinned WSDL and imports, PullPoint filtering, and restart. The network option
+also runs the general network and Event delivery suites on loopback.

@@ -3,6 +3,7 @@
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <filesystem>
+#include <fstream>
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/test/unit_test.hpp>
@@ -90,7 +91,172 @@ osrv::ptz::Tree TestNodes()
 
 constexpr auto FirstNode = "PTZNodeToken_1";
 constexpr osrv::ptz::Limits TestLimits{{{-1, 1}, {-1, 1}, {0, 1}}};
+constexpr auto MainProfile = "ProfileToken0";
+constexpr auto SiblingProfile = "ProfileToken1";
+
+osrv::ptz::Tree InitialStateNodes()
+{
+	auto nodes = TestNodes();
+	nodes.front().second.put("channel", "Channel0");
+	nodes.front().second.put("StartingPosition.pan", .125);
+	nodes.front().second.put("StartingPosition.tilt", 0);
+	nodes.front().second.put("StartingPosition.zoom", 0);
+	nodes.back().second.put("channel", "Channel1");
+	return nodes;
+}
+
+std::map<std::string, osrv::ptz::Route> StartupRoutes()
+{
+	const osrv::ptz::Route route{FirstNode, "PTZ", "Source", TestLimits, {1, 1, 1}};
+	return {{MainProfile, route}, {SiblingProfile, route}};
+}
+
+struct StateDirectory
+{
+	std::filesystem::path path = std::filesystem::temp_directory_path() /
+															 ("osrv-ptz-" + boost::uuids::to_string(boost::uuids::random_generator()()));
+	StateDirectory() { std::filesystem::create_directory(path); }
+	~StateDirectory()
+	{
+		std::error_code ignored;
+		std::filesystem::remove_all(path, ignored);
+	}
+	std::string Checkpoint() const { return (path / "ptz_state.json").string(); }
+};
 } // namespace
+
+BOOST_AUTO_TEST_CASE(ptz_initial_definitions_are_node_presets_and_one_profile_tour)
+{
+	using namespace osrv::ptz;
+	const auto initial = Load("ptz.config").get_child("InitialState");
+	const StateDirectory directory;
+	const auto checkpoint = directory.Checkpoint();
+	Controller controller(InitialStateNodes(), Controller::Clock::now, false, checkpoint, {}, StartupRoutes(), &initial);
+	BOOST_CHECK(!std::filesystem::exists(checkpoint));
+	const auto presets = controller.Presets(FirstNode);
+	BOOST_REQUIRE_EQUAL(presets.size(), 5);
+	const auto tours = controller.Tours(FirstNode, MainProfile);
+	BOOST_REQUIRE_EQUAL(tours.size(), 1);
+	BOOST_CHECK_EQUAL(tours.front().state, "Idle");
+	BOOST_CHECK(!tours.front().current);
+	const auto& tour = tours.front().definition;
+	BOOST_CHECK_EQUAL(tour.token, "tour-1");
+	BOOST_CHECK_EQUAL(tour.name, "Sequential Tour");
+	BOOST_CHECK_EQUAL(tour.profile, MainProfile);
+	BOOST_CHECK(!tour.automatic);
+	BOOST_CHECK(!tour.backward);
+	BOOST_REQUIRE(tour.repeats);
+	BOOST_CHECK_EQUAL(*tour.repeats, 1);
+	BOOST_REQUIRE_EQUAL(tour.spots.size(), presets.size());
+	const std::array<double, 5> pans{-.5, -.25, 0, .25, .5};
+	for (std::size_t i = 0; i < pans.size(); ++i)
+	{
+		const auto number = std::to_string(i + 1);
+		const auto token = "preset-" + number;
+		const auto& preset = presets.at(token);
+		BOOST_CHECK_EQUAL(preset.name, "Preset " + number);
+		BOOST_CHECK(preset.position == (Coordinates{pans[i], 0, .2}));
+		const auto& spot = tour.spots[i];
+		BOOST_REQUIRE(spot.preset);
+		BOOST_CHECK_EQUAL(*spot.preset, token);
+		BOOST_REQUIRE(spot.stay);
+		BOOST_CHECK_EQUAL(*spot.stay, 1);
+		BOOST_CHECK(spot.speed == AxisValues{});
+	}
+	BOOST_CHECK(controller.Tours(FirstNode, SiblingProfile).empty());
+	BOOST_CHECK(controller.Presets("SecondNode").empty());
+	BOOST_CHECK_EQUAL(controller.Read(FirstNode).position[0], .125);
+	BOOST_CHECK(!controller.HasHome(FirstNode));
+	controller.Checkpoint();
+	BOOST_CHECK(std::filesystem::exists(checkpoint));
+}
+
+BOOST_AUTO_TEST_CASE(ptz_incompatible_initial_definitions_are_rejected_together)
+{
+	using namespace osrv::ptz;
+	const auto initial = Load("ptz.config").get_child("InitialState");
+	const auto nodes = InitialStateNodes();
+	const auto verifyRejected = [&](const Tree& input, const Tree& settings, std::map<std::string, Route> routes) {
+		std::vector<std::string> errors;
+		Controller controller(settings, Controller::Clock::now, false, {},
+														[&](const std::string& error) { errors.push_back(error); }, std::move(routes), &input);
+		BOOST_CHECK(controller.Presets(FirstNode).empty());
+		BOOST_CHECK(controller.Tours(FirstNode, MainProfile).empty());
+		BOOST_REQUIRE_EQUAL(errors.size(), 1);
+		BOOST_CHECK(errors.front().starts_with("Invalid InitialState:"));
+	};
+	auto routes = StartupRoutes();
+	routes.at(MainProfile).limits[0].max = .4;
+	verifyRejected(initial, nodes, routes);
+	routes = StartupRoutes();
+	routes.at(MainProfile).node = "SecondNode";
+	verifyRejected(initial, nodes, routes);
+	auto limited = nodes;
+	limited.front().second.put("MaximumNumberOfPresets", 4);
+	verifyRejected(initial, limited, StartupRoutes());
+	auto invalid = initial;
+	invalid.get_child("presets").back().second.put("name", "Preset 1");
+	verifyRejected(invalid, nodes, StartupRoutes());
+	invalid = initial;
+	invalid.get_child("tours").front().second.get_child("spots").back().second.put("preset", "missing");
+	verifyRejected(invalid, nodes, StartupRoutes());
+
+	Controller older(nodes, Controller::Clock::now, false, {}, {}, StartupRoutes());
+	BOOST_CHECK(older.Presets(FirstNode).empty());
+	BOOST_CHECK(older.Tours(FirstNode, MainProfile).empty());
+}
+
+BOOST_AUTO_TEST_CASE(ptz_initial_definitions_defer_to_saved_edits_and_deletions)
+{
+	using namespace osrv::ptz;
+	const auto initial = Load("ptz.config").get_child("InitialState");
+	const auto nodes = InitialStateNodes();
+	const StateDirectory directory;
+	const auto checkpoint = directory.Checkpoint();
+	{
+		Controller controller(nodes, Controller::Clock::now, false, checkpoint, {}, StartupRoutes(), &initial);
+		controller.RemoveTour(FirstNode, MainProfile, "tour-1");
+		BOOST_CHECK_EQUAL(controller.SetPreset(FirstNode, "preset-1", "Edited"), "preset-1");
+		for (const auto* token : {"preset-2", "preset-3", "preset-4", "preset-5"})
+			controller.RemovePreset(FirstNode, token);
+	}
+	{
+		Controller controller(nodes, Controller::Clock::now, false, checkpoint, {}, StartupRoutes(), &initial);
+		const auto presets = controller.Presets(FirstNode);
+		BOOST_REQUIRE_EQUAL(presets.size(), 1);
+		const auto& preset = presets.at("preset-1");
+		BOOST_CHECK_EQUAL(preset.name, "Edited");
+		BOOST_CHECK(preset.position == (Coordinates{.125, 0, 0}));
+		BOOST_CHECK(controller.Tours(FirstNode, MainProfile).empty());
+		controller.RemovePreset(FirstNode, "preset-1");
+	}
+	{
+		Controller controller(nodes, Controller::Clock::now, false, checkpoint, {}, StartupRoutes(), &initial);
+		BOOST_CHECK(controller.Presets(FirstNode).empty());
+		BOOST_CHECK(controller.Tours(FirstNode, MainProfile).empty());
+	}
+}
+
+BOOST_AUTO_TEST_CASE(ptz_existing_empty_or_unreadable_checkpoint_disables_initial_definitions)
+{
+	using namespace osrv::ptz;
+	const auto initial = Load("ptz.config").get_child("InitialState");
+	const auto nodes = InitialStateNodes();
+	const StateDirectory directory;
+	const auto checkpoint = directory.Checkpoint();
+	const auto verify = [&](std::string_view contents, std::size_t expectedErrors) {
+		std::ofstream(checkpoint) << contents;
+		std::vector<std::string> errors;
+		Controller controller(nodes, Controller::Clock::now, false, checkpoint,
+														[&](const std::string& error) { errors.push_back(error); }, StartupRoutes(), &initial);
+		BOOST_CHECK(controller.Presets(FirstNode).empty());
+		BOOST_CHECK(controller.Tours(FirstNode, MainProfile).empty());
+		BOOST_CHECK_EQUAL(errors.size(), expectedErrors);
+	};
+	verify(R"({"version":1,"nodes":[{"token":"PTZNodeToken_1","channel":"Channel0",
+		"position":{"pan":0,"tilt":0,"zoom":0},"presets":[],"tours":[]}]})", 0);
+	verify("{", 1);
+}
 
 BOOST_AUTO_TEST_CASE(ptz_axes_share_a_clock_and_replace_only_selected_motion)
 {

@@ -708,15 +708,21 @@ Tree WriteTour(const TourStatus& tour)
 	return result;
 }
 
-void UpdateRoutes(const utility::media::MediaProfilesManager& manager, Controller& controller, const Tree& nodes)
+// The caller holds the media catalog lock through route installation.
+static std::map<std::string, Route> ProfileRoutes(const utility::media::MediaProfilesManager& manager, const Tree& nodes)
 {
-	const auto lock = manager.Lock();
 	const auto& catalog = manager.ReaderWriter()->ConfigsTree();
 	std::map<std::string, Route> routes;
 	for (const auto& [_, profile] : catalog.get_child("MediaProfiles"))
 		if (auto resolved = ResolveProfile(manager, nodes, profile))
 			routes.emplace(profile.get<std::string>("token"), std::move(resolved->route));
-	controller.Routes(std::move(routes));
+	return routes;
+}
+
+void UpdateRoutes(const utility::media::MediaProfilesManager& manager, Controller& controller, const Tree& nodes)
+{
+	const auto lock = manager.Lock();
+	controller.Routes(ProfileRoutes(manager, nodes));
 }
 
 Tree Capabilities()
@@ -776,11 +782,12 @@ PTZService::PTZService(const std::string& service_uri, const std::string& servic
 	if (const auto* topology = manager.Topology())
 		for (auto& [_, node] : nodes)
 			node.put("channel", std::string(topology->Owner("PTZNodes", node.get<std::string>("token"))));
+	const auto initial = configs_ptree_->get_child_optional("InitialState");
 	server_configs_->ptz_controller = std::make_shared<ptz::Controller>(
 			nodes, ptz::Controller::Clock::now, true, srv->ConfigsPath() + "/ptz_state.json",
-			[logger = log_](const std::string& error) { logger->Error("Cannot load or checkpoint PTZ state: " + error); });
+			[logger = log_](const std::string& error) { logger->Error("Cannot load or checkpoint PTZ state: " + error); },
+			ptz::ProfileRoutes(manager, nodes), initial ? &*initial : nullptr);
 	auto& controller = *server_configs_->ptz_controller;
-	ptz::UpdateRoutes(manager, controller, nodes);
 
 	using Level = auth::SECURITY_LEVELS;
 	for (const auto* operation : {"GetNodes", "GetNode", "GetConfiguration", "GetConfigurations",

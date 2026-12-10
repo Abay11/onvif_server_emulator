@@ -228,6 +228,9 @@ use the same live profile resolver. The admin API also checks the explicitly
 selected channel. Both HTTP entry points acquire the media catalog lock before
 the controller lock. Profiles attached to the same node share position,
 presets, home, and accessories. Tours belong to the profile that created them.
+At startup the controller restores the PTZ checkpoint when present. Without a
+checkpoint, it can load a set of initial presets and tours from `ptz.config`
+after checking the normalized node and startup profile routes.
 
 The controller publishes a sampled view of motion, latest recall outcome,
 active tour owner and spot, and timed washer activity. These observations live

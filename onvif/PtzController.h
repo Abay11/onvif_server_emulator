@@ -143,7 +143,9 @@ public:
 	using Now = std::function<Time()>;
 
 	explicit Controller(const Tree& nodes, Now clock = Clock::now, bool schedule = true, std::string statePath = {},
-											std::function<void(const std::string&)> log = {});
+											std::function<void(const std::string&)> log = {},
+											std::optional<std::map<std::string, Route>> startupRoutes = {},
+											const Tree* initial = nullptr);
 	~Controller();
 
 	Snapshot Read(const std::string& token);
@@ -234,7 +236,9 @@ private:
 	void Apply(Node& node, const Move& move, Time now);
 	void Save();
 	void TryCheckpoint(Time now);
-	void Restore();
+	bool Restore();
+	void LoadInitialState(const Tree& initial);
+	void InstallRoutes(std::map<std::string, Route> routes, const Tree* initial);
 	static bool Moving(const Node& node);
 	static TourStatus Status(const Node& node, const Tour& tour);
 	static const Tour& FindTour(const Node& node, const std::string& profile, const std::string& token);

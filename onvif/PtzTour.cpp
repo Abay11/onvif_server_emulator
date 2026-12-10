@@ -18,6 +18,17 @@ double Elapsed(Controller::Time start, Controller::Time end)
 {
 	return std::chrono::duration<double>(end - start).count();
 }
+
+template <typename T> std::optional<T> OptionalStateValue(const Tree& state, const Tree::path_type& path)
+{
+	if (const auto entry = state.get_child_optional(path))
+	{
+		if (!entry->empty())
+			throw std::invalid_argument("A tour setting must be a scalar value");
+		return entry->get_value<T>();
+	}
+	return std::nullopt;
+}
 } // namespace
 
 Tree Controller::WriteTourState(const Tour& tour)
@@ -64,25 +75,22 @@ Tour Controller::ReadTourState(const Tree& state)
 	tour.name = state.get<std::string>("name");
 	tour.automatic = state.get<bool>("automatic");
 	tour.backward = state.get<bool>("backward");
-	if (const auto value = state.get_optional<int>("repeats"))
-		tour.repeats = *value;
-	if (const auto value = state.get_optional<double>("duration"))
-		tour.duration = *value;
+	tour.repeats = OptionalStateValue<int>(state, "repeats");
+	tour.duration = OptionalStateValue<double>(state, "duration");
 	const Tree empty;
-	for (const auto& [_, item] : state.get_child("spots", empty))
+	const auto& spots = state.get_child("spots", empty);
+	Require(spots.data().empty(), "The tour spots must be a list");
+	for (const auto& [key, item] : spots)
 	{
+		Require(key.empty(), "The tour spots must be a list");
 		TourSpot spot;
-		if (const auto value = item.get_optional<std::string>("preset"))
-			spot.preset = *value;
-		spot.home = item.get<bool>("home", false);
-		if (const auto value = item.get_optional<double>("stay"))
-			spot.stay = *value;
+		spot.preset = OptionalStateValue<std::string>(item, "preset");
+		spot.home = OptionalStateValue<bool>(item, "home").value_or(false);
+		spot.stay = OptionalStateValue<double>(item, "stay");
 		for (std::size_t i = 0; i < spot.position.size(); ++i)
 		{
-			if (const auto value = item.get_optional<double>("position." + std::to_string(i)))
-				spot.position[i] = *value;
-			if (const auto value = item.get_optional<double>("speed." + std::to_string(i)))
-				spot.speed[i] = *value;
+			spot.position[i] = OptionalStateValue<double>(item, "position." + std::to_string(i));
+			spot.speed[i] = OptionalStateValue<double>(item, "speed." + std::to_string(i));
 		}
 		tour.spots.push_back(spot);
 	}
@@ -487,8 +495,15 @@ void Controller::CheckConfiguration(const std::string& token, const Limits& limi
 void Controller::Routes(std::map<std::string, Route> routes)
 {
 	std::lock_guard lock(mutex_);
+	InstallRoutes(std::move(routes), nullptr);
+}
+
+void Controller::InstallRoutes(std::map<std::string, Route> routes, const Tree* initial)
+{
 	auto previous = std::move(routes_);
 	routes_ = std::move(routes);
+	if (initial)
+		LoadInitialState(*initial);
 	const auto now = now_();
 	bool changed = false;
 	for (auto& [token, node] : nodes_)

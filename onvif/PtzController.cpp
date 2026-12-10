@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 
 namespace osrv::ptz
 {
@@ -41,7 +42,8 @@ Coordinates ReadCoordinates(const Tree& values, const Limits& limits)
 } // namespace
 
 Controller::Controller(const Tree& nodes, Now clock, bool schedule, std::string statePath,
-											 std::function<void(const std::string&)> log)
+											 std::function<void(const std::string&)> log,
+											 std::optional<std::map<std::string, Route>> startupRoutes, const Tree* initial)
 		: now_(std::move(clock)), statePath_(std::move(statePath)), log_(std::move(log))
 {
 	for (const auto& [_, settings] : nodes)
@@ -76,8 +78,11 @@ Controller::Controller(const Tree& nodes, Now clock, bool schedule, std::string 
 				node.home = node.position;
 		}
 	}
-	Restore();
+	const auto checkpointExists = Restore();
 	lastCheckpoint_ = now_();
+	if (startupRoutes || initial)
+		InstallRoutes(std::move(startupRoutes).value_or(std::map<std::string, Route>{}),
+									checkpointExists ? nullptr : initial);
 	if (schedule)
 		scheduler_ = std::thread([this] { Run(); });
 }
@@ -331,14 +336,14 @@ void Controller::Save()
 	lastCheckpoint_ = now_();
 }
 
-void Controller::Restore()
+bool Controller::Restore()
 {
 	if (statePath_.empty())
-		return;
+		return false;
 	try
 	{
-		if (!std::filesystem::exists(statePath_))
-			return;
+		if (std::filesystem::symlink_status(statePath_).type() == std::filesystem::file_type::not_found)
+			return false;
 		Tree root;
 		boost::property_tree::read_json(statePath_, root);
 		if (root.get<int>("version") != 1)
@@ -381,6 +386,65 @@ void Controller::Restore()
 	{
 		if (log_)
 			log_(error.what());
+	}
+	return true;
+}
+
+void Controller::LoadInitialState(const Tree& initial)
+{
+	try
+	{
+		const auto found = nodes_.find(initial.get<std::string>("token"));
+		const auto channel = initial.get<std::string>("channel");
+		if (found == nodes_.end() || channel.empty() || found->second.channel != channel)
+			throw std::invalid_argument("The configured PTZ node and channel do not match an active node");
+		auto candidate = found->second;
+		const auto& presets = initial.get_child("presets");
+		const auto& tours = initial.get_child("tours");
+		if (std::ssize(presets) > candidate.maxPresets || std::ssize(tours) > candidate.maxTours)
+			throw std::invalid_argument("The initial definitions exceed the node's preset or tour capacity");
+		if (!presets.data().empty() || !tours.data().empty())
+			throw std::invalid_argument("The initial presets and tours must be lists");
+		std::set<std::string> names;
+		for (const auto& [key, item] : presets)
+		{
+			const auto token = item.get<std::string>("token");
+			const auto name = item.get<std::string>("name");
+			if (!key.empty() || token.empty() || token.size() > 64 || name.size() > 64 ||
+					(!name.empty() && !names.insert(name).second) || candidate.presets.contains(token))
+				throw std::invalid_argument("An initial preset has an invalid or duplicate token or name");
+			const auto position = ReadCoordinates(item.get_child("position"), candidate.physical);
+			candidate.presets.emplace(token, Preset{name, position});
+		}
+		names.clear();
+		bool automatic = false;
+		for (const auto& [key, item] : tours)
+		{
+			item.get_child("spots");
+			auto tour = ReadTourState(item);
+			const auto route = routes_.find(tour.profile);
+			if (route == routes_.end() || route->second.node != candidate.token)
+				throw std::invalid_argument("An initial tour's profile does not use the configured PTZ node");
+			if (!key.empty() || tour.name.size() > 64 || (!tour.name.empty() && !names.insert(tour.name).second) ||
+					candidate.tours.contains(tour.token))
+				throw std::invalid_argument("An initial tour has an invalid or duplicate token or name");
+			if (tour.automatic && automatic)
+				throw std::invalid_argument("Only one initial tour per node can start automatically");
+			automatic |= tour.automatic;
+			for (const auto& spot : tour.spots)
+				if (bool(spot.speed[0]) != bool(spot.speed[1]))
+					throw std::invalid_argument("An initial tour spot speed must specify both pan and tilt");
+			ValidateTour(candidate, tour);
+			auto token = tour.token;
+			candidate.tours.emplace(std::move(token), std::move(tour));
+		}
+		dirty_ = !candidate.presets.empty() || !candidate.tours.empty();
+		found->second = std::move(candidate);
+	}
+	catch (const std::exception& error)
+	{
+		if (log_)
+			log_(std::string("Invalid InitialState: ") + error.what());
 	}
 }
 

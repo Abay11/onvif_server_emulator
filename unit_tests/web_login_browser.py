@@ -218,6 +218,11 @@ def run(binary, screenshots):
         configs = Path(directory) / "configs"
         shutil.copytree(root / "server_configs", configs)
         (configs / "recording_archive.json").unlink(missing_ok=True)
+        (configs / "ptz_state.json").unlink(missing_ok=True)
+        ptz_path = configs / "ptz.config"
+        ptz_config = json.loads(ptz_path.read_text())
+        ptz_config.pop("InitialState", None)
+        ptz_path.write_text(json.dumps(ptz_config))
         common = json.loads((configs / "common.config").read_text())
         common["authentication"] = "none"
         common["rtsp_metadata"]["enabled"] = False
