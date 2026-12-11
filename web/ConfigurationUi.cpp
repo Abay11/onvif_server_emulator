@@ -287,8 +287,11 @@ std::string ConfigurationUi::Read()
 std::string ConfigurationUi::Change(const Tree& command)
 {
 	std::lock_guard lock(mutex_);
-	const auto catalogLock = server_.MediaProfilesManager()->Lock();
 	const auto file = command.get<std::string>("file");
+	std::unique_lock eventLock(*server_.GetServerConfigs()->event_config_mutex, std::defer_lock);
+	if (file == "event.config")
+		eventLock.lock();
+	const auto catalogLock = server_.MediaProfilesManager()->Lock();
 	if (std::find(Files.begin(), Files.end(), file) == Files.end())
 		throw std::invalid_argument("Unknown configuration file");
 	auto found = snapshots_.find(file);

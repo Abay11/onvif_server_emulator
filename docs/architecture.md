@@ -145,7 +145,10 @@ reads this bounded history by cursor over its own JSON API, without an ONVIF
 subscription or metadata bridge. The detector panel uses the shared AnalyticsRules
 model for persisted rule CRUD and separate notification gates before
 journal/subscriber enqueueing. Detector settings are schema-validated and saved
-to event.config before rescheduling timers on the event worker. Manual steps use
+to event.config before rescheduling timers on the event worker. The worker
+commits custom definitions and their schedules together. Discovery and new
+PullPoint subscriptions read the same immutable catalog. Custom events
+resolve source bindings against the active analytics snapshot before publication. Manual steps use
 the same generator method as timer ticks and respect enabled gates while
 bypassing automatic mode. Canvas geometry editing uses canonical source
 bounds and native rule parameters; see [Detector administration](DETECTORS_UI.md). See

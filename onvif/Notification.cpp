@@ -57,17 +57,46 @@ std::string serialize_metadata(const std::deque<NotificationMessage>& messages,
 		stream.add_child("tt:Event.wsnt:NotificationMessage", serialize_notification(message));
 	pt::ptree root;
 	root.add_child("tt:MetadataStream", stream);
+	return write_notification_xml(root);
+}
+
+std::string write_notification_xml(const pt::ptree& document)
+{
 	std::ostringstream output;
-	pt::write_xml(output, root);
-	return output.str();
+	pt::write_xml(output, document);
+	const auto xml = std::move(output).str();
+	std::string escaped;
+	escaped.reserve(xml.size());
+	bool tag = false;
+	bool attribute = false;
+	// PropertyTree escapes markup but writes literal attribute whitespace.
+	// Encode it to preserve the value through XML attribute normalization.
+	for (const char ch : xml)
+	{
+		if (attribute && ch == '\t')
+			escaped += "&#9;";
+		else if (attribute && ch == '\n')
+			escaped += "&#10;";
+		else if (attribute && ch == '\r')
+			escaped += "&#13;";
+		else
+		{
+			if (ch == '<' && !attribute)
+				tag = true;
+			else if (ch == '>' && !attribute)
+				tag = false;
+			else if (ch == '"' && tag)
+				attribute = !attribute;
+			escaped += ch;
+		}
+	}
+	return escaped;
 }
 
 std::size_t notification_size(const NotificationMessage& message)
 {
 	pt::ptree root;
 	root.add_child("wsnt:NotificationMessage", serialize_notification(message));
-	std::ostringstream output;
-	pt::write_xml(output, root);
-	return output.str().size() + message.analytics_configuration.size();
+	return write_notification_xml(root).size() + message.analytics_configuration.size();
 }
 } // namespace osrv::event

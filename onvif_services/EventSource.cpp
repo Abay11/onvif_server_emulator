@@ -2,6 +2,9 @@
 
 #include "../Logger.h"
 #include "../utility/DetectorControls.h"
+#include "../utility/AnalyticsRules.h"
+#include "../utility/ConfigValidation.h"
+#include "../utility/DateTime.hpp"
 #include "../utility/SystemJournal.h"
 #include "pullpoint/event_generators.h"
 
@@ -155,6 +158,7 @@ EventSource::EventSource(const ILogger& logger, std::shared_ptr<SystemJournal> j
 EventSource::~EventSource()
 {
 	Invoke([this]() {
+		custom_timers_.clear();
 		connections_.clear();
 		for (const auto& generator : generators_)
 			generator->Stop();
@@ -258,6 +262,100 @@ void EventSource::GenerateOnce(const std::string& id, const std::string& configu
 	});
 }
 
+void EventSource::BindCustomSources(ChannelSources channels, std::shared_ptr<utility::AnalyticsRules> rules)
+{
+	custom_channels_ = std::move(channels);
+	custom_rules_ = std::move(rules);
+}
+
+std::vector<CustomSourceChoice> EventSource::CustomSources() const
+{
+	return CustomSourceChoices(custom_channels_, custom_rules_ ? custom_rules_->Snapshot() : boost::property_tree::ptree{});
+}
+
+std::shared_ptr<const CustomDetectorCatalog> EventSource::CustomDetectors() const
+{
+	return custom_catalog_.load();
+}
+
+void EventSource::CommitCustomDetectors(CustomDetectorCatalog catalog, const std::string& changedId,
+		const std::function<void()>& persist)
+{
+	auto prepared = std::make_shared<const CustomDetectorCatalog>(std::move(catalog));
+	Invoke([&, prepared] {
+		std::map<std::string, std::shared_ptr<CustomTimer>> timers;
+		for (std::size_t index = 0; index < prepared->size(); ++index)
+		{
+			const auto& detector = (*prepared)[index];
+			if (changedId.empty() || detector.id == changedId)
+				ResolveCustomSources(detector, CustomSources(), "/CustomDetectors/" + std::to_string(index),
+						changedId.empty());
+			if (!detector.enabled || !detector.automatic)
+				continue;
+			const auto current = custom_timers_.find(detector.id);
+			if (current != custom_timers_.end() && current->second->interval == detector.interval)
+				timers.emplace(detector.id, current->second);
+			else
+			{
+				auto timer = std::make_shared<CustomTimer>(CustomTimer{
+						boost::asio::steady_timer(io_context_), detector.id, detector.interval});
+				ScheduleCustomTimer(timer);
+				timers.emplace(detector.id, std::move(timer));
+			}
+		}
+		if (persist)
+			persist();
+		custom_timers_.swap(timers);
+		custom_catalog_.store(prepared);
+	});
+}
+
+void EventSource::ScheduleCustomTimer(const std::shared_ptr<CustomTimer>& timer)
+{
+	timer->timer.expires_after(std::chrono::seconds(timer->interval));
+	timer->timer.async_wait([this, weak = std::weak_ptr(timer)](const boost::system::error_code& error) {
+		const auto current = weak.lock();
+		if (error || !current)
+			return;
+		const auto catalog = CustomDetectors();
+		const auto detector = std::ranges::find(*catalog, current->id, &CustomDetector::id);
+		if (detector == catalog->end())
+			return;
+		try
+		{
+			if (running_)
+				GenerateCustom(*detector);
+		}
+		catch (const utility::ConfigValidationError&)
+		{
+			// A referenced source may be deleted through Analytics SOAP.
+		}
+		ScheduleCustomTimer(current);
+	});
+}
+
+void EventSource::GenerateCustom(const CustomDetector& detector)
+{
+	auto message = ResolveCustomSources(detector, CustomSources(), "/SourceBinding");
+	message.utc_time = utility::datetime::system_utc_datetime();
+	for (const auto& field : detector.data)
+		message.data_simple_items.emplace_back(field.name, field.Sample(custom_random_));
+	Publish(std::move(message), true);
+}
+
+void EventSource::RunCustomDetector(const std::string& id)
+{
+	Invoke([&] {
+		const auto catalog = CustomDetectors();
+		const auto detector = std::ranges::find(*catalog, id, &CustomDetector::id);
+		if (!running_ || detector == catalog->end())
+			throw utility::RuleFault("DetectorUnavailable", true);
+		if (!detector->enabled)
+			throw utility::RuleFault("DetectorDisabled", true);
+		GenerateCustom(*detector);
+	});
+}
+
 void EventSource::Run()
 {
 	Invoke([this]() {
@@ -336,12 +434,12 @@ void EventSource::Synchronize(const std::shared_ptr<EventSubscription>& subscrip
 	});
 }
 
-void EventSource::Publish(NotificationMessage message)
+void EventSource::Publish(NotificationMessage message, bool custom)
 {
-	if (controls_ && !controls_->Allows(message))
-		return;
-	if (controls_)
+	if (controls_ && !custom)
 	{
+		if (!controls_->Allows(message))
+			return;
 		const auto id = controls_->IdForTopic(message.topic);
 		if (!manual_ && !controls_->Automatic(id, message.VideoSource()))
 			return;

@@ -301,10 +301,7 @@ void NotificationsManager::do_pullmessages_response(const std::string& subscr_re
 	pt::ptree root_tree;
 	root_tree.put_child("s:Envelope", envelope_tree);
 
-	std::ostringstream os;
-	pt::write_xml(os, root_tree);
-
-	utility::http::fillResponseWithHeaders(*response, os.str());
+	utility::http::fillResponseWithHeaders(*response, write_notification_xml(root_tree));
 }
 
 bool compare_subscription_references(const std::string& full, const std::string& reference)

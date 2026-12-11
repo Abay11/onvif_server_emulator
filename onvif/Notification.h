@@ -45,5 +45,6 @@ boost::property_tree::ptree serialize_notification(const NotificationMessage& me
 std::string serialize_metadata(const std::deque<NotificationMessage>& messages,
 															 const std::map<std::string, std::string>& namespaces = {},
 															 const std::vector<scene::Frame>& frames = {});
+std::string write_notification_xml(const boost::property_tree::ptree& document);
 std::size_t notification_size(const NotificationMessage& message);
 } // namespace osrv::event

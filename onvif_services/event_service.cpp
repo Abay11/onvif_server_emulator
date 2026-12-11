@@ -16,6 +16,7 @@
 #include "../utility/EventService.h"
 #include "../utility/DateTime.hpp"
 #include "../utility/DeviceIo.h"
+#include "../utility/ConfigValidation.h"
 
 #include "../HttpServer.h"
 #include "../utility/TlsContext.h"
@@ -143,9 +144,18 @@ namespace
 {
 constexpr char SoapNamespace[] = "http://www.w3.org/2003/05/soap-envelope";
 constexpr char EventsNamespace[] = "http://www.onvif.org/ver10/events/wsdl";
+constexpr char TopicsNamespace[] = "http://docs.oasis-open.org/wsn/t-1";
+constexpr char StandardTopicsNamespace[] = "http://www.onvif.org/ver10/topics";
+constexpr char CustomNamespaceRoute[] = "onvif/event_service/custom-topics.xml";
 constexpr char NotificationNamespace[] = "http://docs.oasis-open.org/wsn/b-2";
 using Namespaces = std::map<std::string, std::string>;
 const pt::ptree Empty;
+pt::ptree base_properties;
+Namespaces topic_aliases;
+std::string custom_prefix = CustomTopicPrefix;
+std::map<TopicPath, bool> base_branches;
+std::set<TopicPath> base_custom_topics;
+std::map<std::string, TopicPath> base_custom_roots;
 
 void AddBindings(const pt::ptree& element, Namespaces& scope)
 {
@@ -219,6 +229,202 @@ void MergeIoTopics(pt::ptree& topicSet, Namespaces scope)
 			if (key == "xmlns" || key.starts_with("xmlns:"))
 				node.put_child("<xmlattr>." + key, value);
 	}
+}
+
+// Paths carry the effective topic namespace at every step. Only a root or a
+// namespace transition is represented by a qualified element in a TopicSet.
+std::string CanonicalTopic(const TopicPath& path)
+{
+	std::string result, previous;
+	for (const auto& [uri, name] : path)
+	{
+		if (!result.empty())
+			result += '/';
+		if (uri != previous)
+			result += std::string(uri == CustomTopicNamespace ? custom_prefix : "tns1") + ':';
+		result += name;
+		previous = uri;
+	}
+	return result;
+}
+
+void CollectBranches(const pt::ptree& parent, const Namespaces& scope, const TopicPath& path = {})
+{
+	for (const auto& [name, node] : parent)
+	{
+		if (name.starts_with('<'))
+			continue;
+		auto bindings = scope;
+		AddBindings(node, bindings);
+		const auto [uri, local] = ElementName(name, bindings);
+		const auto previous = path.empty() ? std::string{} : path.back().first;
+		const auto& topicNamespace = uri.empty() ? previous : uri;
+		if (!IsNCName(local) || (topicNamespace != StandardTopicsNamespace && topicNamespace != CustomTopicNamespace) ||
+				(previous == CustomTopicNamespace && topicNamespace != previous))
+			continue;
+		TopicPath child = path;
+		child.emplace_back(topicNamespace, local);
+		auto flag = node.get<std::string>("<xmlattr>.final", "");
+		bool advertised = false;
+		for (const auto& [attribute, value] : node.get_child("<xmlattr>", Empty))
+		{
+			if (attribute.find(':') == std::string::npos)
+				continue;
+			const auto [attributeUri, attributeName] = ElementName(attribute, bindings);
+			if (attributeUri == TopicsNamespace && attributeName == "final")
+				flag = value.data();
+			if (attributeUri == TopicsNamespace && attributeName == "topic")
+				advertised = value.data() == "true" || value.data() == "1";
+		}
+		base_branches[child] = (flag == "true" || flag == "1");
+		if (topicNamespace == CustomTopicNamespace)
+		{
+			if (topicNamespace != previous)
+				base_custom_roots.try_emplace(local, path);
+			auto descriptionScope = bindings;
+			if (advertised || FindElement(node, "http://www.onvif.org/ver10/schema", "MessageDescription",
+					descriptionScope, false))
+				base_custom_topics.insert(child);
+		}
+		for (const auto& [prefix, binding] : bindings)
+			if (!prefix.empty() && (binding == StandardTopicsNamespace || binding == CustomTopicNamespace))
+				topic_aliases.try_emplace(prefix, binding);
+		CollectBranches(node, bindings, child);
+	}
+}
+
+pt::ptree& EventProperties(pt::ptree& document, Namespaces& scope)
+{
+	auto* envelope = FindElement(document, SoapNamespace, "Envelope", scope, false);
+	auto* body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope, false) : nullptr;
+	auto* properties = body ? FindElement(*body, EventsNamespace, "GetEventPropertiesResponse", scope, false) : nullptr;
+	if (!properties)
+		throw std::invalid_argument("Invalid GetEventProperties response document");
+	return *properties;
+}
+
+pt::ptree& TopicSet(pt::ptree& properties, Namespaces& scope)
+{
+	auto* topics = FindElement(properties, TopicsNamespace, "TopicSet", scope, false);
+	if (!topics)
+		throw std::invalid_argument("Missing TopicSet in GetEventProperties response");
+	return *topics;
+}
+
+pt::ptree& AddTopicNode(pt::ptree& topicSet, Namespaces scope, const TopicPath& path)
+{
+	auto* parent = &topicSet;
+	std::string previous;
+	for (const auto& [uri, local] : path)
+	{
+		const bool qualified = uri != previous;
+		pt::ptree* child = nullptr;
+		for (auto& [tag, node] : *parent)
+		{
+			if (tag.starts_with('<'))
+				continue;
+			auto bindings = scope;
+			AddBindings(node, bindings);
+			const auto [xmlUri, xmlLocal] = ElementName(tag, bindings);
+			if (xmlLocal == local && (qualified ? xmlUri == uri :
+					xmlUri.empty() || (xmlUri == uri && uri == StandardTopicsNamespace)))
+			{
+				child = &node;
+				break;
+			}
+		}
+		if (!child)
+		{
+			const std::string prefix = uri == CustomTopicNamespace ? custom_prefix : "tns1";
+			pt::ptree node;
+			if (qualified)
+				node.put("<xmlattr>.xmlns:" + prefix, uri);
+			else if (scope.contains("") && !scope.at("").empty())
+				node.put("<xmlattr>.xmlns", "");
+			child = &parent->push_back({qualified ? prefix + ':' + local : local, std::move(node)})->second;
+		}
+		AddBindings(*child, scope);
+		parent = child;
+		previous = uri;
+	}
+	return *parent;
+}
+
+void MergeCustomTopics(pt::ptree& document, const CustomDetectorCatalog& catalog)
+{
+	Namespaces scope;
+	auto& properties = EventProperties(document, scope);
+	auto fixedScope = scope;
+	auto* fixed = FindElement(properties, NotificationNamespace, "FixedTopicSet", fixedScope, false);
+	if (!fixed)
+		throw std::invalid_argument("Missing FixedTopicSet in GetEventProperties response");
+	fixed->erase("<xmltext>");
+	fixed->put_value("false");
+	auto beforeFixed = std::ranges::find_if(properties, [&](auto& item) { return &item.second == fixed; });
+	pt::ptree location;
+	location.put("<xmlattr>.xmlns:tet", EventsNamespace);
+	location.put_value(server_configs->HttpAddress() + CustomNamespaceRoute);
+	properties.insert(beforeFixed, {"tet:TopicNamespaceLocation", std::move(location)});
+
+	auto& topics = TopicSet(properties, scope);
+	for (const auto& detector : catalog)
+	{
+		auto& node = AddTopicNode(topics, scope, detector.path);
+		node.put("<xmlattr>.xmlns:wstop", TopicsNamespace);
+		node.put("<xmlattr>.wstop:topic", "true");
+		pt::ptree description;
+		description.put("<xmlattr>.xmlns:tt", "http://www.onvif.org/ver10/schema");
+		description.put("<xmlattr>.xmlns:xs", "http://www.w3.org/2001/XMLSchema");
+		description.put(std::string("<xmlattr>.xmlns:") + custom_prefix, CustomTopicNamespace);
+		description.put("<xmlattr>.IsProperty", "false");
+		auto addField = [&](const char* list, const auto& field) {
+			pt::ptree item;
+			item.put("<xmlattr>.Name", field.name);
+			item.put("<xmlattr>.Type", field.XsdType());
+			description.add_child(list, item);
+		};
+		for (const auto& field : detector.source)
+			addField("tt:Source.tt:SimpleItemDescription", field);
+		for (const auto& field : detector.data)
+			addField("tt:Data.tt:SimpleItemDescription", field);
+		node.add_child("tt:MessageDescription", std::move(description));
+	}
+}
+
+pt::ptree CustomNamespaceDefinition(const CustomDetectorCatalog& catalog)
+{
+	pt::ptree definition;
+	definition.put("<xmlattr>.xmlns:wstop", TopicsNamespace);
+	definition.put("<xmlattr>.xmlns:tns1", StandardTopicsNamespace);
+	definition.put("<xmlattr>.name", "EmulatorCustomEvents");
+	definition.put("<xmlattr>.targetNamespace", CustomTopicNamespace);
+	for (const auto& detector : catalog)
+	{
+		pt::ptree* parent = &definition;
+		TopicPath preceding;
+		for (const auto& [uri, name] : detector.path)
+		{
+			if (uri == CustomTopicNamespace)
+			{
+				auto topic = std::ranges::find_if(*parent, [&](const auto& item) {
+					return item.first == "wstop:Topic" && item.second.template get<std::string>("<xmlattr>.name") == name;
+				});
+				if (topic == parent->end())
+				{
+					pt::ptree child;
+					child.put("<xmlattr>.name", name);
+					if (parent == &definition && !preceding.empty())
+						child.put("<xmlattr>.parent", CanonicalTopic(preceding));
+					topic = parent->push_back({"wstop:Topic", std::move(child)});
+				}
+				parent = &topic->second;
+			}
+			preceding.emplace_back(uri, name);
+		}
+	}
+	pt::ptree document;
+	document.push_back({"wstop:TopicNamespace", std::move(definition)});
+	return document;
 }
 
 NotificationMessage IoMessage(bool relay, std::string_view token, bool active, const std::string& utc, bool initialized)
@@ -302,6 +508,109 @@ void ConnectDeviceIoEvents(const std::shared_ptr<device_io::Controller>& control
 	});
 }
 
+CustomDetectorCatalog PrepareCustomDetectors(const pt::ptree& config)
+{
+	CustomDetectorCatalog catalog;
+	std::set<std::string> ids;
+	auto topics = base_custom_topics;
+	auto roots = base_custom_roots;
+	for (const auto& [_, definition] : config.get_child("CustomDetectors", Empty))
+	{
+		const auto path = "/CustomDetectors/" + std::to_string(catalog.size());
+		auto detector = ReadCustomDetector(definition, path, custom_prefix);
+		if (!ids.insert(detector.id).second)
+			CustomDetectorError(path + "/Id", "Detector IDs must be unique");
+		const auto name = definition.get<std::string>("EventName");
+		if (!IsNCName(name))
+			CustomDetectorError(path + "/EventName", "Enter an XML local name");
+		const auto parent = definition.get<std::string>("ParentTopic");
+		try
+		{
+			detector.path = ResolveTopicPath(parent, topic_aliases);
+		}
+		catch (const std::invalid_argument& error)
+		{
+			CustomDetectorError(path + "/ParentTopic", error.what());
+		}
+		TopicPath foreign;
+		std::size_t start = 0;
+		std::istringstream segments(parent);
+		for (std::string segment, previous; std::getline(segments, segment, '/'); ++start)
+		{
+			const auto& [uri, local] = detector.path[start];
+			if (segment.find(':') != std::string::npos && uri == previous)
+				CustomDetectorError(path + "/ParentTopic", "Only namespace roots can have a prefix");
+			if (uri != CustomTopicNamespace)
+			{
+				if (uri != StandardTopicsNamespace || previous == CustomTopicNamespace)
+					CustomDetectorError(path + "/ParentTopic", "Unknown or unsupported parent namespace");
+				foreign.emplace_back(uri, local);
+			}
+			previous = uri;
+		}
+		if (!foreign.empty())
+		{
+			const auto branch = base_branches.find(foreign);
+			if (branch == base_branches.end() || branch->second)
+				CustomDetectorError(path + "/ParentTopic", "Select an existing topic branch that permits extensions");
+		}
+		TopicPath ancestor;
+		for (const auto& segment : detector.path)
+		{
+			const auto branch = base_branches.find(ancestor);
+			ancestor.push_back(segment);
+			if (branch != base_branches.end() && branch->second && !base_branches.contains(ancestor))
+				CustomDetectorError(path + "/ParentTopic", "A final topic cannot acquire a new child branch");
+		}
+		if (const auto branch = base_branches.find(detector.path); branch != base_branches.end() && branch->second)
+			CustomDetectorError(path + "/ParentTopic", "Select an existing topic branch that permits extensions");
+		detector.path.emplace_back(CustomTopicNamespace, name);
+		const auto& rootName = detector.path[foreign.size()].second;
+		if (const auto [root, inserted] = roots.emplace(rootName, foreign); !inserted && root->second != foreign)
+			CustomDetectorError(path + "/EventName", "Custom namespace root name is already in use");
+		if (!topics.insert(detector.path).second)
+			CustomDetectorError(path + "/EventName", "This topic already has a custom detector");
+		detector.topic = CanonicalTopic(detector.path);
+		catalog.push_back(std::move(detector));
+	}
+	return catalog;
+}
+
+pt::ptree CustomTopicChoices(const CustomDetectorCatalog& catalog)
+{
+	pt::ptree choices;
+	std::set<TopicPath> branches;
+	for (const auto& [path, final] : base_branches)
+		if (!final)
+			branches.insert(path);
+	for (const auto& detector : catalog)
+	{
+		auto path = detector.path;
+		while (!path.empty() && path.back().first == CustomTopicNamespace)
+		{
+			branches.insert(path);
+			path.pop_back();
+		}
+	}
+	for (const auto& path : branches)
+		choices.push_back({"", pt::ptree(CanonicalTopic(path))});
+	return choices;
+}
+
+std::map<std::string, std::string> CustomTopicAliases()
+{
+	std::map<std::string, std::string> aliases;
+	for (const auto& [prefix, uri] : topic_aliases)
+		if (!prefix.empty() && (uri == StandardTopicsNamespace || uri == CustomTopicNamespace))
+			aliases.emplace(prefix, uri == StandardTopicsNamespace ? "tns1" : custom_prefix);
+	return aliases;
+}
+
+const std::string& CustomDetectorTopicPrefix()
+{
+	return custom_prefix;
+}
+
 TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespaces& topic_namespaces,
 		const std::vector<std::string>& topics)
 {
@@ -371,16 +680,21 @@ TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespa
 		}
 	}
 
-	std::set<std::string> selected;
-	for (const auto& topic : topics)
-	{
-		const auto path = ResolveTopicPath(topic, topic_namespaces);
-		if (std::ranges::all_of(filters, [&](const auto& rules) { return MatchesTopic(rules, path); }))
-			selected.insert(topic);
-	}
-	if (selected.empty())
+	const auto matches = [filters = std::move(filters)](const TopicPath& path) {
+		return std::ranges::all_of(filters, [&](const auto& rules) { return MatchesTopic(rules, path); });
+	};
+	if (!std::ranges::any_of(topics, [&](const auto& topic) { return matches(ResolveTopicPath(topic, topic_namespaces)); }))
 		throw SubscriptionFault("wsnt:TopicNotSupportedFault", "Topic expression selects no supported topic");
-	return [selected = std::move(selected)](const std::string& topic) { return selected.contains(topic); };
+	return [matches, topic_namespaces](const std::string& topic) {
+		try
+		{
+			return matches(ResolveTopicPath(topic, topic_namespaces));
+		}
+		catch (const std::invalid_argument&)
+		{
+			return false;
+		}
+	};
 }
 
 void do_handler_request(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request);
@@ -395,8 +709,14 @@ struct CreatePullPointSubscriptionHandler : public utility::http::RequestHandler
 
 	OVERLOAD_REQUEST_HANDLER
 	{
-		auto predicate = ParsePullPointTopicFilter(exns::to_ptree(request->content.string()), XML_NAMESPACES,
-				supported_topics);
+		auto topics = supported_topics;
+		if (const auto source = server_configs->event_source.lock())
+		{
+			const auto catalog = source->CustomDetectors();
+			for (const auto& detector : *catalog)
+				topics.push_back(detector.topic);
+		}
+		auto predicate = ParsePullPointTopicFilter(exns::to_ptree(request->content.string()), XML_NAMESPACES, topics);
 		auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
 
 		envelope_tree.add("s:Header.wsa:Action",
@@ -609,6 +929,119 @@ void PullPointPortDefaultHandler(std::shared_ptr<HttpServer::Response> response,
 }
 
 // EVENTS SERVICE PORT
+static pt::ptree BuildBaseEventProperties()
+{
+	auto configs_node = EVENT_CONFIGS_TREE.get_child(GetEventProperties);
+
+	auto isStaticResponse = configs_node.get<bool>("ReadResponseFromFile");
+	if (isStaticResponse)
+	{
+		auto response_filename = configs_node.get<std::string>("ResponseFilePath");
+		std::ifstream event_file(CONFIGS_PATH + response_filename);
+		if (!event_file.is_open())
+			throw std::runtime_error("Couldn't read specified response file: " + response_filename);
+
+		pt::ptree document;
+		pt::read_xml(event_file, document, pt::xml_parser::no_concat_text);
+		Namespaces scope;
+		auto& properties = EventProperties(document, scope);
+		auto topicScope = scope;
+		auto* topics = &TopicSet(properties, topicScope);
+		if (server_configs->device_io)
+			MergeIoTopics(*topics, topicScope);
+		if (server_configs->ptz_controller)
+		{
+			for (const auto* prefix : {"tns1", "tt", "xsd", "wstop", "osrv"})
+				topics->put(std::string("<xmlattr>.xmlns:") + prefix, XML_NAMESPACES.at(prefix));
+			for (const auto& description : PtzEventTopics())
+			{
+				EventPropertiesSerializer serializer(description.topic, description.source_properties,
+						description.data_properties, description.is_property, description.data_elements);
+				topics->put_child(serializer.Path() + "." + serializer.Name(),
+						serializer.Ptree().get_child(serializer.Name()));
+			}
+		}
+		SetFilterDialects(properties, scope);
+		return document;
+	}
+	namespace pt = boost::property_tree;
+	auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
+	envelope_tree.add("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
+	envelope_tree.add("s:Header.wsa:Action",
+										"http://www.onvif.org/ver10/events/wsdl/EventPortType/GetEventPropertiesResponse");
+
+	pt::ptree response_tree;
+	response_tree.add("tet:TopicNamespaceLocation", "http://www.onvif.org/onvif/ver10/topics/topicns.xml");
+	response_tree.add("wsnt:FixedTopicSet", "true");
+
+	auto& topics = response_tree.put_child("wstop:TopicSet", {});
+	if (server_configs->device_io)
+		MergeIoTopics(topics, XML_NAMESPACES);
+
+	for (const auto& description : additional_event_topics)
+	{
+		EventPropertiesSerializer serializer(
+				description.topic, description.source_properties, description.data_properties,
+				description.is_property, description.data_elements);
+		response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
+				serializer.Ptree().get_child(serializer.Name()));
+	}
+
+	{ // Motion alarm
+		StringPairsList_t source_props = {{"Source", "tt:ReferenceToken"}};
+		StringPairsList_t data_props = {{"State", "xsd:boolean"}};
+		EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("MotionAlarm.Topic"), source_props,
+																				 data_props);
+
+		response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
+				serializer.Ptree().get_child(serializer.Name()));
+	}
+
+	{
+		// Cell motion
+		StringPairsList_t source_props = {{"VideoSourceConfigurationToken", "tt:ReferenceToken"},
+																		 {"VideoAnalyticsConfigurationToken", "tt:ReferenceToken"},
+																		 {"Rule", "xsd:string"}};
+
+		StringPairsList_t data_props;
+		data_props.push_back(
+				std::make_pair(EVENT_CONFIGS_TREE.get<std::string>("CellMotion.DataItemName"), "xsd:boolean"));
+
+		EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("CellMotion.Topic"), source_props,
+																				 data_props);
+
+		response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
+														serializer.Ptree().get_child(serializer.Name()));
+	}
+
+	{
+		// Audio detection
+		StringPairsList_t source_props = {{"AudioSourceConfigurationToken", "tt:ReferenceToken"},
+																		 {"AudioAnalyticsConfigurationToken", "tt:ReferenceToken"},
+																		 {"Rule", "xsd:string"}};
+
+		StringPairsList_t data_props;
+		data_props.push_back(
+				std::make_pair(EVENT_CONFIGS_TREE.get<std::string>("AudioDetection.DataItemName"), "xsd:boolean"));
+
+		EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("AudioDetection.Topic"), source_props,
+																				 data_props);
+
+		response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
+				serializer.Ptree().get_child(serializer.Name()));
+	}
+
+	response_tree.add("tet:MessageContentSchemaLocation", "http://www.onvif.org/onvif/ver10/schema/onvif.xsd");
+	SetFilterDialects(response_tree, XML_NAMESPACES);
+
+	envelope_tree.add_child("s:Body.tet:GetEventPropertiesResponse", response_tree);
+
+	pt::ptree root_tree;
+	root_tree.put_child("s:Envelope", envelope_tree);
+
+	return root_tree;
+}
+
 struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 {
 	GetEventPropertiesHandler()
@@ -618,132 +1051,12 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 
 	OVERLOAD_REQUEST_HANDLER
 	{
-		auto configs_node = EVENT_CONFIGS_TREE.get_child(GetEventProperties);
-
-		std::string response_body;
-		auto isStaticResponse = configs_node.get<bool>("ReadResponseFromFile");
-		if (isStaticResponse)
-		{
-			auto response_filename = configs_node.get<std::string>("ResponseFilePath");
-			std::ifstream event_file(CONFIGS_PATH + response_filename);
-			if (!event_file.is_open())
-				throw std::runtime_error("Couldn't read specified response file: " + response_filename);
-
-			pt::ptree document;
-			pt::read_xml(event_file, document, pt::xml_parser::no_concat_text);
-			Namespaces scope;
-			auto* envelope = FindElement(document, SoapNamespace, "Envelope", scope);
-			auto* body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope) : nullptr;
-			auto* properties = body ? FindElement(*body, EventsNamespace, "GetEventPropertiesResponse", scope) : nullptr;
-			if (!properties)
-				throw std::runtime_error("Invalid GetEventProperties response file: " + response_filename);
-			auto topicScope = scope;
-			auto* topics = FindElement(*properties, "http://docs.oasis-open.org/wsn/t-1", "TopicSet", topicScope);
-			if (!topics)
-				throw std::runtime_error("Missing TopicSet in GetEventProperties response file");
-			if (server_configs->device_io)
-				MergeIoTopics(*topics, topicScope);
-			if (server_configs->ptz_controller)
-			{
-				for (const auto* prefix : {"tns1", "tt", "xsd", "wstop", "osrv"})
-					topics->put(std::string("<xmlattr>.xmlns:") + prefix, XML_NAMESPACES.at(prefix));
-				for (const auto& description : PtzEventTopics())
-				{
-					EventPropertiesSerializer serializer(description.topic, description.source_properties,
-							description.data_properties, description.is_property, description.data_elements);
-					topics->put_child(serializer.Path() + "." + serializer.Name(),
-							serializer.Ptree().get_child(serializer.Name()));
-				}
-			}
-			SetFilterDialects(*properties, scope);
-			std::ostringstream xml;
-			pt::write_xml(xml, document);
-			response_body = xml.str();
-		}
-		else
-		{
-			auto request_tree = exns::to_ptree(request->content.string());
-
-			namespace pt = boost::property_tree;
-			auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
-			envelope_tree.add("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
-			envelope_tree.add("s:Header.wsa:Action",
-												"http://www.onvif.org/ver10/events/wsdl/EventPortType/GetEventPropertiesResponse");
-
-			pt::ptree response_tree;
-			response_tree.add("tet:TopicNamespaceLocation", "http://www.onvif.org/onvif/ver10/topics/topicns.xml");
-			response_tree.add("wsnt:FixedTopicSet", "true");
-
-			if (server_configs->device_io)
-				MergeIoTopics(response_tree.put_child("wstop:TopicSet", {}), XML_NAMESPACES);
-
-			for (const auto& description : additional_event_topics)
-			{
-				EventPropertiesSerializer serializer(
-						description.topic, description.source_properties, description.data_properties,
-						description.is_property, description.data_elements);
-				response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
-						serializer.Ptree().get_child(serializer.Name()));
-			}
-
-			{ // Motion alarm
-				StringPairsList_t source_props = {{"Source", "tt:ReferenceToken"}};
-				StringPairsList_t data_props = {{"State", "xsd:boolean"}};
-				EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("MotionAlarm.Topic"), source_props,
-																						 data_props);
-
-				response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
-						serializer.Ptree().get_child(serializer.Name()));
-			}
-
-			{
-				// Cell motion
-				StringPairsList_t source_props = {{"VideoSourceConfigurationToken", "tt:ReferenceToken"},
-																				 {"VideoAnalyticsConfigurationToken", "tt:ReferenceToken"},
-																				 {"Rule", "xsd:string"}};
-
-				StringPairsList_t data_props;
-				data_props.push_back(
-						std::make_pair(EVENT_CONFIGS_TREE.get<std::string>("CellMotion.DataItemName"), "xsd:boolean"));
-
-				EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("CellMotion.Topic"), source_props,
-																						 data_props);
-
-				response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
-																serializer.Ptree().get_child(serializer.Name()));
-			}
-
-			{
-				// Audio detection
-				StringPairsList_t source_props = {{"AudioSourceConfigurationToken", "tt:ReferenceToken"},
-																				 {"AudioAnalyticsConfigurationToken", "tt:ReferenceToken"},
-																				 {"Rule", "xsd:string"}};
-
-				StringPairsList_t data_props;
-				data_props.push_back(
-						std::make_pair(EVENT_CONFIGS_TREE.get<std::string>("AudioDetection.DataItemName"), "xsd:boolean"));
-
-				EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("AudioDetection.Topic"), source_props,
-																						 data_props);
-
-				response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
-						serializer.Ptree().get_child(serializer.Name()));
-			}
-
-			response_tree.add("tet:MessageContentSchemaLocation", "http://www.onvif.org/onvif/ver10/schema/onvif.xsd");
-			SetFilterDialects(response_tree, XML_NAMESPACES);
-
-			envelope_tree.add_child("s:Body.tet:GetEventPropertiesResponse", response_tree);
-
-			pt::ptree root_tree;
-			root_tree.put_child("s:Envelope", envelope_tree);
-
-			std::ostringstream os;
-			pt::write_xml(os, root_tree);
-			response_body = os.str();
-		}
-
-		utility::http::fillResponseWithHeaders(*response, response_body);
+		auto document = base_properties;
+		if (const auto source = server_configs->event_source.lock())
+			MergeCustomTopics(document, *source->CustomDetectors());
+		std::ostringstream xml;
+		pt::write_xml(xml, document);
+		utility::http::fillResponseWithHeaders(*response, xml.str());
 	}
 };
 
@@ -862,6 +1175,11 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	for (const auto& n : namespaces_tree)
 		XML_NAMESPACES.insert({n.first, n.second.get_value<std::string>()});
 	XML_NAMESPACES["osrv"] = PtzTopicNamespace;
+	for (int suffix = 2; XML_NAMESPACES.contains(custom_prefix) &&
+			XML_NAMESPACES.at(custom_prefix) != CustomTopicNamespace; ++suffix)
+		custom_prefix = CustomTopicPrefix + std::to_string(suffix);
+	XML_NAMESPACES[custom_prefix] = CustomTopicNamespace;
+	XML_NAMESPACES["tns1"] = StandardTopicsNamespace;
 	source->SetNamespaces(XML_NAMESPACES);
 
 	notifications_manager =
@@ -965,6 +1283,21 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 		}
 	}
 
+	base_properties = BuildBaseEventProperties();
+	Namespaces baseScope;
+	auto& properties = EventProperties(base_properties, baseScope);
+	auto& topics = TopicSet(properties, baseScope);
+	topic_aliases = XML_NAMESPACES;
+	topic_aliases[""] = CustomTopicNamespace;
+	CollectBranches(topics, baseScope);
+	if (EVENT_CONFIGS_TREE.get_child_optional("CustomDetectors"))
+	{
+		std::ifstream config(CONFIGS_PATH + EVENT_CONFIGS_FILE);
+		const std::string json{std::istreambuf_iterator<char>(config), std::istreambuf_iterator<char>()};
+		utility::ValidateConfig(EVENT_CONFIGS_FILE, json);
+		source->CommitCustomDetectors(PrepareCustomDetectors(EVENT_CONFIGS_TREE), {}, {});
+	}
+
 	notifications_manager->Run();
 
 	// event service handlers
@@ -974,6 +1307,16 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	handlers.emplace_back(new CreatePullPointSubscriptionHandler{});
 
 	srv.resource["/onvif/event_service"]["POST"] = EventServiceHandler;
+	srv.resource[R"(^/onvif/event_service/custom-topics\.xml$)"]["GET"] =
+			[weak = std::weak_ptr(source)](auto response, auto) {
+				if (const auto events = weak.lock())
+				{
+					std::ostringstream xml;
+					pt::write_xml(xml, CustomNamespaceDefinition(*events->CustomDetectors()));
+					response->write(SimpleWeb::StatusCode::success_ok, xml.str(),
+							{{"Content-Type", "application/xml; charset=utf-8"}});
+				}
+			};
 
 	// use this pattern to register a default handler for the Pullpoint requests
 	// NOTE: this path pattern should be match the one generated

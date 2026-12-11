@@ -3,6 +3,10 @@
   "title": "Event service settings",
   "type": "object",
   "properties": {
+    "CustomDetectors": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/customDetector" }
+    },
     "ChannelDetectors": {
       "type": "object",
       "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$" },
@@ -306,6 +310,74 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "customDetector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Id", "Name", "ParentTopic", "EventName"],
+      "properties": {
+        "Id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "Name": { "type": "string", "minLength": 1 },
+        "ParentTopic": { "type": "string", "minLength": 1 },
+        "EventName": { "type": "string", "minLength": 1 },
+        "Enabled": { "$ref": "types.schema.json#/$defs/boolean" },
+        "AutoGenerateEvents": { "$ref": "types.schema.json#/$defs/boolean" },
+        "EventGenerationTimeout": { "$ref": "#/$defs/interval" },
+        "Source": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/customSource" }
+        },
+        "Data": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/customData" }
+        }
+      }
+    },
+    "customSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Name", "Kind", "Value"],
+      "properties": {
+        "Name": { "type": "string", "minLength": 1 },
+        "Kind": { "enum": ["fixed", "channel", "videoSource", "analytics", "rule"] },
+        "Value": { "type": "string" },
+        "VideoSource": { "type": "string", "minLength": 1 },
+        "Configuration": { "type": "string", "minLength": 1 }
+      }
+    },
+    "customData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Name", "Type", "Mode"],
+      "properties": {
+        "Name": { "type": "string", "minLength": 1 },
+        "Type": { "enum": ["int", "double", "boolean", "string"] },
+        "Mode": { "enum": ["fixed", "range", "set"] },
+        "Value": { "type": "string" },
+        "Min": { "type": "string" },
+        "Max": { "type": "string" },
+        "Values": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+      },
+      "oneOf": [
+        {
+          "properties": { "Mode": { "const": "fixed" }, "Min": false, "Max": false, "Values": false },
+          "required": ["Value"]
+        },
+        {
+          "properties": {
+            "Mode": { "const": "range" }, "Type": { "enum": ["int", "double"] },
+            "Value": false, "Values": false
+          },
+          "required": ["Min", "Max"]
+        },
+        {
+          "properties": {
+            "Mode": { "const": "set" }, "Type": { "enum": ["boolean", "string"] },
+            "Value": false, "Min": false, "Max": false
+          },
+          "required": ["Values"]
+        }
+      ]
+    },
     "interval": {
       "oneOf": [
         {

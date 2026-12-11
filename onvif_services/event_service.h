@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../HttpServerFwd.h"
-#include "../utility/EventService.h"
+#include "../utility/CustomDetector.h"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/property_tree/ptree_fwd.hpp>
@@ -57,6 +57,11 @@ struct EventGeneratorRegistration
 
 TopicPredicate ParsePullPointTopicFilter(const boost::property_tree::ptree& request,
 		const std::map<std::string, std::string>& topic_namespaces, const std::vector<std::string>& supported_topics);
+
+CustomDetectorCatalog PrepareCustomDetectors(const boost::property_tree::ptree& config);
+boost::property_tree::ptree CustomTopicChoices(const CustomDetectorCatalog& catalog);
+std::map<std::string, std::string> CustomTopicAliases();
+const std::string& CustomDetectorTopicPrefix();
 
 void init_service(HttpServer& /*srv*/, const osrv::ServerConfigs& /*configs*/, const std::string& /*configs_path*/,
 									ILogger& /*logger*/, const std::shared_ptr<EventSource>& source,

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 // namespace onvif server
@@ -48,6 +49,7 @@ struct ServerConfigs
 	std::atomic<unsigned> replay_session_timeout{replay::DefaultSessionTimeout};
 	std::function<void(const std::string&)> prepare_replay;
 	std::function<void(const std::string&)> remove_replay;
+	std::shared_ptr<std::mutex> event_config_mutex = std::make_shared<std::mutex>();
 	std::shared_ptr<DetectorControls> detectors = std::make_shared<DetectorControls>();
 	std::shared_ptr<SystemJournal> journal = std::make_shared<SystemJournal>();
 

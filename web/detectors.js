@@ -10,6 +10,7 @@
   let configuration = null, editing = false, saving = false, loading = false;
   let handles = [], dragged = null;
   let loadDone = Promise.resolve();
+  let customRevision = "", customTopicMode = "select";
 
   function node(tag, text, className) {
     const item = document.createElement(tag);
@@ -67,12 +68,19 @@
         throw failure;
       }
       editing = false;
-      if (command.action === "delete") selected = null;
+      if (command.action.startsWith("custom_")) {
+        selected = command.action === "custom_delete" ? null : {custom: command.id};
+      } else if (command.action === "delete") selected = null;
       else if (command.action === "create" || command.action === "modify") selected = {configuration: command.configuration, name: command.name, creating: false};
       draft = null;
       el("detector-settings").replaceChildren(node("p", "Reloading current settings…"));
       draw();
-      if (await load(true)) message(command.action === "manual" ? "Detector ran once. Events depend on the current rule conditions and state." : "Detector settings updated.");
+      if (await load(true)) {
+        const status = command.action === "custom_run" ? "Custom event published." :
+          command.action === "manual" ? "Detector ran once. Events depend on the current rule conditions and state." :
+          "Detector settings updated.";
+        message(status);
+      }
     } catch (error) {
       message(`${error.message}. Changes were not confirmed. Refresh and inspect current settings before retrying.`, true);
       validationPopup(error.message, error.issues);
@@ -132,7 +140,7 @@
     el("detector-selected-title").textContent = label(item.id);
     const form = node("form", undefined, "detector-form");
     form.addEventListener("invalid", invalidPopup, true);
-    const values = {};
+    const values = {}, revision = data.event_revision;
     for (const key of ["Enabled", "AutoGenerateEvents", "EventGenerationTimeout"]) {
       const wrapper = node("label", key === "EventGenerationTimeout" ? "Event generation timeout (seconds)" : key === "AutoGenerateEvents" ? "Auto generate events" : "Enabled");
       const input = node("input");
@@ -160,7 +168,7 @@
     actions.append(save, manualButton(item.id, truth(item.enabled) && (!family || truth(data.rules_enabled)), item.manual_available, {source: item.source}));
     form.append(actions);
     form.addEventListener("submit", (event) => {
-      event.preventDefault(); change({action: "settings", id: item.id, source: item.source, settings: values});
+      event.preventDefault(); change({action: "settings", id: item.id, source: item.source, settings: values, revision});
     });
     el("detector-settings").replaceChildren(form);
     draw();
@@ -209,6 +217,15 @@
       }));
       target.append(row);
     }
+    target.append(node("h3", "Custom detectors"));
+    for (const item of data.custom_detectors) {
+      const row = node("div", undefined, "detector-row");
+      row.append(detectorButton(item.definition.Name, item.enabled, () => {
+        if (mayLeave()) openCustom(item);
+      }));
+      target.append(row);
+    }
+    target.append(button("Create custom detector", () => { if (mayLeave()) openCustom(); }));
     target.append(node("h3", "Rule-based analytics"), detectorButton("Rule engine", data.rules_enabled, () => { if (mayLeave()) showParent(); }));
     for (const cfg of data.configurations.filter((item) => !selectedSource || item.source === selectedSource)) {
       const group = node("div", undefined, "detector-rule-group");
@@ -267,6 +284,11 @@
     return [(Number(point.x) + 1) / 2 * canvas.width, (1 - Number(point.y)) / 2 * canvas.height];
   }
   function draw() {
+    const custom = Boolean(selected?.custom);
+    canvas.hidden = custom;
+    el("detector-coordinate-note").hidden = custom;
+    el("detector-scene-tag").hidden = custom;
+    if (custom) return;
     ctx.fillStyle = "#243c4b";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = "#bdcbd1";
@@ -443,6 +465,235 @@
   function endDrag() { if (dragged) { dragged = null; renderEditor(); } }
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
+  function openCustom(item) {
+    const id = item?.definition.Id || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (byte) => byte.toString(16).padStart(2, "0")).join("");
+    selected = {custom: id, creating: !item};
+    draft = item ? clone(item.definition) : {
+      Id: id, Name: "", ParentTopic: "", EventName: "",
+      Enabled: true, AutoGenerateEvents: false, EventGenerationTimeout: "30", Source: [], Data: []
+    };
+    draft.Source ??= [];
+    draft.Data ??= [];
+    customRevision = data.event_revision;
+    customTopicMode = draft.ParentTopic && !data.custom_parents.includes(draft.ParentTopic) ? "manual" : "select";
+    editing = false;
+    renderCustom(item);
+  }
+
+  function customPreview(parent, name) {
+    if (!parent || !name) return "";
+    const aliases = data.custom_topic_aliases;
+    const prefix = data.custom_topic_prefix;
+    let namespace = prefix;
+    const path = parent.split("/").map((segment, index) => {
+      const colon = segment.indexOf(":");
+      if (colon < 0) return index === 0 ? `${prefix}:${segment}` : segment;
+      namespace = Object.hasOwn(aliases, segment.slice(0, colon)) ? aliases[segment.slice(0, colon)] : "";
+      return namespace ? `${namespace}:${segment.slice(colon + 1)}` : "";
+    });
+    if (path.some((part) => !part)) return "Check the parent topic path and namespace prefix.";
+    return `${path.join("/")}/${namespace === prefix ? "" : `${prefix}:`}${name}`;
+  }
+
+  function customInput(container, text, value, update, options = {}) {
+    const wrapper = node("label", text);
+    const input = node(options.textarea ? "textarea" : "input");
+    if (options.type) input.type = options.type;
+    input.dataset.validationPath = options.path || text;
+    if (input.type === "checkbox") input.checked = truth(value);
+    else input.value = value ?? "";
+    if (options.required) input.required = true;
+    if (options.min !== undefined) input.min = options.min;
+    if (options.max !== undefined) input.max = options.max;
+    if (options.step !== undefined) input.step = options.step;
+    input.addEventListener("input", () => {
+      update(input.type === "checkbox" ? input.checked : input.value);
+      dirty();
+    });
+    wrapper.append(input);
+    container.append(wrapper);
+    return input;
+  }
+
+  function customSelect(container, text, choices, value, update) {
+    const wrapper = node("label", text);
+    const input = node("select");
+    input.dataset.validationPath = text;
+    for (const [key, title] of choices) {
+      const option = node("option", title);
+      option.value = key;
+      input.append(option);
+    }
+    input.value = value;
+    input.addEventListener("change", () => { dirty(); update(input.value); });
+    wrapper.append(input);
+    container.append(wrapper);
+    return input;
+  }
+
+  const sourceKinds = [["fixed", "Fixed text"], ["channel", "Channel"], ["videoSource", "Video source"],
+    ["analytics", "Analytics configuration"], ["rule", "Analytics rule"]];
+  const dataTypes = [["int", "Integer"], ["double", "Double"], ["boolean", "Boolean"], ["string", "String"]];
+  const sourceKey = (field) => JSON.stringify([field.Value, field.VideoSource || "", field.Configuration || ""]);
+  const defaultValue = (type) => type === "boolean" ? "false" : type === "string" ? "" : "0";
+  function setValueMode(field, mode) {
+    delete field.Value;
+    delete field.Min;
+    delete field.Max;
+    delete field.Values;
+    field.Mode = mode;
+    if (mode === "fixed") field.Value = defaultValue(field.Type);
+    if (mode === "range") field.Min = field.Max = "0";
+    if (mode === "set") field.Values = [defaultValue(field.Type)];
+  }
+  function customValue(container, text, type, value, update) {
+    if (type === "boolean") {
+      customSelect(container, text, [["false", "False"], ["true", "True"]],
+        value === "1" || truth(value) ? "true" : "false", update);
+      return;
+    }
+    const options = type === "string" ? {textarea: true} : {type: "number", required: true,
+      step: type === "int" ? "1" : "any", min: type === "int" ? "-2147483648" : undefined,
+      max: type === "int" ? "2147483647" : undefined};
+    customInput(container, text, type === "string" ? value : value.replace(/^\+/, ""), update, options);
+  }
+  function renderCustom(item) {
+    el("detector-selected-title").textContent = selected.creating ? "New custom detector" : draft.Name;
+    const form = node("form", undefined, "detector-form");
+    form.addEventListener("invalid", invalidPopup, true);
+    const rerender = () => renderCustom(item);
+    const preview = node("output", "", "mono");
+    preview.setAttribute("aria-label", "Resolved topic");
+    const showPreview = () => { preview.textContent = customPreview(draft.ParentTopic, draft.EventName); };
+    const field = (key, text, options) => customInput(form, text, draft[key], (value) => {
+      draft[key] = value;
+      showPreview();
+    }, {path: key, ...options});
+    field("Name", "Name", {required: true});
+    customSelect(form, "Parent topic entry", [["select", "Choose a branch"], ["manual", "Enter a path"]],
+      customTopicMode, (value) => { customTopicMode = value; rerender(); });
+    if (customTopicMode === "manual") field("ParentTopic", "Parent topic", {required: true});
+    else {
+      const parents = [...data.custom_parents];
+      if (draft.ParentTopic && !parents.includes(draft.ParentTopic)) parents.push(draft.ParentTopic);
+      const picker = customSelect(form, "Parent topic", [["", "Select a branch"], ...parents.map((path) => [path, path])],
+        draft.ParentTopic, (value) => { draft.ParentTopic = value; showPreview(); });
+      picker.required = true;
+    }
+    field("EventName", "Event name", {required: true});
+    showPreview(); form.append(preview);
+    field("Enabled", "Enabled", {type: "checkbox"});
+    field("AutoGenerateEvents", "Auto generate events", {type: "checkbox"});
+    field("EventGenerationTimeout", "Event generation timeout (seconds)",
+      {type: "number", min: "1", max: "2147483647", step: "1", required: true});
+
+    for (const list of ["Source", "Data"]) {
+      form.append(node("h3", list));
+      for (const [index, entry] of draft[list].entries()) {
+        const row = node("fieldset", undefined, "detector-form");
+        row.append(node("legend", `${list} field ${index + 1}`));
+        customInput(row, "Field name", entry.Name, (value) => { entry.Name = value; },
+          {required: true, path: `${list}/${index}/Name`});
+        if (list === "Source") {
+          customSelect(row, "Source kind", sourceKinds, entry.Kind, (value) => {
+            entry.Kind = value; entry.Value = "";
+            delete entry.VideoSource; delete entry.Configuration;
+            rerender();
+          });
+          if (entry.Kind === "fixed")
+            customInput(row, "Value", entry.Value, (value) => { entry.Value = value; }, {textarea: true});
+          else {
+            const choices = data.custom_sources.filter((option) => option.Kind === entry.Kind);
+            const key = sourceKey(entry);
+            const missing = entry.Value && !choices.some((option) => sourceKey(option) === key);
+            const entries = [["", "Select a source"], ...choices.map((option) => [sourceKey(option), option.label])];
+            if (missing) entries.push([key, `Unavailable: ${entry.Value}`]);
+            const picker = customSelect(row, "Source identity", entries, entry.Value ? key : "", (value) => {
+              const binding = choices.find((option) => sourceKey(option) === value);
+              delete entry.VideoSource; delete entry.Configuration;
+              entry.Value = binding?.Value || "";
+              if (binding?.VideoSource) entry.VideoSource = binding.VideoSource;
+              if (binding?.Configuration) entry.Configuration = binding.Configuration;
+              rerender();
+            });
+            picker.required = true;
+            if (missing) row.append(node("p", "This source is unavailable. Select an active source.", "notice error"));
+          }
+        } else {
+          customSelect(row, "Type", dataTypes, entry.Type, (value) => {
+            entry.Type = value; setValueMode(entry, "fixed"); rerender();
+          });
+          const numeric = entry.Type === "int" || entry.Type === "double";
+          const mode = numeric ? ["range", "Random range"] : ["set", "Random allowed value"];
+          customSelect(row, "Value mode", [["fixed", "Fixed value"], mode], entry.Mode, (value) => {
+            setValueMode(entry, value); rerender();
+          });
+          if (entry.Mode === "fixed") customValue(row, "Value", entry.Type, entry.Value, (value) => { entry.Value = value; });
+          if (entry.Mode === "range") {
+            customValue(row, "Minimum", entry.Type, entry.Min, (value) => { entry.Min = value; });
+            customValue(row, "Maximum", entry.Type, entry.Max, (value) => { entry.Max = value; });
+          }
+          if (entry.Mode === "set") {
+            for (const [position, value] of entry.Values.entries()) {
+              customValue(row, "Allowed value", entry.Type, value, (next) => { entry.Values[position] = next; });
+              if (entry.Values.length > 1) row.append(button("Remove value", () => {
+                dirty(); entry.Values.splice(position, 1); rerender();
+              }));
+            }
+            row.append(button("Add allowed value", () => {
+              dirty(); entry.Values.push(defaultValue(entry.Type)); rerender();
+            }));
+          }
+        }
+        row.append(button(`Remove ${list.toLowerCase()} field`, () => {
+          dirty(); draft[list].splice(index, 1); rerender();
+        }));
+        form.append(row);
+      }
+      form.append(button(`Add ${list.toLowerCase()} field`, () => {
+        dirty();
+        draft[list].push(list === "Source" ? {Name: "", Kind: "fixed", Value: ""} :
+          {Name: "", Type: "string", Mode: "fixed", Value: ""});
+        rerender();
+      }));
+    }
+
+    for (const issue of item?.validation_errors || [])
+      form.append(node("p", `${issue.path}: ${issue.message}`, "notice error"));
+    if (editing && customRevision !== data.event_revision) {
+      form.append(node("p", "Detector settings changed while this draft was open. Review the saved settings before applying the draft.", "notice error"));
+      if (item || selected.creating) form.append(button("Use current revision", () => {
+        if (window.confirm("Apply this draft over the current detector settings?")) {
+          customRevision = data.event_revision;
+          rerender();
+        }
+      }));
+    }
+
+    const actions = node("div", undefined, "dialog-actions");
+    const save = node("button", "Save changes", "button secondary"); save.type = "submit";
+    actions.append(save);
+    if (item) {
+      const run = button("Run custom detector once", () => change({action: "custom_run", id: selected.custom}));
+      run.classList.add("manual-generate");
+      run.disabled = !item.enabled || Boolean(item.validation_errors?.length) || editing;
+      run.dataset.allowed = String(item.enabled && !item.validation_errors?.length);
+      actions.append(run, button("Delete custom detector", () => {
+        if (mayLeave() && window.confirm(`Delete ${item.definition.Name}?`))
+          change({action: "custom_delete", id: selected.custom, revision: customRevision});
+      }));
+    }
+    form.append(actions);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      change({action: selected.creating ? "custom_create" : "custom_update", id: selected.custom,
+        definition: draft, revision: customRevision});
+    });
+    el("detector-settings").replaceChildren(form);
+    draw();
+  }
+
   async function load(force = false) {
     if (loading) { if (force) { await loadDone; return load(true); } return; }
     if (!force && (editing || saving || document.hidden)) return;
@@ -456,18 +707,27 @@
       if (selected?.simple) showSimple(simpleDetectors().find((item) => item.id === selected.simple));
       if (selected?.family) showSettings(scopedFamily(selected.family, selected.source), true);
       if (selected?.parent) showParent();
+      if (selected?.custom) {
+        const item = data.custom_detectors.find((entry) => entry.definition.Id === selected.custom);
+        if (editing || selected.creating) renderCustom(item);
+        else if (item) openCustom(item);
+        else { selected = null; draft = null; }
+      }
       if (selected?.configuration && !editing) {
         const cfg = data.configurations.find((item) => item.token === selected.configuration);
         const rule = cfg?.rules.find((item) => item.Name === selected.name);
         if (rule) openRule(cfg, rule, false); else { selected = null; draft = null; }
       }
-      if (!selected) { el("detector-selected-title").textContent = "Select a detector or rule"; el("detector-settings").replaceChildren(node("p", "Select a built-in detector or an analytics rule. Create a rule to configure its geometry.")); draw(); }
+      if (!selected) { el("detector-selected-title").textContent = "Select a detector or rule"; el("detector-settings").replaceChildren(node("p", "Select a built-in detector, custom detector, or analytics rule.")); draw(); }
       if (!editing) message("");
       return true;
     } catch (error) { message(`Detector settings unavailable: ${error.message}. Displayed values may be stale.`, true); return false; }
     finally { loading = false; finish(); }
   }
-  el("detector-refresh").addEventListener("click", () => { if (mayLeave()) { editing = false; load(true); } });
+  el("detector-refresh").addEventListener("click", () => {
+    if (selected?.custom && editing) load(true);
+    else if (mayLeave()) { editing = false; load(true); }
+  });
   window.addEventListener("beforeunload", (event) => { if (editing) { event.preventDefault(); event.returnValue = ""; } });
   draw(); load();
   const poll = setInterval(() => load(), 5000);

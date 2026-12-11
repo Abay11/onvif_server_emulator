@@ -66,6 +66,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="onvif-detectors-") as directory:
         configs = Path(directory) / "configs"
         shutil.copytree(repo / "server_configs", configs)
+        common_file = configs / "common.config"
+        common = json.loads(common_file.read_text())
+        common["authentication"] = "none"
+        common_file.write_text(json.dumps(common))
         events_file = configs / "event.config"
         events = json.loads(events_file.read_text())
         for section in events.values():
@@ -78,7 +82,8 @@ def main():
                                        stdout=log, stderr=subprocess.STDOUT)
             try:
                 catalog = wait(process, lambda: api())
-                assert len(catalog["simple"]) == 4 and len(catalog["families"]) == 6
+                assert {item["id"] for item in catalog["simple"]} == {"MotionAlarm", "CellMotion", "AudioDetection"}
+                assert len(catalog["families"]) == 6
                 with urlopen(BASE + "/admin/detectors.js", timeout=5) as response:
                     assert response.status == 200 and b"pointermove" in response.read()
                 cfg = catalog["configurations"][0]

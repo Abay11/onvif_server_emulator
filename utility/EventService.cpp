@@ -22,6 +22,8 @@ bool IsNameStart(gunichar c)
 			(c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
 }
 
+} // namespace
+
 bool IsNCName(const std::string& value)
 {
 	if (value.empty() || !g_utf8_validate(value.data(), value.size(), nullptr) ||
@@ -36,7 +38,6 @@ bool IsNCName(const std::string& value)
 	}
 	return true;
 }
-} // namespace
 
 TopicPath ResolveTopicPath(const std::string& expression, const std::map<std::string, std::string>& namespaces)
 {

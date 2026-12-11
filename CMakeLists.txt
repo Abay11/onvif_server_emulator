@@ -137,6 +137,8 @@ FILE (GLOB UTILITY_SRC
 	"utility/AuthHelper.h"
 	"utility/DateTime.hpp"
 	"utility/EventService.cpp"
+	"utility/CustomDetector.cpp"
+	"utility/CustomDetector.h"
 	"utility/EventService.h"
 	"utility/RequestAuthentication.cpp"
 	"utility/HttpDigestHelper.cpp"

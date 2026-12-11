@@ -122,6 +122,39 @@ filters and ChangedOnly are unsupported. Media/Media2 metadata
 configuration controls RTSP filters independently.
 [Media/Media2 metadata filters](RTSP_METADATA.md#supported-settings-and-filters)
 
+## Custom detector events
+
+Saved custom detectors add transient topics to both generated and configured-file
+`GetEventProperties` responses. The service reports `FixedTopicSet=false` and
+advertises its custom WS-Topics namespace definition at the returned
+`TopicNamespaceLocation`. Disabled detectors and detectors with unavailable
+source bindings retain their descriptions. The topic and field names use
+`urn:onvif-server-emulator:custom-events` for custom QNames. Custom topics
+under ONVIF branches use qualified WS-Topics extension roots. Within a custom
+branch, descendants use unqualified child names. The configured response
+template and its branch inventory are loaded at startup. Restart after editing
+the response template on disk.
+
+A subscription must match a supported topic at creation. Its namespace-resolved
+filter applies to subsequent publications, so a matching subtree can receive
+new descendants. An exact subscription continues to use its original path
+after a rename. Events already in the subscription's queue remain available
+under the delivery limits. Manual and automatic custom events share the
+PullPoint, journal and RTSP event metadata publication path. They omit
+`PropertyOperation` and have no synchronization state. Metadata uses the bound
+video source and analytics configuration for routing. Fixed Source values
+appear in the payload and carry no routing association.
+
+Custom detectors simulate scalar events. Their values and timer are
+administrator-defined. Double fields support the finite subset of
+`xs:double`. See [custom detector administration](DETECTORS_UI.md#custom-detectors),
+[ONVIF Core 26.06 §§9.4 and 9.6–9.7](https://www.onvif.org/specs/2606/ONVIF-Core-Spec-v2606.pdf),
+[Pinned Events WSDL](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/events/wsdl/event.wsdl),
+[Pinned ONVIF types XSD](https://github.com/onvif/specs/blob/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/schema/onvif.xsd),
+[WS-Topics 1.3](https://docs.oasis-open.org/wsn/wsn-ws_topics-1.3-spec-os.htm),
+[WS-BaseNotification 1.3](https://docs.oasis-open.org/wsn/wsn-ws_base_notification-1.3-spec-os.htm),
+and [XML Schema Datatypes](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/).
+
 ## XML contract and references
 
 `onvif/Notification.*` holds the transport-independent model and serializer.

@@ -1,13 +1,15 @@
 #include "DetectorUi.h"
 #include "../Server.h"
-#include "../include/onvif_services/service_configs.h"
+#include "../onvif_services/event_service.h"
 #include "../onvif_services/EventSource.h"
 #include "../utility/AnalyticsRules.h"
 #include "../utility/ChannelTopology.h"
 #include "../utility/ConfigValidation.h"
 #include "../utility/MediaProfilesManager.h"
 #include <algorithm>
+#include <boost/json/src.hpp>
 #include <boost/property_tree/json_parser.hpp>
+#include <fstream>
 #include <boost/property_tree/xml_parser.hpp>
 #include <sstream>
 
@@ -16,6 +18,35 @@ namespace osrv
 namespace
 {
 using Tree = boost::property_tree::ptree;
+namespace json = boost::json;
+
+std::string ReadDocument(const std::string& path)
+{
+	std::ifstream stream(path);
+	if (!stream)
+		throw std::system_error(errno, std::generic_category(), "Cannot read event.config");
+	return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+}
+
+Tree Parse(const std::string& bytes)
+{
+	Tree tree;
+	std::istringstream input(bytes);
+	boost::property_tree::read_json(input, tree);
+	return tree;
+}
+
+void CheckUniqueKeys(const Tree& tree)
+{
+	std::set<std::string> seen;
+	for (const auto& [key, value] : tree)
+	{
+		if (!key.empty() && !seen.insert(key).second)
+			throw std::invalid_argument("Duplicate JSON property");
+		CheckUniqueKeys(value);
+	}
+}
+
 const std::vector<std::string> Types{
 		"tt:MotionRegionDetector",		"tt:LineDetector",	 "tt:LineCounting", "tt:FieldDetector",
 		"tt:LicensePlateRecognition", "tt:FaceRecognition"};
@@ -51,7 +82,7 @@ std::string Array(const std::vector<Tree>& values)
 } // namespace
 DetectorUi::DetectorUi(IOnvifServer& server)
 		: events_path_(server.ConfigsPath() + "/event.config"), rules_(server.Rules()), configs_(server.GetServerConfigs()),
-			events_(*static_cast<std::shared_ptr<Tree>>(ServiceConfigs("event", server.ConfigsPath())))
+			events_bytes_(ReadDocument(events_path_)), events_(Parse(events_bytes_))
 {
 	if (const auto* topology = server.MediaProfilesManager()->Topology())
 		for (const auto& [_, channel] : topology->Channels())
@@ -167,12 +198,141 @@ std::string DetectorUi::Read() const
 		}
 		out += "]}";
 	}
-	return out + "]}";
+		json::array detectors, choices, parents;
+	json::object aliases;
+	if (eventSource)
+	{
+		const auto catalog = eventSource->CustomDetectors();
+		const auto sourceChoices = eventSource->CustomSources();
+		const auto document = json::parse(events_bytes_).as_object();
+		const auto* definitions = document.if_contains("CustomDetectors");
+		for (std::size_t index = 0; index < catalog->size(); ++index)
+		{
+			const auto& detector = (*catalog)[index];
+			json::object item = {{"definition", definitions->as_array()[index]}, {"topic", detector.topic},
+					{"enabled", detector.enabled}, {"automatic", detector.automatic}, {"interval", detector.interval}};
+			try
+			{
+				event::ResolveCustomSources(detector, sourceChoices, "/CustomDetectors/" + std::to_string(index));
+			}
+			catch (const utility::ConfigValidationError& error)
+			{
+				json::array issues;
+				for (const auto& [_, issue] : error.issues)
+					issues.push_back(json::parse(Json(issue)));
+				item["validation_errors"] = std::move(issues);
+			}
+			detectors.push_back(std::move(item));
+		}
+		for (const auto& choice : sourceChoices)
+		{
+			const auto& binding = choice.binding;
+			json::object item = {{"Kind", binding.kind}, {"Value", binding.value}, {"label", choice.label}};
+			if (binding.kind == "analytics" || binding.kind == "rule")
+				item["VideoSource"] = binding.videoSource;
+			if (binding.kind == "rule")
+				item["Configuration"] = binding.configuration;
+			choices.push_back(std::move(item));
+		}
+		for (const auto& [_, topic] : event::CustomTopicChoices(*catalog))
+			parents.emplace_back(topic.data());
+		for (const auto& [prefix, canonical] : event::CustomTopicAliases())
+			aliases[prefix] = canonical;
+	}
+	return out + "],\"custom_detectors\":" + json::serialize(detectors) + ",\"custom_sources\":" +
+			json::serialize(choices) + ",\"custom_parents\":" + json::serialize(parents) +
+			",\"custom_topic_aliases\":" + json::serialize(aliases) +
+			",\"custom_topic_prefix\":" + json::serialize(event::CustomDetectorTopicPrefix()) +
+			",\"event_revision\":\"" + EventRevision() + "\"}";
 }
-void DetectorUi::Change(const Tree& command)
+std::string DetectorUi::EventRevision() const
+{
+	return configs_->journal->Instance() + "-" + std::to_string(event_revision_);
+}
+
+void DetectorUi::SaveEventSettings(std::string bytes,
+		const std::function<void(Tree&, const std::function<void()>&)>& commit)
+{
+	std::lock_guard fileLock(*configs_->event_config_mutex);
+	if (ReadDocument(events_path_) != events_bytes_)
+		throw utility::RuleFault("ConfigFileChanged", true);
+	utility::ValidateConfig("event.config", bytes);
+	auto current = Parse(bytes);
+	utility::media::ConfigsReaderWriter writer(events_path_);
+	commit(current, [&] {
+		if (ReadDocument(events_path_) != events_bytes_)
+			throw utility::RuleFault("ConfigFileChanged", true);
+		writer.SaveJson(bytes);
+	});
+	events_ = std::move(current);
+	events_bytes_ = std::move(bytes);
+	++event_revision_;
+}
+
+void DetectorUi::ChangeCustom(const Tree& command, std::string_view request)
+{
+	const auto source = configs_->event_source.lock();
+	if (!source)
+		throw utility::RuleFault("DetectorUnavailable", true);
+	CheckUniqueKeys(command);
+	const auto payload = json::parse(request).as_object();
+	const auto action = command.get<std::string>("action");
+	const auto id = std::string(payload.at("id").as_string());
+	for (const auto& entry : payload)
+	{
+		const auto key = entry.key();
+		if (key != "action" && key != "id" &&
+				!(key == "revision" && action != "custom_run") &&
+				!(key == "definition" && (action == "custom_create" || action == "custom_update")))
+			throw std::invalid_argument("Unknown custom detector command field");
+	}
+	if (action == "custom_run")
+	{
+		source->RunCustomDetector(id);
+		return;
+	}
+	if (action != "custom_create" && action != "custom_update" && action != "custom_delete")
+		throw std::invalid_argument("Unknown custom detector action");
+	if (payload.at("revision").as_string() != EventRevision())
+		throw utility::RuleFault("SettingsChanged", true);
+	auto document = json::parse(events_bytes_).as_object();
+	auto& collection = document["CustomDetectors"];
+	if (collection.is_null())
+		collection.emplace_array();
+	auto& definitions = collection.as_array();
+	const auto found = std::ranges::find_if(definitions, [&](const auto& item) {
+		return item.as_object().at("Id").as_string() == id;
+	});
+	if ((action == "custom_create") != (found == definitions.end()))
+		throw utility::RuleFault("SettingsChanged", true);
+	if (action == "custom_delete")
+		definitions.erase(found);
+	else
+	{
+		auto definition = payload.at("definition").as_object();
+		if (const auto* submitted = definition.if_contains("Id");
+				submitted && (!submitted->is_string() || submitted->as_string() != id))
+			event::CustomDetectorError("/CustomDetectors/Id", "The definition ID must match the detector ID");
+		definition["Id"] = id;
+		if (found == definitions.end())
+			definitions.push_back(std::move(definition));
+		else
+			*found = std::move(definition);
+	}
+	SaveEventSettings(json::serialize(document), [&](Tree& current, const auto& persist) {
+		source->CommitCustomDetectors(event::PrepareCustomDetectors(current), id, persist);
+	});
+}
+
+void DetectorUi::Change(const Tree& command, std::string_view request)
 {
 	std::lock_guard lock(mutex_);
 	const auto action = command.get<std::string>("action");
+	if (action.starts_with("custom_"))
+	{
+		ChangeCustom(command, request);
+		return;
+	}
 	if (action == "settings" || action == "manual")
 	{
 		const auto id = command.get<std::string>("id");
@@ -219,33 +379,44 @@ void DetectorUi::Change(const Tree& command)
 														 "Manual detector step: " + id + (video.empty() ? "" : " on " + video));
 			return;
 		}
+		if (const auto revision = command.get_optional<std::string>("revision");
+				revision && *revision != EventRevision())
+			throw utility::RuleFault("SettingsChanged", true);
 		const auto& settings = command.get_child("settings");
 		for (const auto& [key, _] : settings)
 			if (key != "Enabled" && key != "AutoGenerateEvents" && key != "EventGenerationTimeout")
 				throw std::invalid_argument("Setting is read-only or unknown: " + key);
-		utility::media::ConfigsReaderWriter file(events_path_);
-		file.Read();
-		auto current = file.ConfigsTree();
-		if (current != events_)
-			throw utility::RuleFault("ConfigFileChanged", true);
 		const auto base = DetectorControls::Section(id);
-		const auto section = video.empty() ? base : "ChannelDetectors." + video + "." + base;
-		for (const auto& [key, value] : settings)
-			current.put_child(section + "." + key, value);
-		int interval = 0;
-		bool automatic = false, enabled = false;
-		file.ConfigsTree() = current;
-		file.BeforeSave([&](const std::string& json) {
-			utility::ValidateConfig("event.config", json);
-			interval = current.get<int>(section + ".EventGenerationTimeout", current.get<int>(base + ".EventGenerationTimeout", 30));
-			automatic = current.get<bool>(section + ".AutoGenerateEvents", current.get<bool>(base + ".AutoGenerateEvents", true));
-			enabled = current.get<bool>(section + ".Enabled", current.get<bool>(base + ".Enabled", true));
-			if (interval < 1)
-				throw std::invalid_argument("Invalid event interval");
+		auto document = json::parse(events_bytes_).as_object();
+		auto* section = &document;
+		if (!video.empty())
+		{
+			for (const auto& key : {std::string("ChannelDetectors"), video})
+			{
+				auto& node = (*section)[key];
+				if (node.is_null())
+					node.emplace_object();
+				section = &node.as_object();
+			}
+		}
+		auto& node = (*section)[base];
+		if (node.is_null())
+			node.emplace_object();
+		const auto jsonSettings = json::parse(Json(settings)).as_object();
+		for (const auto& entry : jsonSettings)
+			node.as_object()[entry.key()] = entry.value();
+		const auto scoped = video.empty() ? base : "ChannelDetectors." + video + "." + base;
+		SaveEventSettings(json::serialize(document), [&](Tree& current, const auto& persist) {
+			const auto interval = current.get<int>(scoped + ".EventGenerationTimeout",
+					current.get<int>(base + ".EventGenerationTimeout", 30));
+			const auto automatic = current.get<bool>(scoped + ".AutoGenerateEvents",
+					current.get<bool>(base + ".AutoGenerateEvents", true));
+			const auto enabled = current.get<bool>(scoped + ".Enabled", current.get<bool>(base + ".Enabled", true));
+			source->Invoke([&] {
+				persist();
+				source->ConfigureDetector(id, interval, automatic, enabled, video);
+			});
 		});
-		file.Save();
-		source->ConfigureDetector(id, interval, automatic, enabled, video);
-		events_ = std::move(current);
 	}
 	else if (action == "detector")
 	{

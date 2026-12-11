@@ -134,6 +134,75 @@ imports. This change reuses their existing validator and serializers and adds no
 ONVIF elements or operations. Administration JSON and runtime pause controls are
 emulator extensions. Third-party specifications/schemas are not redistributed.
 
+## Custom detectors
+
+Choose **Create custom detector** in Detectors. Enter a display name, choose a
+parent branch or enter a concrete parent path, and enter the event name. The
+preview shows the full topic. For example, `tns1:RuleEngine` and `LabAlarm`
+form `tns1:RuleEngine/custom:LabAlarm`. Entering `Lab/Bench` creates a path
+such as `custom:Lab/Bench/Alarm`. Use XML local names for event and field names.
+The server resolves configured aliases and requires existing ONVIF branches
+to permit extensions.
+
+Use **Add source field** to add fixed text or choose a channel, video source,
+analytics configuration, or analytics rule. The listed rule choices include
+their configuration and video source. Bound fields in the same detector must
+agree on the originating video source and, when selected, the analytics
+configuration. If a bound object is removed, Detectors displays the unavailable
+selection. Repair the binding to resume event generation.
+
+Use **Add data field** to choose a type and value mode. The server emits
+`xs:int`, `xs:boolean`, `xs:double` and `xs:string` respectively. Integers
+must fit −2147483648 through 2147483647. Doubles must be finite and are serialized
+with round-trip precision. Equal numeric bounds are supported. Boolean and
+string sets need at least one value. Fixed and allowed strings accept empty
+text and preserve XML-sensitive characters and whitespace.
+
+Save the detector before running it. Enabled detectors can **Run custom detector
+once** with automatic generation off. Enable **Auto generate events** and set a
+positive interval in seconds to publish periodically. Disable the detector or
+delete it to stop generation. A fresh editor defaults to enabled with automatic
+generation off. Refresh and failed saves preserve an open draft.
+
+### Configuration
+
+The optional `CustomDetectors` array in `event.config` defaults to an empty
+catalog. Each item has a stable `Id` and editable settings. Source and Data may
+be omitted or empty. Numeric and boolean field values are lexical strings.
+For example:
+
+```json
+{
+  "CustomDetectors": [
+    {
+      "Id": "lab-alarm",
+      "Name": "Lab alarm",
+      "ParentTopic": "tns1:RuleEngine",
+      "EventName": "LabAlarm",
+      "Enabled": true,
+      "AutoGenerateEvents": false,
+      "EventGenerationTimeout": 30,
+      "Source": [
+        {"Name": "Location", "Kind": "fixed", "Value": "Lab"},
+        {"Name": "Camera", "Kind": "videoSource", "Value": "VideoSource0"}
+      ],
+      "Data": [
+        {"Name": "Count", "Type": "int", "Mode": "range", "Min": "0", "Max": "5"},
+        {"Name": "Alarm", "Type": "boolean", "Mode": "set", "Values": ["true"]}
+      ]
+    }
+  ]
+}
+```
+
+Source `Kind` values are `fixed`, `channel`, `videoSource`, `analytics` and
+`rule`. Use the identity from the active inventory as `Value`. An analytics
+binding also requires `VideoSource`. A rule binding uses the rule name as
+`Value` and requires both `VideoSource` and `Configuration`.
+The Data modes are `fixed` with `Value`, `range` with inclusive `Min` and
+`Max`, and `set` with a `Values` array. Use current channel and configuration
+tokens when adapting the example. See [custom event discovery and delivery](EVENT_DELIVERY.md#custom-detector-events).
+
 ## JSON interface
 
 Both methods use `/admin/api/detectors` and require the WebUI administrator
@@ -161,6 +230,16 @@ to 32 KiB. Supported commands:
 | `create` | `configuration`, `name`, canonical `rule` |
 | `modify` | `configuration`, `name`, canonical `rule`, canonical `previous` |
 | `delete` | `configuration`, `name`, canonical `previous` |
+| `custom_create`, `custom_update` | stable `id`, `revision`, complete custom detector `definition` |
+| `custom_delete` | `id`, `revision` |
+| `custom_run` | `id` |
+
+GET includes the committed `custom_detectors`, `custom_sources`,
+`custom_parents`, and `custom_topic_aliases`. Use `event_revision` as the
+mutation revision. Custom detectors share the file and external-edit check
+with the built-in settings. An unresolved binding or invalid definition
+returns a field path. A stale revision returns 409 and a failing file
+replacement returns 507.
 
 For `previous`, omit the WebUI-only `enabled` field. Successful changes return
 `200 {"status":"updated"}`. Invalid data/rules receive 400; missing same-origin
@@ -178,7 +257,9 @@ Use the [Docker dev workflow](../BUILD.md#reusable-development-environment):
 cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 python3 unit_tests/detectors_ui_smoke.py --network-smoke
+python3 unit_tests/custom_detectors_smoke.py --contract /path/to/26.06-cache
 # Optional Chromium/Selenium browser acceptance:
+python3 unit_tests/custom_detectors_smoke.py --contract /path/to/26.06-cache --browser
 python3 unit_tests/detector_controls_browser.py
 ```
 
@@ -191,6 +272,14 @@ initially automatic-off built-in detector, checks invalid/stale edits, verifies
 GetRules visibility and persistence through exec, and deletes its rule. Its
 optional network phase runs network_smoke.py, event_delivery_smoke.py and
 analytics_smoke.py after controls have returned to their defaults.
+
+The custom detector test starts copied configurations in both discovery modes.
+It checks the schema-validated topic definition, PullPoint types and values,
+the journal, scoped RTSP metadata, persistence and rejected file writes. Run as
+a user whose writes respect directory permissions so the test can simulate a
+read-only configuration directory. For a root container, add
+`--cap-drop DAC_OVERRIDE` to `docker run`. The optional browser run exercises the
+custom editor as part of the same scenarios.
 
 Browser acceptance should check desktop/mobile layouts, type selection,
 parameter edits, dragging and numeric vertex editing, line direction/order,

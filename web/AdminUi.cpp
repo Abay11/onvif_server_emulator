@@ -835,7 +835,7 @@ void RegisterAdminUi(IOnvifServer& server)
 			Tree command;
 			std::istringstream input(body);
 			boost::property_tree::read_json(input, command);
-			detector_ui->Change(command);
+			detector_ui->Change(command, body);
 			Json(response, Status::success_ok, "{\"status\":\"updated\"}");
 		}
 		catch (const utility::ConfigValidationError& e)

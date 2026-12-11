@@ -276,6 +276,7 @@ void Server::init(std::function<void()> reboot)
 				{{"IsInside", "xsd:boolean"}}}}};
 	event_source_ = std::make_shared<event::EventSource>(*logger_, server_configs_->journal, server_configs_->detectors);
 	server_configs_->event_source = event_source_;
+	event_source_->BindCustomSources(event::CustomChannelSources(*MediaProfilesManager()->Topology()), Rules());
 	event::init_service(*http_server_, *server_configs_, configs_dir, *logger_, event_source_, event_generators, *MediaProfilesManager()->Topology());
 
 	std::optional<rtsp::AudioInfo> audio;

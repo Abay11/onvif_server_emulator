@@ -1,17 +1,20 @@
 #pragma once
 
 #include "../onvif/Notification.h"
+#include "../utility/CustomDetector.h"
 #include "../utility/EventService.h"
 
 #include <boost/asio.hpp>
 #include <boost/signals2/connection.hpp>
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <mutex>
 #include <thread>
 
 class ILogger;
+namespace utility { class AnalyticsRules; }
 
 namespace osrv
 {
@@ -104,6 +107,12 @@ public:
 	bool HasDetector(const std::string& id, const std::string& videoSource = {});
 	void GenerateOnce(const std::string& id, const std::string& configuration = "", const std::string& rule = "",
 									 const std::string& videoSource = {});
+	void BindCustomSources(ChannelSources channels, std::shared_ptr<utility::AnalyticsRules> rules);
+	std::vector<CustomSourceChoice> CustomSources() const;
+	std::shared_ptr<const CustomDetectorCatalog> CustomDetectors() const;
+	void CommitCustomDetectors(CustomDetectorCatalog catalog, const std::string& changedId,
+			const std::function<void()>& persist);
+	void RunCustomDetector(const std::string& id);
 	void Run();
 	void SetNamespaces(std::map<std::string, std::string> namespaces);
 	std::map<std::string, std::string> Namespaces() override;
@@ -123,7 +132,15 @@ public:
 	}
 
 private:
-	void Publish(NotificationMessage message);
+	struct CustomTimer
+	{
+		boost::asio::steady_timer timer;
+		std::string id;
+		int interval;
+	};
+	void ScheduleCustomTimer(const std::shared_ptr<CustomTimer>& timer);
+	void GenerateCustom(const CustomDetector& detector);
+	void Publish(NotificationMessage message, bool custom = false);
 	const ILogger& logger_;
 	const std::shared_ptr<SystemJournal> journal_;
 	const std::shared_ptr<DetectorControls> controls_;
@@ -139,5 +156,10 @@ private:
 	EventQueueLimits property_reserve_{0, 0};
 	std::vector<boost::signals2::scoped_connection> connections_;
 	std::vector<std::weak_ptr<EventSubscription>> subscriptions_;
+	ChannelSources custom_channels_;
+	std::shared_ptr<utility::AnalyticsRules> custom_rules_;
+	std::atomic<std::shared_ptr<const CustomDetectorCatalog>> custom_catalog_{std::make_shared<const CustomDetectorCatalog>()};
+	std::map<std::string, std::shared_ptr<CustomTimer>> custom_timers_;
+	std::mt19937 custom_random_{std::random_device{}()};
 };
 } // namespace osrv::event

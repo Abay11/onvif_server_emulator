@@ -26,6 +26,7 @@ struct TopicRule
 	bool subtree;
 };
 
+bool IsNCName(const std::string& value);
 TopicPath ResolveTopicPath(const std::string& path, const std::map<std::string, std::string>& namespaces);
 std::vector<TopicRule> ParseTopicExpression(const std::string& expression,
 		const std::map<std::string, std::string>& namespaces, bool concrete_set);
