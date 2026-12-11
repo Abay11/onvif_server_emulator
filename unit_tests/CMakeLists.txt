@@ -18,6 +18,7 @@ add_executable(test_executable
 	auth_tests.cpp	
 	date_time_tests.cpp
 	device_service_tests.cpp
+	device_io_tests.cpp
 	discovery_tests.cpp
 	event_service_tests.cpp	
 	event_source_tests.cpp

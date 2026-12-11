@@ -1,3 +1,4 @@
+#include "../utility/DeviceIo.h"
 #include "../Server.h"
 #include "../Simple-Web-Server/client_http.hpp"
 #include "../HttpServer.h"
@@ -31,6 +32,7 @@ struct TestServer : osrv::IOnvifServer
 	{
 		server_configs_ = osrv::read_server_configs(path + "/common.config");
 		server_configs_->reboot = std::move(reboot);
+		server_configs_->device_io = std::make_shared<osrv::device_io::Controller>(path);
 		if (recordings)
 		{
 			MediaProfilesManager()->ActivateTopology(path + "/channels.config");
@@ -138,6 +140,7 @@ constexpr AdminPage AdminPages[] = {
 	{"/admin/users", "users", "Users &amp; authentication"},
 	{"/admin/recordings", "recordings", "Recording Storage"},
 	{"/admin/ptz", "ptz", "PTZ"},
+	{"/admin/io", "io", "Input / Output"},
 	{"/admin/detectors", "detectors", "Detectors"},
 	{"/admin/journal", "journal", "Event journal"},
 	{"/admin/system", "system", "System"},
@@ -179,6 +182,97 @@ BOOST_AUTO_TEST_CASE(each_admin_page_renders_only_its_own_section_and_marks_its_
 			BOOST_TEST(html.find("aria-current=\"page\"", active + 1) == std::string::npos);
 		}
 	}
+}
+
+BOOST_AUTO_TEST_CASE(device_io_administration_guards_and_revisions)
+{
+	Endpoint endpoint;
+	const std::string path = "/admin/api/io";
+	const Headers sameOrigin{{"Content-Type", "application/json"}, {"X-ONVIF-Admin", "io"}};
+	const auto draft = std::string(R"({"action":"save","revision":"0","pendingInputs":0,"pendingRelays":2,)")
+			+ R"("simulation":{"enabled":false,"automatic":true,"interval":5},"relays":[]})";
+	const std::string activate = R"({"action":"set-relay-state","token":"relay_output0","state":"active"})";
+	const auto cookie = std::exchange(endpoint.cookie, "");
+	auto direct = endpoint.Request("GET", "/admin/io");
+	BOOST_REQUIRE_EQUAL(direct->status_code, "302 Found");
+	BOOST_CHECK_EQUAL(direct->header.find("Location")->second, "/admin/login?page=io");
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", path)->status_code, "401 Unauthorized");
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", path + "/status")->status_code, "401 Unauthorized");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, draft, sameOrigin)->status_code, "401 Unauthorized");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, activate, sameOrigin)->status_code, "401 Unauthorized");
+	endpoint.cookie = cookie;
+
+	BOOST_CHECK_EQUAL(endpoint.Request("GET", "/admin/io.js")->status_code, "200 OK");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, draft)->status_code, "403 Forbidden");
+	auto crossOrigin = sameOrigin;
+	crossOrigin.emplace("Origin", "https://other.invalid");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, draft, crossOrigin)->status_code, "403 Forbidden");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, activate, crossOrigin)->status_code, "403 Forbidden");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, draft, {{"X-ONVIF-Admin", "io"}})->status_code,
+			"415 Unsupported Media Type");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, "[]", sameOrigin)->status_code, "400 Bad Request");
+	auto response = endpoint.Request("POST", path, draft, sameOrigin);
+	BOOST_REQUIRE_EQUAL(response->status_code, "200 OK");
+	Tree saved;
+	boost::property_tree::read_json(response->content, saved);
+	BOOST_CHECK_EQUAL(saved.get<unsigned>("pendingInputs"), 0);
+	BOOST_CHECK_EQUAL(saved.get<unsigned>("pendingRelays"), 2);
+	BOOST_CHECK_EQUAL(saved.get_child("inputs").size(), 2);
+	BOOST_REQUIRE_EQUAL(saved.get_child("relays").size(), 2);
+	auto relay = saved.get_child("relays").begin();
+	BOOST_CHECK_EQUAL((relay++)->second.get<std::string>("token"), "relay_output0");
+	BOOST_CHECK_EQUAL(relay->second.get<std::string>("token"), "relay_output1");
+	BOOST_CHECK_EQUAL(endpoint.Request("POST", path, draft, sameOrigin)->status_code, "409 Conflict");
+	auto status = endpoint.Request("GET", path + "/status");
+	BOOST_REQUIRE_EQUAL(status->status_code, "200 OK");
+	Tree state;
+	boost::property_tree::read_json(status->content, state);
+	BOOST_CHECK_EQUAL(state.get_child("inputs").size(), 2);
+	BOOST_REQUIRE_EQUAL(state.get_child("relays").size(), 2);
+	for (const auto& [_, output] : state.get_child("relays"))
+	{
+		BOOST_CHECK(!output.get<bool>("active"));
+		BOOST_CHECK(!output.get<bool>("closed"));
+	}
+	BOOST_CHECK(!state.get_child_optional("revision"));
+
+	const auto controller = endpoint.server->GetServerConfigs()->device_io;
+	const auto command = [&](const std::string& body) { return endpoint.Request("POST", path, body, sameOrigin); };
+	const auto settings = [](std::uint64_t revision, std::string_view token, std::string_view mode,
+			std::string_view idle, std::string_view delay) {
+		return std::string(R"({"action":"save","revision":)") + std::to_string(revision) +
+				R"(,"pendingInputs":0,"pendingRelays":2,"simulation":{"enabled":false,"automatic":true,"interval":5},)"
+				R"("relays":[{"token":")" + std::string(token) + R"(","inputs":["digital_input0"],"settings":{"mode":")" +
+				std::string(mode) + R"(","idleState":")" + std::string(idle) + R"(","delayMilliseconds":)" +
+				std::string(delay) + "}}]}";
+	};
+	BOOST_CHECK_EQUAL(command(settings(1, "unknown", "Monostable", "open", "1000"))->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(command(settings(1, "relay_output0", "Other", "open", "1000"))->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(command(settings(1, "relay_output0", "Monostable", "other", "1000"))->status_code, "400 Bad Request");
+	for (const auto* delay : {"0", "-1", "120001", "1.5", "null"})
+		BOOST_CHECK_EQUAL(command(settings(1, "relay_output0", "Monostable", "open", delay))->status_code, "400 Bad Request");
+	BOOST_CHECK_EQUAL(controller->GetConfiguration().revision, 1);
+	BOOST_CHECK(controller->GetConfiguration().relays[0].inputs.empty());
+
+	controller->SetRelaySettings("relay_output0", {osrv::device_io::RelayMode::Bistable, {}, true});
+	BOOST_CHECK_EQUAL(command(settings(1, "relay_output0", "Monostable", "open", "1000"))->status_code, "409 Conflict");
+	BOOST_CHECK(controller->GetSnapshot()->relays[0].closed);
+	BOOST_REQUIRE_EQUAL(command(settings(2, "relay_output0", "Monostable", "open", "60000"))->status_code, "200 OK");
+	BOOST_CHECK_EQUAL(command(R"({"action":"set-relay-state","token":"missing","state":"active"})")->status_code,
+			"400 Bad Request");
+	BOOST_CHECK_EQUAL(command(R"({"action":"set-relay-state","token":"relay_output0","state":"toggle"})")->status_code,
+			"400 Bad Request");
+	BOOST_REQUIRE_EQUAL(command(activate)->status_code, "200 OK");
+	BOOST_CHECK(controller->GetSnapshot()->relays[0].active);
+	BOOST_CHECK(controller->GetSnapshot()->inputs[0].active);
+	BOOST_REQUIRE_EQUAL(command(R"({"action":"set-relay-state","token":"relay_output0","state":"inactive"})")->status_code,
+			"200 OK");
+	BOOST_CHECK(!controller->GetSnapshot()->relays[0].active);
+	BOOST_CHECK(!controller->GetSnapshot()->inputs[0].active);
+	BOOST_CHECK_EQUAL(controller->GetConfiguration().revision, 3);
+	const auto restarted = osrv::device_io::Controller(endpoint.path).GetConfiguration();
+	BOOST_CHECK(restarted.relays[0].settings.mode == osrv::device_io::RelayMode::Monostable);
+	BOOST_CHECK_EQUAL(restarted.relays[0].settings.delay.count(), 60000);
 }
 
 BOOST_AUTO_TEST_CASE(ptz_administration_validates_selectors_and_preserves_committed_definitions)
@@ -609,7 +703,7 @@ BOOST_AUTO_TEST_CASE(detector_catalog_and_rule_crud_use_the_shared_model)
 		BOOST_REQUIRE_EQUAL(response->status_code, expected);
 	};
 	auto snapshot = get();
-	BOOST_TEST(snapshot.get_child("simple").size() == 4u);
+	BOOST_TEST(snapshot.get_child("simple").size() == 3u);
 	BOOST_TEST(snapshot.get_child("families").size() == 6u);
 	const auto cfg = snapshot.get_child("configurations").front().second;
 	const auto token = cfg.get<std::string>("token");

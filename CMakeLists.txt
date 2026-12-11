@@ -196,6 +196,7 @@ add_library(onvif_server STATIC
 	utility/ChannelTopology.h
 	utility/ConfigValidation.h
 	utility/DetectorControls.cpp
+	utility/DeviceIo.cpp
 	utility/DetectorControls.h
 	web/ConfigurationUi.cpp
 	web/ConfigurationUi.h
@@ -263,7 +264,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/osd.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js")
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/io.js")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html" ADMIN_SHELL)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/login.html" LOGIN_HTML)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/login.js" LOGIN_JS)
@@ -276,7 +278,8 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/configuration.js" CONFIGURATION_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/osd.js" OSD_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/users.js" USERS_JS)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/ptz.js" PTZ_JS)
-foreach(page overview configuration channels network users recordings ptz detectors journal system)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/web/io.js" IO_JS)
+foreach(page overview configuration channels network users recordings ptz io detectors journal system)
     set(fragment "${CMAKE_CURRENT_SOURCE_DIR}/web/pages/${page}.html")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fragment}")
     string(TOUPPER "${page}" page_name)

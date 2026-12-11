@@ -57,7 +57,7 @@ DetectorUi::DetectorUi(IOnvifServer& server)
 		for (const auto& [_, channel] : topology->Channels())
 			channel_sources_.push_back(channel.get<std::string>("videoSource.token"));
 
-	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection"})
+	for (const auto* id : {"MotionAlarm", "CellMotion", "AudioDetection"})
 		configs_->detectors->Register(id, events_.get<std::string>(std::string(id) + ".Topic"),
 																	events_.get<bool>(std::string(id) + ".Enabled", true));
 }
@@ -65,7 +65,7 @@ std::string DetectorUi::Read() const
 {
 	std::lock_guard lock(mutex_);
 	std::vector<Tree> simple;
-	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection"})
+	for (const auto* id : {"MotionAlarm", "CellMotion", "AudioDetection"})
 	{
 		Tree item;
 		item.put("id", id);
@@ -108,7 +108,7 @@ std::string DetectorUi::Read() const
 		for (const auto& base : simple)
 		{
 			const auto id = base.get<std::string>("id");
-			if (id == "DigitalInputsAlarm" || !eventSource || !eventSource->HasDetector(id, video))
+			if (!eventSource || !eventSource->HasDetector(id, video))
 				continue;
 			auto item = base;
 			item.put("source", video);
@@ -176,7 +176,7 @@ void DetectorUi::Change(const Tree& command)
 	if (action == "settings" || action == "manual")
 	{
 		const auto id = command.get<std::string>("id");
-		if (id != "DigitalInputsAlarm" && id != "MotionAlarm" && id != "CellMotion" && id != "AudioDetection" &&
+		if (id != "MotionAlarm" && id != "CellMotion" && id != "AudioDetection" &&
 				std::find(Types.begin(), Types.end(), id) == Types.end())
 			throw std::invalid_argument("Unknown detector");
 		const auto video = command.get<std::string>("source", "");
@@ -250,7 +250,7 @@ void DetectorUi::Change(const Tree& command)
 	else if (action == "detector")
 	{
 		const auto id = command.get<std::string>("id");
-		if (id != "rules" && id != "DigitalInputsAlarm" && id != "MotionAlarm" && id != "CellMotion" &&
+		if (id != "rules" && id != "MotionAlarm" && id != "CellMotion" &&
 				id != "AudioDetection" && std::find(Types.begin(), Types.end(), id) == Types.end())
 			throw std::invalid_argument("Unknown detector");
 		configs_->detectors->Set(id, command.get<bool>("enabled"));

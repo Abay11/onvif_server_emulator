@@ -70,6 +70,25 @@ send `SetOSD` with the extension elements omitted and retain the `Plain` type.
 An empty `osd:Fields` clears the dynamic content so `PlainText` is displayed
 literally.
 
+### Device I/O status
+
+On a Plain OSD, the **Device I/O status** picker lists the running inputs and
+relays for every video source configuration. Select ports and move them into
+display order. The overlay displays device I/O after the other dynamic fields.
+An input shows Active or Inactive and a relay shows Open or Closed. The text
+follows device state on the open stream.
+
+Media2 `GetOSDOptions` advertises available `osd:Port` elements in
+`tt:TextOption/tt:Extension`. Supply the ordered selections in
+`tt:TextString/tt:Extension/osd:Ports` using one `osd:Port` per selection.
+Each element has a `Kind` attribute (`DigitalInput` or `RelayOutput`) and a
+`Token` attribute from the active inventory. An empty `osd:Ports` clears the
+selection. Omit `osd:Ports` from standard style or position edits to preserve it.
+
+A saved port reference survives count reductions and displays as Unavailable
+after the port is retired. Remove or replace it in the editor. New bindings
+must use a running token of the specified kind.
+
 ## Local images and storage
 
 Install PNG files in `osd_images/` under the configuration directory and map

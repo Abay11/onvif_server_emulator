@@ -20,6 +20,7 @@ namespace utility::media { class ChannelTopology; }
 namespace osrv
 {
 struct ServerConfigs;
+namespace device_io { class Controller; }
 
 namespace event
 {
@@ -41,6 +42,12 @@ struct EventTopicDescription
 	bool is_property = true;
 	std::vector<std::pair<std::string, std::string>> data_elements;
 };
+
+inline constexpr auto DigitalInputTopic = "tns1:Device/Trigger/DigitalInput";
+inline constexpr auto RelayTopic = "tns1:Device/Trigger/Relay";
+std::vector<EventTopicDescription> DeviceIoTopics();
+void ConnectDeviceIoEvents(const std::shared_ptr<device_io::Controller>& controller,
+		const std::shared_ptr<EventSource>& source);
 
 struct EventGeneratorRegistration
 {

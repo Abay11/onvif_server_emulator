@@ -182,18 +182,20 @@ void EventSource::AddGenerator(std::shared_ptr<IEventGenerator> generator)
 	});
 }
 
-void EventSource::AddPropertySnapshot(PropertySnapshot snapshot)
+void EventSource::AddPropertySnapshot(PropertySnapshot snapshot, EventQueueLimits reserve)
 {
-	Invoke([this, snapshot = std::move(snapshot)] {
+	Invoke([this, snapshot = std::move(snapshot), reserve] {
 		if (!snapshot || running_)
 			throw std::logic_error("Register non-null property snapshots before EventSource::Run");
 		property_snapshots_.push_back(snapshot);
+		property_reserve_.messages += reserve.messages;
+		property_reserve_.bytes += reserve.bytes;
 	});
 }
 
 void EventSource::Post(NotificationMessage message)
 {
-	boost::asio::post(io_context_, [this, message = std::move(message)]() mutable { Publish(std::move(message)); });
+	boost::asio::dispatch(io_context_, [this, message = std::move(message)]() mutable { Publish(std::move(message)); });
 }
 
 bool EventSource::HasDetector(const std::string& id, const std::string& videoSource)
@@ -291,6 +293,8 @@ std::shared_ptr<EventSubscription> EventSource::Subscribe(EventQueueLimits limit
 {
 	return Invoke([this, limits, initial_state, predicate = std::move(predicate)]() mutable {
 		std::erase_if(subscriptions_, [](const auto& weak) { return weak.expired(); });
+		limits.messages += property_reserve_.messages;
+		limits.bytes += property_reserve_.bytes;
 		auto subscription = std::shared_ptr<EventSubscription>(new EventSubscription(limits, std::move(predicate)));
 		subscriptions_.push_back(subscription);
 		if (initial_state)

@@ -96,7 +96,8 @@ public:
 	EventSource& operator=(const EventSource&) = delete;
 	void AddGenerator(std::shared_ptr<IEventGenerator> generator);
 	using PropertySnapshot = std::function<std::vector<NotificationMessage>()>;
-	void AddPropertySnapshot(PropertySnapshot snapshot);
+	// Reserve bounded capacity for device-wide snapshots in addition to the queue's normal budget.
+	void AddPropertySnapshot(PropertySnapshot snapshot, EventQueueLimits reserve = {0, 0});
 	void Post(NotificationMessage message);
 	void ConfigureDetector(const std::string& id, int interval, bool automatic, bool enabled,
 											 const std::string& videoSource = {});
@@ -135,6 +136,7 @@ private:
 	std::map<std::string, std::string> namespaces_;
 	std::vector<std::shared_ptr<IEventGenerator>> generators_;
 	std::vector<PropertySnapshot> property_snapshots_;
+	EventQueueLimits property_reserve_{0, 0};
 	std::vector<boost::signals2::scoped_connection> connections_;
 	std::vector<std::weak_ptr<EventSubscription>> subscriptions_;
 };

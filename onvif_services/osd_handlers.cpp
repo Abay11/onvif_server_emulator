@@ -29,6 +29,14 @@ Tree WriteColor(const osd::Color& color)
 	return node;
 }
 
+Tree WritePort(const osd::PortBinding& binding)
+{
+	Tree result;
+	result.put("<xmlattr>.Kind", osd::PortKindName(binding.kind));
+	result.put("<xmlattr>.Token", binding.token);
+	return result;
+}
+
 Tree WriteOverlay(const osd::Overlay& overlay, const osd::Catalog& catalog)
 {
 	Tree result;
@@ -65,6 +73,12 @@ Tree WriteOverlay(const osd::Overlay& overlay, const osd::Catalog& catalog)
 		auto& fields = text.add_child("tt:Extension.osd:Fields", {});
 		for (const auto& field : overlay.fields)
 			fields.add("osd:Field", field);
+	}
+	if (!overlay.ports.empty())
+	{
+		auto& ports = text.add_child("tt:Extension.osd:Ports", {});
+		for (const auto& port : overlay.ports)
+			ports.add_child("osd:Port", WritePort(port));
 	}
 	result.add_child("tt:TextString", text);
 	return result;
@@ -113,6 +127,8 @@ Tree Options(const osd::Catalog& catalog)
 	extension.put("osd:FontFamily", osd::FontFamily);
 	for (const auto field : osd::Fields)
 		extension.add("osd:Field", field);
+	for (const auto& port : catalog.Ports())
+		extension.add_child("osd:Port", WritePort(port));
 	if (imageLimit)
 	{
 		auto& option = result.add_child("tt:ImageOption", {});
@@ -150,7 +166,7 @@ osd::Color ReadColor(ArgumentReader& reader)
 struct ParsedOverlay
 {
 	osd::Overlay value;
-	bool preserveFamily = true, preserveFields = true;
+	bool preserveFamily = true, preserveFields = true, preservePorts = true;
 };
 
 ParsedOverlay ParseOverlay(ArgumentReader reader, const osd::Catalog& catalog)
@@ -229,6 +245,23 @@ ParsedOverlay ParseOverlay(ArgumentReader reader, const osd::Catalog& catalog)
 				while (auto field = fields->Optional("Field", osd::Extension))
 					overlay.fields.push_back(field->Text());
 				fields->Finish();
+			}
+			if (auto ports = extension->Optional("Ports", osd::Extension))
+			{
+				result.preservePorts = false;
+				ports->Contents();
+				while (auto port = ports->Optional("Port", osd::Extension))
+				{
+					port->Contents(true);
+					port->Finish();
+					const auto& attributes = port->Node().get_child("<xmlattr>");
+					for (const auto& [key, _] : attributes)
+						if (key != "Kind" && key != "Token" && key != "xmlns" && !key.starts_with("xmlns:"))
+							throw RequestFault::InvalidArgs;
+					overlay.ports.push_back({osd::ParsePortKind(attributes.get<std::string>("Kind")),
+							attributes.get<std::string>("Token")});
+				}
+				ports->Finish();
 			}
 			extension->Finish();
 		}
@@ -386,7 +419,8 @@ private:
 				result.put("tr2:OSDToken", catalog->Create(std::move(parsed.value)));
 			}
 			else
-				catalog->Set(std::move(parsed.value), parsed.preserveFamily, parsed.preserveFields);
+				catalog->Set(std::move(parsed.value), parsed.preserveFamily, parsed.preserveFields, {},
+						parsed.preservePorts);
 		}
 		return result;
 	}

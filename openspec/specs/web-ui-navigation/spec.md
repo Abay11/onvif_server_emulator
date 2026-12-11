@@ -24,6 +24,7 @@ The WebUI SHALL serve each sidebar section as a separate HTML page at its canoni
 | Users & authentication | `/admin/users` |
 | Recording Storage | `/admin/recordings` |
 | PTZ | `/admin/ptz` |
+| Input / Output | `/admin/io` |
 | Detectors | `/admin/detectors` |
 | Event journal | `/admin/journal` |
 | System | `/admin/system` |
@@ -66,9 +67,14 @@ Section pages SHALL require an enabled administrator's session. A visitor sent t
 - **WHEN** a visitor without a valid session opens `/admin/ptz` and successfully signs in
 - **THEN** the browser opens the PTZ page under the new session
 
+#### Scenario: Sign in from a direct Input / Output link
+
+- **WHEN** a visitor without a valid session opens `/admin/io` and successfully signs in
+- **THEN** the browser opens Input / Output under the new session
+
 ### Requirement: Preserve unsaved edits during navigation
 
-The WebUI SHALL request confirmation before sidebar navigation would discard unsaved settings, detector edits, or PTZ edits. Cancelling SHALL keep the user on the same page with the draft intact. After a successful save with no remaining unsaved edits, a sidebar transition SHALL proceed without a discard prompt.
+The WebUI SHALL request confirmation before sidebar navigation would discard unsaved settings, detector edits, PTZ edits, or I/O edits. Cancelling SHALL keep the user on the same page with the draft intact. After a successful save with no remaining unsaved edits, a sidebar transition SHALL proceed without a discard prompt.
 
 #### Scenario: Cancel navigation with an unsaved channel draft
 
@@ -85,6 +91,11 @@ The WebUI SHALL request confirmation before sidebar navigation would discard uns
 - **WHEN** the administrator changes a PTZ tour, starts sidebar navigation, and cancels the discard prompt
 - **THEN** the PTZ page remains open with the same selection and tour draft
 
+#### Scenario: Cancel navigation with an unsaved wiring draft
+
+- **WHEN** an administrator edits virtual wiring, starts sidebar navigation, and cancels the discard prompt
+- **THEN** Input / Output retains the draft and continues displaying live state
+
 ### Requirement: Section-specific activity
 
 Each page SHALL initialize the controls and background updates for its own section and retain shared session and reachability controls.
@@ -98,3 +109,8 @@ Each page SHALL initialize the controls and background updates for its own secti
 
 - **WHEN** an administrator leaves the PTZ page for another section
 - **THEN** PTZ status refresh stops and the destination initializes its own controls
+
+#### Scenario: Leave the Input / Output page
+
+- **WHEN** an administrator leaves Input / Output for another section
+- **THEN** I/O status refresh stops and the destination initializes its own controls

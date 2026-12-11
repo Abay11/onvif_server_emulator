@@ -1,6 +1,7 @@
 #include "OsdCatalog.h"
 
 #include "ConfigValidation.h"
+#include "DeviceIo.h"
 #include "MediaProfilesManager.h"
 
 #include <algorithm>
@@ -72,6 +73,9 @@ Overlay ReadOverlay(const Tree& tree)
 	if (auto fields = tree.get_child_optional("fields"))
 		for (const auto& [_, field] : *fields)
 			result.fields.push_back(field.data());
+	if (auto ports = tree.get_child_optional("ports"))
+		for (const auto& [_, port] : *ports)
+			result.ports.push_back({ParsePortKind(port.get<std::string>("kind")), port.get<std::string>("token")});
 	return result;
 }
 
@@ -114,6 +118,16 @@ Tree WriteOverlay(const Overlay& overlay)
 		fields.push_back({"", Tree(field)});
 	if (!fields.empty())
 		tree.put_child("fields", fields);
+	Tree ports;
+	for (const auto& port : overlay.ports)
+	{
+		Tree item;
+		item.put("kind", PortKindName(port.kind));
+		item.put("token", port.token);
+		ports.push_back({"", std::move(item)});
+	}
+	if (!ports.empty())
+		tree.put_child("ports", ports);
 	return tree;
 }
 
@@ -190,8 +204,23 @@ std::string Token(unsigned id)
 }
 } // namespace
 
-Catalog::Catalog(const fs::path& directory, const std::string& advertisedBase)
-		: path_(directory / StateFile), advertisedBase_(advertisedBase),
+std::string_view PortKindName(PortKind kind)
+{
+	return kind == PortKind::DigitalInput ? "DigitalInput" : "RelayOutput";
+}
+
+PortKind ParsePortKind(std::string_view name)
+{
+	if (name == "DigitalInput")
+		return PortKind::DigitalInput;
+	if (name == "RelayOutput")
+		return PortKind::RelayOutput;
+	throw Error(Fault::ConfigModify, "Unknown device I/O port kind");
+}
+
+Catalog::Catalog(const fs::path& directory, const std::string& advertisedBase,
+		std::shared_ptr<device_io::Controller> io)
+		: path_(directory / StateFile), advertisedBase_(advertisedBase), io_(std::move(io)),
 			revisionPrefix_(boost::uuids::to_string(boost::uuids::random_generator()()))
 {
 	if (advertisedBase_.ends_with('/'))
@@ -222,11 +251,30 @@ Catalog::Catalog(const fs::path& directory, const std::string& advertisedBase)
 		{
 			auto overlay = ReadOverlay(entry);
 			overlay.token = Token(nextToken_++);
+			ValidatePorts(overlay);
 			initial.push_back(std::move(overlay));
 		}
 	}
 	Validate(initial);
 	current_ = std::make_shared<const List>(std::move(initial));
+}
+
+std::shared_ptr<const device_io::Snapshot> Catalog::ReadIo() const
+{
+	return io_ ? io_->GetSnapshot() : nullptr;
+}
+
+std::vector<PortBinding> Catalog::Ports() const
+{
+	std::vector<PortBinding> result;
+	if (const auto state = ReadIo())
+	{
+		for (const auto& port : state->inputs)
+			result.push_back({PortKind::DigitalInput, port.token});
+		for (const auto& port : state->relays)
+			result.push_back({PortKind::RelayOutput, port.token});
+	}
+	return result;
 }
 
 std::shared_ptr<const Catalog::List> Catalog::Snapshot() const
@@ -283,7 +331,7 @@ void Catalog::Validate(const List& candidate) const
 			throw Error(Fault::ConfigModify, "Invalid OSD source, token or position");
 		if (!overlay.image.empty())
 		{
-			if (!assets_.contains(overlay.image))
+			if (!assets_.contains(overlay.image) || !overlay.ports.empty())
 				throw Error(Fault::ConfigModify, "Unknown local OSD asset");
 		}
 		else
@@ -292,18 +340,33 @@ void Catalog::Validate(const List& candidate) const
 					!Includes(TimeFormats, overlay.timeFormat) || !InRange(overlay.fontSize, MinFontSize, MaxFontSize) ||
 					!ValidColor(overlay.foreground) || !ValidColor(overlay.background) || overlay.family != FontFamily ||
 					overlay.text.size() > 1024 || !ValidXmlText(overlay.text) ||
-					(overlay.textType != "Plain" && !overlay.fields.empty()))
+					(overlay.textType != "Plain" && (!overlay.fields.empty() || !overlay.ports.empty())))
 				throw Error(Fault::ConfigModify, "Unsupported OSD text settings");
 			std::set<std::string> fields;
 			for (const auto& field : overlay.fields)
 				if (!Includes(Fields, field) || !fields.insert(field).second)
 					throw Error(Fault::ConfigModify, "Unsupported or repeated OSD text field");
+			std::set<PortBinding> ports;
+			for (const auto& port : overlay.ports)
+				if (port.token.empty() || port.token.size() > 64 || !ValidXmlText(port.token) || !ports.insert(port).second)
+					throw Error(Fault::ConfigModify, "Invalid or repeated OSD port binding");
 		}
 		const auto type = overlay.image.empty() ? overlay.textType : "Image";
 		const int limit = overlay.image.empty() ? MaxText : ImageLimit();
 		if (++counts[overlay.source][type] > limit || ++totals[overlay.source] > MaxTotal)
 			throw Error(Fault::MaxOSDs, "OSD capacity reached for this video source configuration");
 	}
+}
+
+void Catalog::ValidatePorts(const Overlay& overlay, const Overlay* previous) const
+{
+	if (overlay.ports.empty())
+		return;
+	const auto running = Ports();
+	for (const auto& port : overlay.ports)
+		if (std::ranges::find(running, port) == running.end() &&
+				(!previous || std::ranges::find(previous->ports, port) == previous->ports.end()))
+			throw Error(Fault::ConfigModify, "OSD port is unavailable for the selected kind");
 }
 
 void Catalog::Commit(List candidate, unsigned nextToken, const std::string& source)
@@ -340,6 +403,7 @@ std::string Catalog::Create(Overlay overlay, std::optional<std::string_view> exp
 	std::lock_guard lock(mutex_);
 	const auto source = overlay.source;
 	CheckRevision(source, expected);
+	ValidatePorts(overlay);
 	if (nextToken_ == std::numeric_limits<unsigned>::max())
 		throw Error(Fault::ConfigModify, "OSD token range exhausted");
 	overlay.token = Token(nextToken_);
@@ -350,7 +414,8 @@ std::string Catalog::Create(Overlay overlay, std::optional<std::string_view> exp
 	return token;
 }
 
-void Catalog::Set(Overlay overlay, bool preserveFamily, bool preserveFields, std::optional<std::string_view> expected)
+void Catalog::Set(Overlay overlay, bool preserveFamily, bool preserveFields, std::optional<std::string_view> expected,
+		bool preservePorts)
 {
 	std::lock_guard lock(mutex_);
 	const auto source = overlay.source;
@@ -367,7 +432,10 @@ void Catalog::Set(Overlay overlay, bool preserveFamily, bool preserveFields, std
 			overlay.family = entry->family;
 		if (preserveFields && overlay.textType == "Plain")
 			overlay.fields = entry->fields;
+		if (preservePorts && overlay.textType == "Plain")
+			overlay.ports = entry->ports;
 	}
+	ValidatePorts(overlay, &*entry);
 	*entry = std::move(overlay);
 	Commit(std::move(candidate), nextToken_, source);
 }

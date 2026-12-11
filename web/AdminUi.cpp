@@ -11,6 +11,7 @@
 #include "../utility/ApplicationReboot.h"
 #include "../utility/MediaProfilesManager.h"
 #include "../utility/OsdCatalog.h"
+#include "../utility/DeviceIo.h"
 #include "../utility/ChannelTopology.h"
 #include "AdminAssets.h"
 #include "DetectorUi.h"
@@ -62,6 +63,7 @@ constexpr Page Pages[] = {
 	{"/admin/users", "Users &amp; authentication", "♙", admin_assets::page::Users, "users.js"},
 	{"/admin/recordings", "Recording Storage", "▣", admin_assets::page::Recordings, "configuration.js"},
 	{"/admin/ptz", "PTZ", "⊹", admin_assets::page::Ptz, "ptz.js"},
+	{"/admin/io", "Input / Output", "↔", admin_assets::page::Io, "io.js"},
 	{"/admin/detectors", "Detectors", "◇", admin_assets::page::Detectors, "detectors.js"},
 	{"/admin/journal", "Event journal", "☷", admin_assets::page::Journal, "journal.js"},
 	{"/admin/system", "System", "⏻", admin_assets::page::System},
@@ -136,6 +138,108 @@ std::string EncodeArray(const Tree& tree)
 		result += Encode(item);
 	}
 	return result + "]";
+}
+
+std::string IoConfigurationJson(const device_io::Configuration& config)
+{
+	Tree inputs, simulation;
+	for (const auto& port : config.inputs)
+	{
+		Tree item;
+		item.put("token", port.token);
+		inputs.push_back({"", std::move(item)});
+	}
+	std::string relayItems = "[";
+	for (const auto& port : config.relays)
+	{
+		Tree item, links;
+		item.put("token", port.token);
+		item.put("settings.mode", port.settings.mode == device_io::RelayMode::Monostable ? "Monostable" : "Bistable");
+		item.put("settings.idleState", port.settings.idleClosed ? "closed" : "open");
+		item.put("settings.delayMilliseconds", port.settings.delay.count());
+		for (const auto& token : port.inputs)
+			links.push_back({"", Tree(token)});
+		if (!links.empty())
+			item.put_child("inputs", links);
+		if (relayItems.size() > 1)
+			relayItems += ',';
+		const auto encoded = Encode(item);
+		relayItems += links.empty() ? "{\"inputs\":[]," + encoded.substr(1) : encoded;
+	}
+	simulation.put("enabled", config.simulation.enabled);
+	simulation.put("automatic", config.simulation.automatic);
+	simulation.put("interval", config.simulation.interval.count());
+	return "{\"revision\":\"" + std::to_string(config.revision) + "\",\"pendingInputs\":" +
+			std::to_string(config.pendingInputs) + ",\"pendingRelays\":" + std::to_string(config.pendingRelays) +
+			",\"maxPorts\":" + std::to_string(device_io::Controller::MaxPorts) + ",\"simulation\":" + Encode(simulation) +
+			",\"inputs\":" + EncodeArray(inputs) + ",\"relays\":" + relayItems + "]}";
+}
+
+std::string IoStatusJson(const device_io::Snapshot& snapshot)
+{
+	Tree inputs, relays;
+	for (const auto& port : snapshot.inputs)
+	{
+		Tree item;
+		item.put("token", port.token);
+		item.put("active", port.active);
+		inputs.push_back({"", std::move(item)});
+	}
+	for (const auto& port : snapshot.relays)
+	{
+		Tree item;
+		item.put("token", port.token);
+		item.put("active", port.active);
+		item.put("closed", port.closed);
+		relays.push_back({"", std::move(item)});
+	}
+	return "{\"inputs\":" + EncodeArray(inputs) + ",\"relays\":" + EncodeArray(relays) + "}";
+}
+
+struct IoRelayEdits
+{
+	device_io::Wiring wiring;
+	device_io::RelaySettingsByToken settings;
+};
+
+IoRelayEdits ReadIoRelayEdits(const Tree& command)
+{
+	IoRelayEdits result;
+	const auto& relays = command.get_child("relays");
+	if (!relays.data().empty())
+		throw std::invalid_argument("Provide an array of relay wiring");
+	for (const auto& [key, relay] : relays)
+	{
+		if (!key.empty() || !relay.data().empty())
+			throw std::invalid_argument("Invalid relay wiring entry");
+		const auto token = relay.get<std::string>("token");
+		auto [link, unique] = result.wiring.try_emplace(token);
+		if (!unique)
+			throw std::invalid_argument("Duplicate Relay Output token");
+		const auto& inputs = relay.get_child("inputs");
+		if (!inputs.data().empty())
+			throw std::invalid_argument("Provide an array of linked input tokens");
+		for (const auto& [inputKey, input] : inputs)
+		{
+			if (!inputKey.empty() || !input.empty())
+				throw std::invalid_argument("Invalid Digital Input link");
+			link->second.push_back(input.data());
+		}
+		if (const auto properties = relay.get_child_optional("settings"))
+		{
+			const auto mode = properties->get<std::string>("mode");
+			const auto idle = properties->get<std::string>("idleState");
+			const auto delay = std::chrono::milliseconds(properties->get<std::int64_t>("delayMilliseconds"));
+			if ((mode != "Bistable" && mode != "Monostable") || (idle != "open" && idle != "closed"))
+				throw std::invalid_argument("Invalid relay mode or idle state");
+			if (delay.count() < 0 || delay > device_io::MaxRelayDelay)
+				throw std::invalid_argument("Unsupported relay delay");
+			result.settings.emplace(token, device_io::RelaySettings{
+					mode == "Monostable" ? device_io::RelayMode::Monostable : device_io::RelayMode::Bistable,
+					delay, idle == "closed"});
+		}
+	}
+	return result;
 }
 
 RecordingArchive::Time FillTime(const std::string& value)
@@ -448,6 +552,7 @@ void RegisterAdminUi(IOnvifServer& server)
 	asset(R"(^/admin/configuration\.js$)", admin_assets::Configuration, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/osd\.js$)", admin_assets::Osd, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/ptz\.js$)", admin_assets::Ptz, "text/javascript; charset=utf-8");
+	asset(R"(^/admin/io\.js$)", admin_assets::Io, "text/javascript; charset=utf-8");
 	asset(R"(^/admin/users\.js$)", admin_assets::Users, "text/javascript; charset=utf-8");
 	asset("^/admin/login/?$", admin_assets::Login, "text/html; charset=utf-8");
 	asset(R"(^/admin/login\.js$)", admin_assets::LoginJs, "text/javascript; charset=utf-8");
@@ -820,6 +925,83 @@ void RegisterAdminUi(IOnvifServer& server)
 			headers.emplace("Allow", std::string(method) == "GET" ? "POST" : "GET");
 			response->write(Status::client_error_method_not_allowed, "{\"error\":\"Method not allowed\"}", headers);
 		};
+	const auto ioError = [](const Response& response, Status status, const char* message) {
+		Tree body;
+		body.put("error", message);
+		Json(response, status, Encode(body));
+	};
+	const auto io = cfg->device_io;
+	http->resource["^/admin/api/io$"]["GET"] = [io, ioError](Response response, Request) {
+		if (!io)
+			return ioError(response, Status::server_error_service_unavailable, "Device I/O is unavailable");
+		Json(response, Status::success_ok, IoConfigurationJson(io->GetConfiguration()));
+	};
+	http->resource["^/admin/api/io/status$"]["GET"] = [io, ioError](Response response, Request) {
+		if (!io)
+			return ioError(response, Status::server_error_service_unavailable, "Device I/O is unavailable");
+		Json(response, Status::success_ok, IoStatusJson(*io->GetSnapshot()));
+	};
+	http->resource["^/admin/api/io$"]["POST"] = [io, ioError](Response response, Request request) {
+		if (!SameOrigin(request, "io"))
+			return ioError(response, Status::client_error_forbidden, "Same-origin admin request required");
+		if (!io)
+			return ioError(response, Status::server_error_service_unavailable, "Device I/O is unavailable");
+		const auto type = request->header.find("Content-Type");
+		if (type == request->header.end() || type->second != "application/json")
+			return ioError(response, Status::client_error_unsupported_media_type, "Expected application/json");
+		try
+		{
+			const auto body = request->content.string();
+			const auto first = body.find_first_not_of(" \t\n\r");
+			if (first == std::string::npos || body[first] != '{')
+				throw std::invalid_argument("Expected a JSON object");
+			Tree command;
+			std::istringstream input(body);
+			boost::property_tree::read_json(input, command);
+			const auto action = command.get<std::string>("action");
+			if (action == "run-once")
+			{
+				if (!io->RunOnce(command.get<std::string>("token")))
+					return ioError(response, Status::client_error_conflict, "This Digital Input is already active");
+				return Json(response, Status::success_ok, IoStatusJson(*io->GetSnapshot()));
+			}
+			if (action == "set-relay-state")
+			{
+				const auto state = command.get<std::string>("state");
+				if (state != "active" && state != "inactive")
+					throw std::invalid_argument("Invalid relay logical state");
+				io->SetRelayState(command.get<std::string>("token"), state == "active");
+				return Json(response, Status::success_ok, IoStatusJson(*io->GetSnapshot()));
+			}
+			if (action != "save")
+				throw std::invalid_argument("Unknown device I/O action");
+			const auto& simulation = command.get_child("simulation");
+			const auto edits = ReadIoRelayEdits(command);
+			const auto result = io->Save(command.get<std::uint64_t>("revision"),
+					command.get<std::size_t>("pendingInputs"), command.get<std::size_t>("pendingRelays"),
+					{simulation.get<bool>("enabled"), simulation.get<bool>("automatic"),
+							std::chrono::seconds(simulation.get<int>("interval"))}, edits.wiring,
+					device_io::Controller::Clock::now(), edits.settings);
+			Json(response, Status::success_ok, IoConfigurationJson(result));
+		}
+		catch (const device_io::Conflict&)
+		{
+			ioError(response, Status::client_error_conflict, "Settings changed since this draft was opened");
+		}
+		catch (const std::invalid_argument& failure)
+		{
+			ioError(response, Status::client_error_bad_request, failure.what());
+		}
+		catch (const boost::property_tree::ptree_error&)
+		{
+			ioError(response, Status::client_error_bad_request, "Invalid or incomplete device I/O settings");
+		}
+		catch (const std::system_error&)
+		{
+			ioError(response, Status::server_error_internal_server_error, "Could not save device I/O settings");
+		}
+	};
+
 	const auto ptzRequest = [&server, cfg, manager](Response response, Request request, bool write) {
 		const auto error = [&](Status status, std::string_view code, std::string_view message,
 													 std::string_view field = {}) {

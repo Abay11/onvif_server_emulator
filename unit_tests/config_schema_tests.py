@@ -81,6 +81,29 @@ class ConfigSchemaTests(unittest.TestCase):
                 self.check(name, {**config, "typo": True}, False)
                 self.check(name, [], False)
 
+    def test_channel_video_input_modes(self):
+        for selection, valid in (
+                ({"mode": "synthetic"}, True),
+                ({"mode": "file", "path": "/media/image%04d.jpg"}, True),
+                ({"mode": "file"}, False),
+                ({"mode": "file", "path": "relative.jpg"}, False),
+                ({"mode": "synthetic", "path": "/media/image.jpg"}, False),
+                ({"mode": "unknown"}, False)):
+            candidate = deepcopy(self.configs["channels.config"])
+            candidate["channels"][0]["videoSource"]["input"] = selection
+            self.check("channels.config", candidate, valid)
+
+    def test_device_relay_seeds(self):
+        config = deepcopy(self.configs["device.config"])
+        seeds = config.pop("RelayOutputs")
+        self.check("device.config", config, True)
+        self.check("device.config", {**config, "RelayOutputs": []}, True)
+        for monostable, delay, valid in ((False, 0, True), (True, 1, True), (True, 120000, True),
+                                         (True, 0, False), (True, 120001, False)):
+            with self.subTest(monostable=monostable, delay=delay):
+                relay = {**seeds[0], "Monostable": monostable, "DelayMilliseconds": delay}
+                self.check("device.config", {**config, "RelayOutputs": [relay]}, valid)
+
     def test_channel_count(self):
         channel = self.configs["channels.config"]["channels"][0]
         for count in (0, 1, 32, 33):

@@ -13,17 +13,19 @@ from selenium import webdriver
 from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.actions.wheel_input import ScrollOrigin
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.support.ui import Select, WebDriverWait
 from config_validation_smoke import wait
 from admin_session import navigate_sidebar, sidebar_link
 from ptz_smoke import ptz, vector
+from device_io_smoke import set_relay
 
 ADMIN = "http://127.0.0.1:8080/admin/"
 PAGES = {
     "": "overview", "configuration": "configuration", "channels": "channels",
     "network": "network", "users": "users", "recordings": "recordings",
-    "ptz": "ptz", "detectors": "detectors", "journal": "journal", "system": "system",
+    "ptz": "ptz", "io": "io", "detectors": "detectors", "journal": "journal", "system": "system",
 }
 
 
@@ -177,6 +179,66 @@ def check_ptz(browser, ready):
     assert request_count(browser, "ptz") == 0
 
 
+def check_io(browser, ready):
+    browser.get(ADMIN + "io")
+    check_page(browser, ready, "io")
+    first = ".io-links input"
+    selector = "#io-inputs .io-state"
+    relay_state = "#io-relays .io-state"
+    wiring = lambda driver: driver.find_elements("css selector", first)
+    ready.until(lambda driver: len(wiring(driver)) == 2 and
+                driver.find_element("css selector", relay_state).text.startswith("Open"))
+    assert "Open" in browser.find_element("css selector", relay_state).text
+
+    def request_count():
+        return browser.execute_script("return performance.getEntriesByName(location.origin + '/admin/api/io/status').length")
+
+    wiring(browser)[0].click()
+    before = request_count()
+    navigate_sidebar(browser, "detectors", accept=False)
+    assert browser.current_url == ADMIN + "io" and wiring(browser)[0].is_selected()
+    ready.until(lambda _: request_count() > before)
+    before = request_count()
+    ready.until(lambda _: request_count() > before)
+    assert wiring(browser)[0].is_selected()
+
+    browser.find_element("id", "io-save").click()
+    ready.until(lambda driver: "settings saved" in driver.find_element("id", "io-message").text)
+    sidebar_link(browser, "detectors").click()
+    check_page(browser, ready, "detectors")
+    assert request_count() == 0
+    assert "DigitalInputsAlarm" not in browser.page_source
+    sidebar_link(browser, "io").click()
+    check_page(browser, ready, "io")
+    ready.until(lambda driver: wiring(driver) and wiring(driver)[0].is_selected())
+    relay = "relay_output2"
+    set_relay("127.0.0.1", 8080, relay, True)
+    ready.until(lambda driver: driver.find_element("css selector", relay_state).text.startswith("Closed"))
+    assert browser.find_elements("css selector", selector)[0].text == "Active"
+    set_relay("127.0.0.1", 8080, relay, False, io=False)
+    ready.until(lambda driver: driver.find_element("css selector", relay_state).text.startswith("Open"))
+    assert browser.find_elements("css selector", selector)[0].text == "Inactive"
+
+    pulse = browser.find_elements("css selector", "#io-inputs button")[0]
+    pulse.click()
+    ready.until(lambda driver: driver.find_elements("css selector", selector)[0].text == "Active")
+    ready.until(lambda driver: driver.find_elements("css selector", selector)[0].text == "Inactive")
+    assert browser.current_url == ADMIN + "io"
+
+    wiring(browser)[1].click()
+    command = """const response = await fetch('/admin/api/io', {method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-ONVIF-Admin': 'io'},
+      body: JSON.stringify({action: 'save', revision: '1', pendingInputs: 2, pendingRelays: 1,
+        simulation: {enabled: false, automatic: false, interval: 30}, relays: [{token: 'relay_output2', inputs: []}]})});
+      arguments[0](response.status);"""
+    assert browser.execute_async_script(command) == 200
+    browser.find_element("id", "io-save").click()
+    ready.until(lambda driver: "changed since" in driver.find_element("id", "io-message").text)
+    assert wiring(browser)[1].is_selected()
+    navigate_sidebar(browser, "", accept=True)
+    check_page(browser, ready, "")
+
+
 def check_sidebar(browser, ready):
     for width, height in ((1440, 1000), (390, 844)):
         browser.set_window_size(width, height)
@@ -211,6 +273,30 @@ def check_sidebar(browser, ready):
     browser.set_window_size(1440, 1000)
 
 
+def check_restart_short_window(browser, ready):
+    browser.set_window_size(1280, 600)
+    browser.get(ADMIN)
+    check_page(browser, ready, "")
+    system = sidebar_link(browser, "system")
+    sidebar = browser.find_element("css selector", ".sidebar")
+    ActionChains(browser).scroll_from_origin(ScrollOrigin.from_element(sidebar), 0, 1000).perform()
+    ready.until(lambda driver: driver.execute_script("""
+        const [sidebar, link] = arguments;
+        const {x, y, width, height} = link.getBoundingClientRect();
+        return sidebar.scrollTop > 0 && link.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    """, sidebar, system))
+    system.click()
+    check_page(browser, ready, "system")
+    restart = browser.find_element("id", "restart")
+    ready.until(lambda _: restart.is_enabled())
+    restart.click()
+    dialog = browser.find_element("id", "restart-dialog")
+    assert dialog.get_property("open")
+    dialog.find_element("css selector", '[value="cancel"]').click()
+    assert not dialog.get_property("open")
+    browser.set_window_size(1440, 1000)
+
+
 def run(binary, screenshots):
     root = Path(__file__).resolve().parents[1]
     screenshots.mkdir(parents=True, exist_ok=True)
@@ -232,6 +318,12 @@ def run(binary, screenshots):
         channels.write_text(json.dumps(topology))
         common["recording"]["initialize_archive"] = False
         (configs / "common.config").write_text(json.dumps(common))
+        (configs / "device_io_state.json").write_text(json.dumps({
+            "Revision": 0, "PendingInputs": 2, "PendingRelays": 1, "NextToken": 3,
+            "Simulation": {"Enabled": False, "AutoGenerateEvents": False, "EventGenerationTimeout": 30},
+            "Inputs": [{"Token": f"digital_input{i}", "InitialState": False, "GenerateEvent": False} for i in range(2)],
+            "Relays": [{"Token": "relay_output2", "Monostable": False, "DelayMilliseconds": 1000, "IdleClosed": False}]
+        }))
         users = json.loads((configs / "users.config").read_text())
         users["users"].extend([
             {"login": "second-admin", "password": "second-secret", "type": "administrator", "enabled": True},
@@ -293,7 +385,9 @@ def run(binary, screenshots):
                 check_status_rendering(browser, ready)
                 check_page_activity(browser, ready)
                 check_sidebar(browser, ready)
+                check_restart_short_window(browser, ready)
                 check_ptz(browser, ready)
+                check_io(browser, ready)
                 browser.get("http://127.0.0.1:8080/admin/#network")
                 ready.until(lambda driver: driver.current_url.endswith("/admin/network"))
                 browser.get("http://127.0.0.1:8080/admin/#unknown")
@@ -323,6 +417,12 @@ def run(binary, screenshots):
                 check_page(browser, ready, "ptz")
                 sign_out()
 
+                browser.get(ADMIN + "io")
+                assert browser.current_url.endswith("/admin/login?page=io")
+                login("a", "a1")
+                check_page(browser, ready, "io")
+                sign_out()
+
                 browser.get("http://127.0.0.1:8080/admin/system")
                 system_login = "/admin/login?page=system"
                 assert browser.current_url.endswith(system_login)
@@ -335,7 +435,7 @@ def run(binary, screenshots):
                 login("a", "a1")
                 ready.until(lambda driver: driver.current_url.endswith("/admin/system"))
                 print("PASS Chromium: authentication and bookmarks, scoped status and polling, direct recording controls, "
-                      "PTZ drafts and polling, sidebar, reload, history and desktop/narrow keyboard navigation")
+                      "PTZ and I/O drafts and polling, live contacts and pulses, sidebar, reload, history and keyboard navigation")
             except BaseException:
                 log.flush(); log.seek(0); print(log.read())
                 raise

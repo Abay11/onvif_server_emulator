@@ -5,6 +5,7 @@
 #include "../onvif_services/IOnvifService.h"
 #include "../onvif_services/recording_control_service.h"
 #include "../utility/ChannelTopology.h"
+#include "../utility/DeviceIo.h"
 #include "../utility/MediaProfilesManager.h"
 #include <algorithm>
 #include <atomic>
@@ -64,9 +65,11 @@ struct DeviceEndpoint
 	std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client;
 	DeviceEndpoint(std::function<void()> reboot = {}, osrv::AUTH_SCHEME scheme = osrv::AUTH_SCHEME::NONE,
 								 bool mediaServices = false, bool replayService = false,
-								 std::function<void(DeviceTestServer&)> configureRecording = {})
+								 std::function<void(DeviceTestServer&)> configureRecording = {},
+								 std::shared_ptr<osrv::device_io::Controller> io = {})
 			: server(std::make_shared<DeviceTestServer>(path, reboot))
 	{
+		server->GetServerConfigs()->device_io = std::move(io);
 		server->GetServerConfigs()->auth_scheme_ = scheme;
 		server->GetServerConfigs()->digest_session_ = std::make_shared<utility::digest::DigestSessionImpl>();
 		server->GetServerConfigs()->digest_session_->set_users_list(server->GetServerConfigs()->system_users_);
@@ -896,6 +899,120 @@ BOOST_AUTO_TEST_CASE(audio_output_inventory_and_capabilities_agree)
 		BOOST_REQUIRE(deviceIo != entries.end());
 		BOOST_CHECK_EQUAL(deviceIo->second.get<size_t>("tds:Capabilities.tmd:Capabilities.<xmlattr>.AudioOutputs"), count);
 	}
+}
+
+BOOST_AUTO_TEST_CASE(device_io_shares_inventory_settings_and_state_across_services)
+{
+	namespace fs = std::filesystem;
+	struct ConfigCopy
+	{
+		fs::path directory = fs::temp_directory_path() /
+				("osrv-device-soap-" + boost::uuids::to_string(boost::uuids::random_generator()()));
+		ConfigCopy()
+		{
+			fs::create_directory(directory);
+			for (const auto* name : {"device.config", "event.config"})
+				fs::copy_file(fs::path("../../server_configs") / name, directory / name);
+		}
+		~ConfigCopy()
+		{
+			std::error_code ignored;
+			fs::remove_all(directory, ignored);
+		}
+	} config;
+	{
+		osrv::device_io::Controller seed(config.directory);
+		const auto running = seed.GetConfiguration();
+		seed.Save(running.revision, 2, 1, running.simulation, {});
+	}
+	auto controller = std::make_shared<osrv::device_io::Controller>(config.directory);
+	const auto initial = controller->GetConfiguration();
+	const auto token = initial.relays.front().token;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, true, false, {}, controller);
+	char nonce = 'A';
+	const auto user = [&] { return UsernameToken("u", "u1", nonce++); };
+	const auto oper = [&] { return UsernameToken("o", "o1", nonce++); };
+	const auto call = [&](bool io, std::string action, const std::string& operation,
+			const std::string& header = {}, const std::string& code = "200") {
+		const auto response = endpoint.client->request("POST", io ? "/onvif/deviceio_service" : "/onvif/device_service",
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
+				"xmlns:d='http://www.onvif.org/ver10/device/wsdl' xmlns:i='http://www.onvif.org/ver10/deviceIO/wsdl' "
+				"xmlns:t='http://www.onvif.org/ver10/schema'>" + header + "<s:Body>" + operation + "</s:Body></s:Envelope>",
+				{{"Connection", "close"}, {"Content-Type", "application/soap+xml; action=\"http://www.onvif.org/ver10/" +
+						std::string(io ? "deviceio" : "device") + "/wsdl/" + action + "\""}});
+		return RecordingBody(response, code);
+	};
+	const auto caps = call(true, "GetServiceCapabilities", "<i:GetServiceCapabilities/>");
+	const auto& attributes = caps.get_child("tmd:GetServiceCapabilitiesResponse.tmd:Capabilities.<xmlattr>");
+	BOOST_CHECK_EQUAL(attributes.get<int>("DigitalInputs"), 2);
+	BOOST_CHECK_EQUAL(attributes.get<int>("RelayOutputs"), 1);
+	BOOST_CHECK(!attributes.get<bool>("DigitalInputOptions"));
+	const auto legacy = call(false, "GetCapabilities", "<d:GetCapabilities/>");
+	const auto& device = legacy.get_child("tds:GetCapabilitiesResponse.tds:Capabilities");
+	BOOST_CHECK_EQUAL(device.get<int>("tt:Device.tt:IO.tt:InputConnectors"), 2);
+	BOOST_CHECK_EQUAL(device.get<int>("tt:Device.tt:IO.tt:RelayOutputs"), 1);
+	BOOST_CHECK_EQUAL(device.get<int>("tt:Extension.tt:DeviceIO.tt:RelayOutputs"), 1);
+
+	const auto inputs = call(true, "GetDigitalInputs", "<i:GetDigitalInputs/>", user());
+	BOOST_CHECK_EQUAL(inputs.get_child("tmd:GetDigitalInputsResponse").size(), 2);
+	const auto denied = call(true, "GetDigitalInputs", "<i:GetDigitalInputs/>", {}, "400");
+	BOOST_CHECK_EQUAL(denied.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:NotAuthorized");
+
+	const auto options = call(true, "GetRelayOutputOptions", "<i:GetRelayOutputOptions/>");
+	const auto& option = options.get_child("tmd:GetRelayOutputOptionsResponse.tmd:RelayOutputOptions");
+	BOOST_CHECK_EQUAL(option.get<std::string>("<xmlattr>.token"), token);
+	const auto settings = call(true, "SetRelayOutputSettings",
+			"<i:SetRelayOutputSettings><i:RelayOutput token='" + token + "'><t:Properties><t:Mode>Monostable</t:Mode>"
+			"<t:DelayTime>PT1.5S</t:DelayTime><t:IdleState>closed</t:IdleState>"
+			"</t:Properties></i:RelayOutput></i:SetRelayOutputSettings>", oper());
+	BOOST_CHECK(settings.get_child("tmd:SetRelayOutputSettingsResponse").empty());
+
+	const auto read = [&](bool io) {
+		const auto response = call(io, "GetRelayOutputs", "<d:GetRelayOutputs/>", user());
+		return response.get_child("tds:GetRelayOutputsResponse.tds:RelayOutputs");
+	};
+	BOOST_CHECK(read(true) == read(false));
+	const auto properties = read(false).get_child("tt:Properties");
+	auto field = properties.begin();
+	BOOST_REQUIRE_EQUAL(properties.size(), 3);
+	BOOST_CHECK_EQUAL(field++->first, "tt:Mode");
+	BOOST_CHECK_EQUAL(field++->first, "tt:DelayTime");
+	BOOST_CHECK_EQUAL(field++->first, "tt:IdleState");
+	BOOST_CHECK_EQUAL(properties.get<std::string>("tt:DelayTime"), "PT1.5S");
+	BOOST_CHECK_EQUAL(properties.get<std::string>("tt:IdleState"), "closed");
+	BOOST_CHECK(controller->GetSnapshot()->relays[0].closed);
+
+	const auto actuate = [&](const std::string& relay, const std::string& logical) {
+		return "<d:SetRelayOutputState><d:RelayOutputToken>" + relay + "</d:RelayOutputToken><d:LogicalState>" +
+				logical + "</d:LogicalState></d:SetRelayOutputState>";
+	};
+	const auto set = call(false, "SetRelayOutputState", actuate(token, "active"), oper());
+	BOOST_CHECK(set.get_child("tds:SetRelayOutputStateResponse").empty());
+	BOOST_CHECK(!controller->GetSnapshot()->relays[0].closed);
+	const auto fault = call(true, "SetRelayOutputState", actuate("missing", "inactive"), oper(), "400");
+	BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:RelayToken");
+	call(true, "WrongAction", actuate(token, "inactive"), oper(), "400");
+	call(true, "SetRelayOutputState", "<i:SetRelayOutputState/>", oper(), "400");
+	call(true, "SetRelayOutputState", actuate(token, "inactive"), user(), "400");
+	BOOST_CHECK(controller->GetSnapshot()->relays[0].active);
+	BOOST_CHECK_EQUAL(controller->GetConfiguration().revision, initial.revision + 1);
+	call(true, "SetRelayOutputState", actuate(token, "inactive"), oper());
+	BOOST_CHECK(controller->GetSnapshot()->relays[0].closed);
+
+	const auto setSettings = [&](const std::string& delay) {
+		return "<d:SetRelayOutputSettings><d:RelayOutputToken>" + token + "</d:RelayOutputToken><d:Properties>"
+				"<t:Mode>Monostable</t:Mode><t:DelayTime>" + delay + "</t:DelayTime><t:IdleState>open</t:IdleState>"
+				"</d:Properties></d:SetRelayOutputSettings>";
+	};
+	const auto invalid = call(false, "SetRelayOutputSettings", setSettings("PT121S"), oper(), "400");
+	BOOST_CHECK_EQUAL(invalid.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:ModeError");
+	BOOST_CHECK_EQUAL(controller->GetConfiguration().revision, initial.revision + 1);
+	BOOST_CHECK(controller->GetSnapshot()->relays[0].closed);
+	call(false, "SetRelayOutputSettings", setSettings("PT0.5S"), oper());
+	const auto configured = read(true).get_child("tt:Properties");
+	BOOST_CHECK_EQUAL(configured.get<std::string>("tt:DelayTime"), "PT0.5S");
+	BOOST_CHECK_EQUAL(configured.get<std::string>("tt:IdleState"), "open");
+	BOOST_CHECK(!controller->GetSnapshot()->relays[0].closed);
 }
 
 BOOST_AUTO_TEST_CASE(audio_encoder_profile_options_follow_the_attached_encoder)

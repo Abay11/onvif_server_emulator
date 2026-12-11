@@ -210,7 +210,7 @@ def crop(frame, width, left, top, size=(160, 48)):
     return b"".join(frame[3 * (y * width + left):3 * (y * width + left + w)] for y in range(top, top + h))
 
 
-def read_timestamp(pixels, size, *, red_panel=False):
+def read_timestamp(pixels, size, *, red_panel=False, alphabet="0123456789-/:APM"):
     width, height = size
     if red_panel:
         # Find the colored live OSD panel and keep the area inside its edge.
@@ -232,8 +232,10 @@ def read_timestamp(pixels, size, *, red_panel=False):
     rows = [border + foreground[i:i + width] + border for i in range(0, len(foreground), width)]
     blank = b"\xff" * ((width + 20) * 10)
     document = f"P5\n{width + 20} {height + 20}\n255\n".encode() + blank + b"".join(rows) + blank
-    result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7",
-                             "-c", "tessedit_char_whitelist=0123456789-/:APM"],
+    command = ["tesseract", "stdin", "stdout", "--psm", "7"]
+    if alphabet:
+        command += ["-c", f"tessedit_char_whitelist={alphabet}"]
+    result = subprocess.run(command,
                             input=document, capture_output=True, check=True, timeout=8)
     return "".join(result.stdout.decode().split())
 

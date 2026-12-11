@@ -1,0 +1,39 @@
+      <section id="io" aria-labelledby="io-title">
+        <div class="section-heading"><h1 id="io-title">Input / Output</h1></div>
+        <p id="io-message" class="notice" role="status" hidden></p>
+        <form id="io-settings" hidden>
+          <article class="panel">
+            <h2>Ports</h2>
+            <div class="io-counts">
+              <label>Digital Inputs <input name="pendingInputs" required type="number" min="0" step="1">
+                <small id="io-input-count"></small>
+              </label>
+              <label>Relay Outputs <input name="pendingRelays" required type="number" min="0" step="1">
+                <small id="io-relay-count"></small>
+              </label>
+            </div>
+            <p id="io-restart" hidden>Saved port counts take effect when the emulator restarts.</p>
+          </article>
+          <article class="panel">
+            <h2>Digital Inputs</h2>
+            <div id="io-inputs" class="io-ports"></div>
+            <fieldset>
+              <legend>Automatic simulation</legend>
+              <div class="io-counts">
+                <label><input name="enabled" type="checkbox"> Enabled</label>
+                <label><input name="automatic" type="checkbox"> Toggle periodically</label>
+                <label>Interval (seconds) <input name="interval" required type="number" min="1" max="2147483647" step="1"></label>
+              </div>
+              <p>Periodic simulation applies to unwired inputs.</p>
+            </fieldset>
+          </article>
+          <article class="panel">
+            <h2>Relay Outputs</h2>
+            <div id="io-relays" class="io-ports"></div>
+          </article>
+          <div class="io-counts">
+            <button type="submit" class="button" id="io-save">Save settings</button>
+            <button type="button" class="button secondary" id="io-reload">Reload saved settings</button>
+          </div>
+        </form>
+      </section>

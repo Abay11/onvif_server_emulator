@@ -14,6 +14,8 @@
 #include "pullpoint/event_generators.h"
 
 #include "../utility/EventService.h"
+#include "../utility/DateTime.hpp"
+#include "../utility/DeviceIo.h"
 
 #include "../HttpServer.h"
 #include "../utility/TlsContext.h"
@@ -183,6 +185,54 @@ Tree* FindElement(Tree& parent, const char* uri, const char* local, Namespaces& 
 	}
 	return found;
 }
+pt::ptree& StandardTopicNode(pt::ptree& parent, const Namespaces& scope, const char* local, bool root)
+{
+	constexpr auto topicNamespace = "http://www.onvif.org/ver10/topics";
+	for (auto& [name, node] : parent)
+	{
+		auto childScope = scope;
+		AddBindings(node, childScope);
+		const auto [uri, element] = ElementName(name, childScope);
+		if (element == local && (uri == topicNamespace || (!root && uri.empty())))
+			return node;
+	}
+	return parent.add_child(root ? std::string("tns1:") + local : local, {});
+}
+
+void MergeIoTopics(pt::ptree& topicSet, Namespaces scope)
+{
+	for (const auto* prefix : {"tns1", "tt", "xsd", "wstop"})
+		topicSet.put(std::string("<xmlattr>.xmlns:") + prefix, XML_NAMESPACES.at(prefix));
+	AddBindings(topicSet, scope);
+	auto& device = StandardTopicNode(topicSet, scope, "Device", true);
+	AddBindings(device, scope);
+	auto& trigger = StandardTopicNode(device, scope, "Trigger", false);
+	AddBindings(trigger, scope);
+	for (const auto& description : DeviceIoTopics())
+	{
+		EventPropertiesSerializer serializer(description.topic, description.source_properties,
+				description.data_properties, description.is_property, description.data_elements);
+		auto& node = StandardTopicNode(trigger, scope, serializer.Name().c_str(), false);
+		const auto attributes = node.get_child("<xmlattr>", Empty);
+		node = serializer.Ptree().get_child(serializer.Name());
+		for (const auto& [key, value] : attributes)
+			if (key == "xmlns" || key.starts_with("xmlns:"))
+				node.put_child("<xmlattr>." + key, value);
+	}
+}
+
+NotificationMessage IoMessage(bool relay, std::string_view token, bool active, const std::string& utc, bool initialized)
+{
+	NotificationMessage message;
+	message.topic = relay ? RelayTopic : DigitalInputTopic;
+	message.utc_time = utc;
+	message.property_operation = initialized ? "Initialized" : "Changed";
+	message.source_item_descriptions.emplace_back(relay ? "RelayToken" : "InputToken", token);
+	message.data_name = "LogicalState";
+	message.data_value = relay ? (active ? "active" : "inactive") : (active ? "true" : "false");
+	return message;
+}
+
 void SetFilterDialects(pt::ptree& response, const Namespaces& scope)
 {
 	for (auto child = response.begin(); child != response.end();)
@@ -213,6 +263,44 @@ void SetFilterDialects(pt::ptree& response, const Namespaces& scope)
 	response.insert(position, {"tev:MessageContentFilterDialect", std::move(empty_content_dialect)});
 }
 } // namespace
+
+std::vector<EventTopicDescription> DeviceIoTopics()
+{
+	return {{DigitalInputTopic, {{"InputToken", "tt:ReferenceToken"}}, {{"LogicalState", "xsd:boolean"}}, true, {}},
+			{RelayTopic, {{"RelayToken", "tt:ReferenceToken"}}, {{"LogicalState", "tt:RelayLogicalState"}}, true, {}}};
+}
+
+void ConnectDeviceIoEvents(const std::shared_ptr<device_io::Controller>& controller,
+		const std::shared_ptr<EventSource>& source)
+{
+	const auto state = controller->GetSnapshot();
+	const auto portCount = state->inputs.size() + state->relays.size();
+	source->AddPropertySnapshot([weak = std::weak_ptr(controller)] {
+		std::vector<NotificationMessage> result;
+		if (auto io = weak.lock())
+		{
+			const auto snapshot = io->GetSnapshot();
+			const auto utc = utility::datetime::system_utc_datetime();
+			for (const auto& input : snapshot->inputs)
+				result.push_back(IoMessage(false, input.token, input.active, utc, true));
+			for (const auto& relay : snapshot->relays)
+				result.push_back(IoMessage(true, relay.token, relay.active, utc, true));
+		}
+		return result;
+	}, {portCount, portCount * 1024});
+	controller->Start(source, [weak = std::weak_ptr(source)](const auto& before, const auto& after) {
+		if (auto events = weak.lock())
+		{
+			const auto utc = utility::datetime::system_utc_datetime();
+			for (std::size_t index = 0; index < after.relays.size(); ++index)
+				if (const auto& relay = after.relays[index]; relay.active != before.relays[index].active)
+					events->Post(IoMessage(true, relay.token, relay.active, utc, false));
+			for (std::size_t index = 0; index < after.inputs.size(); ++index)
+				if (const auto& input = after.inputs[index]; input.active != before.inputs[index].active)
+					events->Post(IoMessage(false, input.token, input.active, utc, false));
+		}
+	});
+}
 
 TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespaces& topic_namespaces,
 		const std::vector<std::string>& topics)
@@ -549,11 +637,14 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 			auto* properties = body ? FindElement(*body, EventsNamespace, "GetEventPropertiesResponse", scope) : nullptr;
 			if (!properties)
 				throw std::runtime_error("Invalid GetEventProperties response file: " + response_filename);
+			auto topicScope = scope;
+			auto* topics = FindElement(*properties, "http://docs.oasis-open.org/wsn/t-1", "TopicSet", topicScope);
+			if (!topics)
+				throw std::runtime_error("Missing TopicSet in GetEventProperties response file");
+			if (server_configs->device_io)
+				MergeIoTopics(*topics, topicScope);
 			if (server_configs->ptz_controller)
 			{
-				auto* topics = FindElement(*properties, "http://docs.oasis-open.org/wsn/t-1", "TopicSet", scope);
-				if (!topics)
-					throw std::runtime_error("Missing TopicSet in GetEventProperties response file");
 				for (const auto* prefix : {"tns1", "tt", "xsd", "wstop", "osrv"})
 					topics->put(std::string("<xmlattr>.xmlns:") + prefix, XML_NAMESPACES.at(prefix));
 				for (const auto& description : PtzEventTopics())
@@ -583,17 +674,8 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 			response_tree.add("tet:TopicNamespaceLocation", "http://www.onvif.org/onvif/ver10/topics/topicns.xml");
 			response_tree.add("wsnt:FixedTopicSet", "true");
 
-			{ // DI properties
-				StringPairsList_t source_props = {{"InputToken", "tt:ReferenceToken"}};
-				StringPairsList_t data_props = {{"LogicalState", "xsd:boolean"}};
-				EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("DigitalInputsAlarm.Topic"),
-																						 source_props, data_props);
-
-				response_tree.add_child("wstop:TopicSet." + serializer.Path(), serializer.Ptree());
-				// TODO: check if this attr are required and move them into serializer impl
-				// response_tree.add("wstop:TopicSet.tns1:Device.Trigger.<xmlattr>.wstop:topic", "true");
-				// response_tree.add("wstop:TopicSet.tns1:Device.<xmlattr>.wstop:topic", "true");
-			}
+			if (server_configs->device_io)
+				MergeIoTopics(response_tree.put_child("wstop:TopicSet", {}), XML_NAMESPACES);
 
 			for (const auto& description : additional_event_topics)
 			{
@@ -610,7 +692,8 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 				EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("MotionAlarm.Topic"), source_props,
 																						 data_props);
 
-				response_tree.add_child("wstop:TopicSet." + serializer.Path(), serializer.Ptree());
+				response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
+						serializer.Ptree().get_child(serializer.Name()));
 			}
 
 			{
@@ -643,7 +726,8 @@ struct GetEventPropertiesHandler : public utility::http::RequestHandlerBase
 				EventPropertiesSerializer serializer(EVENT_CONFIGS_TREE.get<std::string>("AudioDetection.Topic"), source_props,
 																						 data_props);
 
-				response_tree.add_child("wstop:TopicSet." + serializer.Path(), serializer.Ptree());
+				response_tree.put_child("wstop:TopicSet." + serializer.Path() + "." + serializer.Name(),
+						serializer.Ptree().get_child(serializer.Name()));
 			}
 
 			response_tree.add("tet:MessageContentSchemaLocation", "http://www.onvif.org/onvif/ver10/schema/onvif.xsd");
@@ -783,15 +867,14 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	notifications_manager =
 			std::make_unique<osrv::event::NotificationsManager>(logger, XML_NAMESPACES, source);
 
-	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection"})
+	for (const auto* id : {"MotionAlarm", "CellMotion", "AudioDetection"})
 		server_configs->detectors->Register(id, EVENT_CONFIGS_TREE.get<std::string>(std::string(id) + ".Topic"), true);
-	// add event generators
-	auto di_event_generator = std::shared_ptr<osrv::event::DInputEventGenerator>(new event::DInputEventGenerator(
-			EVENT_CONFIGS_TREE.get<int>("DigitalInputsAlarm.EventGenerationTimeout", 30),
-			EVENT_CONFIGS_TREE.get<std::string>("DigitalInputsAlarm.Topic"), notifications_manager->GetIoContext(), *log_));
-	di_event_generator->SetDigitalInputsList(server_configs->digital_inputs_);
-	supported_topics.push_back(di_event_generator->Topic());
-	notifications_manager->AddGenerator(di_event_generator);
+	if (server_configs->device_io)
+	{
+		for (const auto& topic : DeviceIoTopics())
+			supported_topics.push_back(topic.topic);
+		ConnectDeviceIoEvents(server_configs->device_io, source);
+	}
 
 	const pt::ptree empty;
 	std::vector<std::string> videoSources;
@@ -860,7 +943,7 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	std::ranges::sort(supported_topics);
 	supported_topics.erase(std::unique(supported_topics.begin(), supported_topics.end()), supported_topics.end());
 
-	for (const auto* id : {"DigitalInputsAlarm", "MotionAlarm", "CellMotion", "AudioDetection",
+	for (const auto* id : {"MotionAlarm", "CellMotion", "AudioDetection",
 		"tt:MotionRegionDetector", "tt:LineDetector", "tt:LineCounting", "tt:FieldDetector",
 		"tt:LicensePlateRecognition", "tt:FaceRecognition"})
 	{
@@ -869,18 +952,17 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 		source->ConfigureDetector(id, EVENT_CONFIGS_TREE.get<int>(section + ".EventGenerationTimeout", 30),
 			EVENT_CONFIGS_TREE.get<bool>(section + ".AutoGenerateEvents", true),
 			EVENT_CONFIGS_TREE.get<bool>(section + ".Enabled", true));
-		if (std::string_view(id) != "DigitalInputsAlarm")
-			for (const auto& video : videoSources)
-			{
-				const auto path = "ChannelDetectors." + video + "." + section;
-				const auto local = EVENT_CONFIGS_TREE.get_child_optional(path);
-				if (!local || !source->HasDetector(id, video))
-					continue;
-				source->ConfigureDetector(id,
-						local->get<int>("EventGenerationTimeout", EVENT_CONFIGS_TREE.get<int>(section + ".EventGenerationTimeout", 30)),
-						local->get<bool>("AutoGenerateEvents", EVENT_CONFIGS_TREE.get<bool>(section + ".AutoGenerateEvents", true)),
-						local->get<bool>("Enabled", EVENT_CONFIGS_TREE.get<bool>(section + ".Enabled", true)), video);
-			}
+		for (const auto& video : videoSources)
+		{
+			const auto path = "ChannelDetectors." + video + "." + section;
+			const auto local = EVENT_CONFIGS_TREE.get_child_optional(path);
+			if (!local || !source->HasDetector(id, video))
+				continue;
+			source->ConfigureDetector(id,
+					local->get<int>("EventGenerationTimeout", EVENT_CONFIGS_TREE.get<int>(section + ".EventGenerationTimeout", 30)),
+					local->get<bool>("AutoGenerateEvents", EVENT_CONFIGS_TREE.get<bool>(section + ".AutoGenerateEvents", true)),
+					local->get<bool>("Enabled", EVENT_CONFIGS_TREE.get<bool>(section + ".Enabled", true)), video);
+		}
 	}
 
 	notifications_manager->Run();

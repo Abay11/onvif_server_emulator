@@ -517,7 +517,7 @@ static std::string metadata_branch(int index)
 		"caps=application/x-onvif-metadata ! rtponvifmetadatapay name=pay" + std::to_string(index) + " pt=107 mtu=1200 ";
 }
 
-static bool ValidateFileVideoSource(const std::string& path)
+bool ValidateFileVideoSource(const std::string& path)
 {
 	if (path.empty())
 		return false;
@@ -695,7 +695,7 @@ void Server::ConfigureProfile(const std::string& path, const std::string& encode
 }
 
 void Server::ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
-		std::optional<utility::media::ForwardAudio> audio, std::shared_ptr<const metadata::Settings> settings,
+		const VideoFileInput* input, std::optional<utility::media::ForwardAudio> audio, std::shared_ptr<const metadata::Settings> settings,
 		std::optional<AudioBackchannelSettings> backchannel, bool validateOnly, OsdContext osd)
 {
 	std::string pipeline = "( ";
@@ -704,12 +704,13 @@ void Server::ConfigureChannelProfile(const std::string& path, const boost::prope
 	if (video)
 	{
 		const auto settings = utility::media::ReadJpegSettings(*video);
-		const auto source = FileVideoSource(server_configs_->rtsp_streaming_file_, settings.frameRate, file_sequence_);
+		const auto& filePath = input ? input->path : server_configs_->rtsp_streaming_file_;
+		const auto source = FileVideoSource(filePath, settings.frameRate, input ? input->numbered : file_sequence_);
 		producer = std::format("{} ! videoconvert ! videoscale ! videorate ! "
 				"video/x-raw,format=I420,width={},height={},framerate={}/1{} ! "
 				"jpegenc quality={} ! image/jpeg,sof-marker=0", source, settings.width, settings.height,
 				settings.frameRate, OsdPipeline, utility::media::JpegQuality(settings.quality));
-		if (server_configs_->rtsp_streaming_file_.empty())
+		if (filePath.empty())
 			pipeline += "appsrc name=shared_video format=time is-live=true block=false max-buffers=8 max-bytes=0";
 		else
 		{

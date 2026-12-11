@@ -11,7 +11,6 @@
 #include "utility/HttpDigestHelper.h"
 
 #include "onvif_services/discovery_service.h"
-#include "onvif_services/physical_components/IDigitalInput.h"
 
 #include <boost/asio/io_context.hpp>
 
@@ -26,6 +25,7 @@ namespace osrv
 namespace event { class EventSource; }
 namespace ptz { class Controller; }
 namespace osd { class Catalog; }
+namespace device_io { class Controller; }
 namespace rtsp { class ReceiverConnections; }
 enum class AUTH_SCHEME
 {
@@ -41,6 +41,7 @@ struct ServerConfigs
 	std::weak_ptr<event::EventSource> event_source;
 	std::shared_ptr<ptz::Controller> ptz_controller;
 	std::shared_ptr<osd::Catalog> osd;
+	std::shared_ptr<device_io::Controller> device_io;
 	std::shared_ptr<RecordingArchive> archive;
 	std::shared_ptr<const RecordingArchive::Tree> recording_capabilities;
 	bool receiver_enabled = false;
@@ -90,8 +91,6 @@ struct ServerConfigs
 	AUTH_SCHEME auth_scheme_{};
 	std::shared_ptr<utility::digest::IDigestSession> digest_session_;
 
-	DigitalInputsList digital_inputs_;
-
 	std::shared_ptr<boost::asio::io_context> io_context_;
 
 	// milliseconds
@@ -136,5 +135,4 @@ private:
 
 std::shared_ptr<ServerConfigs> read_server_configs(const std::string& /*config_path*/);
 
-DigitalInputsList read_digital_inputs(const boost::property_tree::ptree& /*config_node*/);
 } // namespace osrv

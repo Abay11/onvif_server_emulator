@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../Logger.h"
-#include "../onvif_services/physical_components/IDigitalInput.h"
 #include "../../onvif/Notification.h"
 
 #include <functional>
@@ -199,26 +198,6 @@ namespace osrv
 			std::shared_ptr<utility::AnalyticsRules> detector_;
 		};
 
-		class DInputEventGenerator : public IEventGenerator
-		{
-		public:
-			DInputEventGenerator(int /*interval*/, const std::string& /*topic*/,
-				boost::asio::io_context& /*io_context*/, const ILogger& /*logger_*/);
-
-			// If the member DigitalInputsList is not initialized, events will not be generated
-			void SetDigitalInputsList(const DigitalInputsList& /*di_list*/);
-
-			// Inherited via IEventGenerator
-			std::deque<NotificationMessage> GenerateSynchronizationEvent() const override;
-
-		protected:
-			void generate_event() override;
-
-		private:
-			bool state = false;
-			const DigitalInputsList* di_list_ = nullptr;
-		};
-		
 		class MotionAlarmEventGenerator : public IEventGenerator
 		{
 		public:

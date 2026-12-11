@@ -84,16 +84,21 @@ std::string Channels(const Manager& manager)
 	});
 }
 
+std::string PortJson(const osd::PortBinding& port)
+{
+	return std::format(R"({{"kind":{},"token":{}}})", Quote(osd::PortKindName(port.kind)), Quote(port.token));
+}
+
 std::string Options(const osd::Catalog& catalog)
 {
 	return std::format(
 			R"({{"positions":{},"coordinates":[{},{}],"textTypes":{},"dateFormats":{},"timeFormats":{},)"
-			R"("fontSizes":[{},{}],"families":[{}],"rgb":[{},{}],"transparency":[0,{}],"fields":{},"images":{},)"
+			R"("fontSizes":[{},{}],"families":[{}],"rgb":[{},{}],"transparency":[0,{}],"fields":{},"ports":{},"images":{},)"
 			R"("limits":{{"total":{},"text":{},"image":{}}}}})",
 			Array(osd::Positions, Quote), osd::MinPosition, osd::MaxPosition, Array(osd::TextTypes, Quote),
 			Array(osd::DateFormats, Quote), Array(osd::TimeFormats, Quote), osd::MinFontSize, osd::MaxFontSize,
 			Quote(osd::FontFamily), osd::MinRgb, osd::MaxRgb, osd::MaxTransparency, Array(osd::Fields, Quote),
-			Array(catalog.Assets() | std::views::keys, Quote), osd::MaxTotal, osd::MaxText, catalog.ImageLimit());
+			Array(catalog.Ports(), PortJson), Array(catalog.Assets() | std::views::keys, Quote), osd::MaxTotal, osd::MaxText, catalog.ImageLimit());
 }
 
 std::string ColorJson(const osd::Color& color)
@@ -109,10 +114,10 @@ std::string OverlayJson(const osd::Overlay& overlay)
 	if (!overlay.image.empty())
 		return item + R"(,"image":)" + Quote(overlay.image) + '}';
 	return item + std::format(R"(,"textType":{},"text":{},"dateFormat":{},"timeFormat":{},"fontSize":{},"foreground":{},)"
-														R"("background":{},"family":{},"fields":{}}})",
+														R"("background":{},"family":{},"fields":{},"ports":{}}})",
 														Quote(overlay.textType), Quote(overlay.text), Quote(overlay.dateFormat),
 														Quote(overlay.timeFormat), overlay.fontSize, ColorJson(overlay.foreground),
-														ColorJson(overlay.background), Quote(overlay.family), Array(overlay.fields, Quote));
+														ColorJson(overlay.background), Quote(overlay.family), Array(overlay.fields, Quote), Array(overlay.ports, PortJson));
 }
 
 std::string Usage(const osd::Catalog::List& overlays)
@@ -187,7 +192,7 @@ osd::Overlay ReadOverlay(const Tree& tree, const std::string& source)
 		return overlay;
 	}
 	CheckKeys(tree, {"position", "x", "y", "textType", "fontSize", "family", "foreground", "background", "dateFormat",
-									 "timeFormat", "text", "fields"});
+									 "timeFormat", "text", "fields", "ports"});
 	overlay.textType = Field(tree, "textType");
 	overlay.fontSize = Field<int>(tree, "fontSize");
 	overlay.family = Field(tree, "family");
@@ -209,8 +214,20 @@ osd::Overlay ReadOverlay(const Tree& tree, const std::string& source)
 				throw std::invalid_argument("Expected an ordered array of OSD fields");
 			overlay.fields.push_back(field.data());
 		}
+		if (const auto ports = tree.get_child_optional("ports"))
+		{
+			if (!ports->data().empty())
+				throw std::invalid_argument("Expected an ordered array of device I/O ports");
+			for (const auto& [key, port] : *ports)
+			{
+				if (!key.empty())
+					throw std::invalid_argument("Expected an ordered array of device I/O ports");
+				CheckKeys(port, {"kind", "token"});
+				overlay.ports.push_back({osd::ParsePortKind(Field(port, "kind")), Field(port, "token")});
+			}
+		}
 	}
-	else if (tree.count("text") || tree.count("fields"))
+	else if (tree.count("text") || tree.count("fields") || tree.count("ports"))
 		throw std::invalid_argument("Literal text and dynamic fields require a Plain OSD");
 	return overlay;
 }
@@ -246,11 +263,12 @@ std::string ChangeOsd(const Manager& manager, osd::Catalog& catalog, const Tree&
 			CheckKeys(command, {"action", "source", "revision", "overlay"});
 		else
 			CheckKeys(command, {"action", "source", "revision", "token", "overlay"});
-		auto overlay = ReadOverlay(command.get_child("overlay"), source);
+		const auto& draft = command.get_child("overlay");
+		auto overlay = ReadOverlay(draft, source);
 		if (action == "create")
 			return R"({"token":)" + Quote(catalog.Create(std::move(overlay), revision)) + '}';
 		overlay.token = Field(command, "token");
-		catalog.Set(std::move(overlay), false, false, revision);
+		catalog.Set(std::move(overlay), false, false, revision, !draft.count("ports"));
 	}
 	else
 		throw std::invalid_argument("Expected create, update or delete");

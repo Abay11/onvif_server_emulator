@@ -456,6 +456,21 @@
         });
         nameInput.querySelector("input").required = true;
         section.append(title, nameInput);
+        const video = node("fieldset"); video.append(node("legend", "Video input"));
+        const videoSource = channel.videoSource;
+        const videoMode = videoSource.input?.mode || "inherit";
+        video.append(choiceControl("Source", videoMode,
+          [["inherit", "Use device setting"], ["synthetic", "Synthetic"], ["file", "JPEG file or sequence"]], (value) => {
+            if (value === "inherit") delete videoSource.input;
+            else videoSource.input = value === "file" ? {mode: value, path: ""} : {mode: value};
+            changed(); render();
+          }));
+        if (videoMode === "file") {
+          const field = input(videoSource.input, "path", videoSource.input.path, false, changed);
+          const path = field.querySelector("input"); path.required = true; path.pattern = "/.+";
+          video.append(field);
+        }
+        section.append(video);
         const catalog = channel.media;
         const audio = node("fieldset"); audio.append(node("legend", "Audio Output"));
         const routing = channel.audioOutput;

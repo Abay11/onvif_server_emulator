@@ -47,6 +47,7 @@ a {
   color: #d6e0ed;
   position: fixed;
   inset: 0 auto 0 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   padding: 30px 20px;
@@ -1003,3 +1004,55 @@ dialog p {
 .osd-list li > span, .osd-fields li > span { flex: 1 1 10rem; overflow-wrap: anywhere; }
 .osd-field-actions select { flex: 1 1 10rem; }
 #osd-saved-version pre { overflow: auto; }
+
+.io-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 1rem;
+}
+.io-counts label { display: grid; gap: .3rem; }
+.io-counts label:has(input[type="checkbox"]) { display: flex; align-items: center; }
+.io-ports { display: grid; gap: .7rem; margin-block: .8rem 1rem; }
+.io-port {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) 2.5rem minmax(7rem, 1fr) auto;
+  align-items: center;
+  gap: .6rem;
+}
+.io-port strong { overflow-wrap: anywhere; }
+.io-links { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .6rem 1rem; }
+.io-links label { display: inline-flex; align-items: center; gap: .3rem; }
+.io-relay-settings { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .6rem 1rem; }
+.io-relay-settings label:not([hidden]) { display: grid; align-content: start; gap: .3rem; }
+.io-relay-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.io-led { width: .9rem; height: .9rem; border-radius: 50%; background: #64748b; border: 1px solid currentColor; }
+.io-led.lit { background: #22c55e; box-shadow: 0 0 .4rem #22c55e; }
+.io-contact { position: relative; width: 2rem; height: 1.25rem; }
+.io-contact::before, .io-contact::after {
+  content: "";
+  position: absolute;
+  top: .65rem;
+  width: .32rem;
+  height: .32rem;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+.io-contact::before { left: 0; }
+.io-contact::after { right: 0; }
+.io-contact span {
+  position: absolute;
+  width: 1.4rem;
+  top: .83rem;
+  left: .3rem;
+  border-top: 2px solid currentColor;
+  transform-origin: left center;
+  transform: rotate(-26deg);
+}
+.io-contact.closed span { transform: none; }
+.io-unavailable .io-state { opacity: .6; }
+@media (max-width: 600px) {
+  .io-port { grid-template-columns: minmax(6rem, 1fr) 2rem minmax(5rem, 1fr); }
+  .io-port .button { grid-column: 1 / -1; justify-self: start; }
+  .io-relay-actions { grid-column: 1 / -1; }
+}

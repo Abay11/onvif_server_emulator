@@ -15,7 +15,6 @@
 #include "../onvif_services/imaging_service.h"
 #include "../onvif_services/media2_service.h"
 #include "../onvif_services/media_service.h"
-#include "../onvif_services/physical_components/IDigitalInput.h"
 #include "../onvif_services/ptz_service.h"
 #include "../onvif_services/recording_control_service.h"
 #include "../onvif_services/recording_search_service.h"
@@ -26,11 +25,13 @@
 #include "utility/FieldDetector.h"
 #include "utility/LineDetector.h"
 #include "utility/MediaProfilesManager.h"
+#include "utility/DeviceIo.h"
 #include "utility/XmlParser.h"
 
 #include "MediaFormats.h"
 #include "utility/MetadataConfiguration.h"
 #include "utility/MediaProfilesManager.h"
+#include "utility/DeviceIo.h"
 
 #include "HttpServer.h"
 
@@ -61,6 +62,7 @@ Server::~Server()
 	if (http_server_) http_server_->stop();
 	if (server_configs_ && server_configs_->ptz_controller) server_configs_->ptz_controller->Shutdown();
 	discovery::stop();
+	if (server_configs_ && server_configs_->device_io) server_configs_->device_io->Shutdown();
 	event::stop_service();
 
 	io_context_work_.reset();
@@ -102,6 +104,7 @@ void Server::init(std::function<void()> reboot)
 
 	auto configs_dir = configs_path_ + "/";
 	server_configs_ = read_server_configs(configs_dir + COMMON_CONFIGS_NAME);
+	server_configs_->device_io = std::make_shared<device_io::Controller>(configs_dir);
 	if (server_configs_->https_enabled_)
 	{
 		https_server_ = std::make_shared<HttpServer>();
@@ -131,7 +134,7 @@ void Server::init(std::function<void()> reboot)
 	MediaProfilesManager()->InitializeProfileCapacity(
 			media2_config->get<int>("GetServiceCapabilities2.ProfileCapabilities.MaximumNumberOfProfiles"));
 	profiles_config_ = MediaProfilesManager()->SharedConfigs();
-	server_configs_->osd = std::make_shared<osd::Catalog>(configs_dir, server_configs_->HttpAddress());
+	server_configs_->osd = std::make_shared<osd::Catalog>(configs_dir, server_configs_->HttpAddress(), server_configs_->device_io);
 	http_server_->resource["^/onvif/osd-images/([A-Za-z0-9_-]+)$"]["GET"] =
 			[catalog = server_configs_->osd](auto response, auto request) {
 				const auto image = catalog->Assets().find(request->path_match[1].str());
@@ -290,8 +293,15 @@ void Server::init(std::function<void()> reboot)
 				channel.template get<std::string>("audioOutput.directory", ""), channel.template get<std::string>("audioOutput.format", ""),
 				level};
 	};
+	std::map<std::string, rtsp::VideoFileInput, std::less<>> videoInputs;
 	for (const auto& [_, channel] : channels)
 	{
+		if (const auto input = channel.get_child_optional("videoSource.input"))
+		{
+			const auto path = input->get<std::string>("mode") == "file" ? input->get<std::string>("path") : "";
+			videoInputs.emplace(channel.get<std::string>("token"),
+					rtsp::VideoFileInput{path, rtsp::ValidateFileVideoSource(path)});
+		}
 		const auto settings = outputSettings(channel, 100);
 		if (settings.mode != "disabled")
 			rtsp::AudioBackchannels::ValidatePlugins(settings);
@@ -303,7 +313,8 @@ void Server::init(std::function<void()> reboot)
 	Metadata()->Bind({},
 			[this](const auto& path) { rtspServer_->SynchronizeProfile(path); },
 			[this](const auto& paths) { rtspServer_->RetainProfiles(paths); },
-			[this, outputSettings](const auto& path, const auto* video, auto audio, auto settings, const auto& profile, bool validateOnly) {
+			[this, outputSettings, videoInputs = std::move(videoInputs)](const auto& path, const auto* video, auto audio,
+					auto settings, const auto& profile, bool validateOnly) {
 				std::optional<rtsp::AudioBackchannelSettings> receive;
 				const auto output = profile.template get<std::string>("AudioOutput", "");
 				const auto decoder = profile.template get<std::string>("AudioDecoder", "");
@@ -319,8 +330,10 @@ void Server::init(std::function<void()> reboot)
 				}
 				auto context = video ? rtsp::ProfileOsdContext(*MediaProfilesManager(),
 						profile.template get<std::string>("token")) : rtsp::OsdContext{};
-				rtspServer_->ConfigureChannelProfile(path, video, std::move(audio), std::move(settings),
-						std::move(receive), validateOnly, std::move(context));
+				const auto owner = MediaProfilesManager()->Topology()->Owner("VideoSource", context.source);
+				const auto input = videoInputs.find(owner);
+				rtspServer_->ConfigureChannelProfile(path, video, input == videoInputs.end() ? nullptr : &input->second,
+						std::move(audio), std::move(settings), std::move(receive), validateOnly, std::move(context));
 			});
 	Metadata()->Refresh(true);
 	Metadata()->Refresh();
@@ -521,29 +534,6 @@ std::shared_ptr<ServerConfigs> read_server_configs(const std::string& config_pat
 	}
 
 	return read_configs;
-}
-
-DigitalInputsList read_digital_inputs(const boost::property_tree::ptree& configs_node)
-{
-	std::vector<std::shared_ptr<IDigitalInput>> result;
-	for (const auto& t : configs_node)
-	{
-		auto di = std::make_shared<SimpleDigitalInputImpl>(
-				SimpleDigitalInputImpl(t.second.get<std::string>("Token"), t.second.get<bool>("InitialState")));
-
-		if (t.second.get<bool>("GenerateEvent"))
-		{
-			di->Enable();
-		}
-		else
-		{
-			di->Disable();
-		}
-
-		result.push_back(di);
-	}
-
-	return result;
 }
 
 bool ServerConfigs::AdvertiseHttps() const

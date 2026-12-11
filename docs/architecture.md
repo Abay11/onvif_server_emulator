@@ -53,6 +53,7 @@ an official conformance claim; see the
 | `onvif_services/` | SOAP services, operation handlers, discovery, and events |
 | `onvif/` | Base ONVIF request handler, recording/search models, notification serialization and scene snapshots |
 | `web/` | Embedded administration page, settings/status, detector/rule editing, journal and application restart |
+| `utility/DeviceIo.*` | Device-wide input and relay inventory, virtual contacts, simulation and persistence |
 | `utility/DetectorControls.*` | Runtime detector/type/rule notification gates shared by all consumers |
 | `utility/SystemJournal.*` | Bounded internal operational history, cursors, filtering and detector summaries |
 | `utility/ApplicationReboot.*` | Shared response completion and pending restart guard for SOAP and WebUI |
@@ -205,8 +206,8 @@ see [Application Reboot](SYSTEM_REBOOT.md).
 - `channels.config`: active channel topology at startup and saved media catalogs.
   See [NVR channel topology](NVR_CHANNELS.md).
 - `users.config`: plaintext accounts, roles, and enabled flags shared by both authentication mechanisms.
-- `device.config`: device description, service list and XAddrs, and emulated digital
-  inputs. `Enabled` in `GetServices` controls service advertisement;
+- `device.config`: device description, service list and XAddrs, and seeds for
+  Digital Inputs and Relay Outputs. `Enabled` in `GetServices` controls service advertisement;
   Recording Control and Receiver also use it to control route registration.
 - The media manager projects active channel catalogs into the shared
   `ProfilesConfig()` tree. Metadata factories receive immutable settings and

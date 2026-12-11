@@ -3,6 +3,7 @@
 #include "receiver_service.h"
 #include "ptz_service.h"
 #include "../utility/ChannelTopology.h"
+#include "../utility/DeviceIo.h"
 #include "../utility/MediaProfilesManager.h"
 #include "analytics_service.h"
 #include "deviceio_service.h"
@@ -31,7 +32,6 @@
 const std::string GetCapabilities = "GetCapabilities";
 const std::string GetDeviceInformation = "GetDeviceInformation";
 const std::string GetNetworkInterfaces = "GetNetworkInterfaces";
-const std::string GetRelayOutputs = "GetRelayOutputs";
 const std::string GetServices = "GetServices";
 const std::string GetScopes = "GetScopes";
 const std::string GetSystemDateAndTime = "GetSystemDateAndTime";
@@ -108,6 +108,12 @@ struct GetCapabilitiesHandler : public OnvifRequestBase
 		};
 
 		auto capabilities_config = service_configs_->get_child("GetCapabilities");
+		const auto state = srv_cfgs_.device_io ? srv_cfgs_.device_io->GetSnapshot() : nullptr;
+		const auto inputs = state ? state->inputs.size() : 0;
+		const auto relays = state ? state->relays.size() : 0;
+		capabilities_config.put("Extension.DeviceIO.RelayOutputs", relays);
+		if (!capabilities_config.get_child_optional("Device.IO"))
+			capabilities_config.put_child("Device.IO", {});
 		if (auto analyticsCapabilities = capabilities_config.get_child_optional("Analytics"))
 			analyticsCapabilities->put("AnalyticsModuleSupport", analytics::ModuleSupport);
 		capabilities_config.put("Extension.DeviceIO.AudioOutputs", manager_.AudioOutputs().size());
@@ -158,15 +164,11 @@ struct GetCapabilitiesHandler : public OnvifRequestBase
 		pt::ptree capabilities_node;
 		utility::soap::jsonNodeToXml(capabilities_config, capabilities_node, "tt", XAddrProcessor(srv_addr_));
 
-		// here cound of DI is overrided dynamically depending on the actually count of DI in the config file
-		const auto inputs = std::to_string(srv_cfgs_.digital_inputs_.size());
-		if (auto io = capabilities_node.get_child_optional("tt:Device.tt:IO"))
-		{
-			io->erase("tt:InputConnectors");
-			io->push_front({"tt:InputConnectors", pt::ptree(inputs)});
-		}
-		else
-			capabilities_node.put("tt:Device.tt:IO.tt:InputConnectors", inputs);
+		auto& io = capabilities_node.get_child("tt:Device").get_child("tt:IO");
+		io.erase("tt:InputConnectors");
+		io.erase("tt:RelayOutputs");
+		io.push_front({"tt:RelayOutputs", pt::ptree(std::to_string(relays))});
+		io.push_front({"tt:InputConnectors", pt::ptree(std::to_string(inputs))});
 
 		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
 		envelope_tree.add_child("s:Body.tds:GetCapabilitiesResponse.tds:Capabilities", capabilities_node);
@@ -248,30 +250,6 @@ struct GetNetworkInterfacesHandler : public OnvifRequestBase
 		utility::soap::jsonNodeToXml(network_interfaces_config, network_interfaces_node, "", NsProcessor());
 
 		envelope_tree.add_child("s:Body.tds:GetNetworkInterfacesResponse", network_interfaces_node);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
-	}
-};
-
-struct GetRelayOutputsHandler : public OnvifRequestBase
-{
-	GetRelayOutputsHandler(const std::map<std::string, std::string>& xs, const std::shared_ptr<pt::ptree>& configs)
-			: OnvifRequestBase(GetRelayOutputs, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs)
-	{
-	}
-
-	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
-	{
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-
-		// TODO: here is just stub response
-		envelope_tree.add("s:Body.tds:GetRelayOutputsResponse", "");
 
 		pt::ptree root_tree;
 		root_tree.put_child("s:Envelope", envelope_tree);
@@ -631,7 +609,8 @@ DeviceService::DeviceService(const std::string& service_uri, const std::string& 
 	requestHandlers_.push_back(
 			std::make_shared<GetNetworkProtocolsHandler>(xml_namespaces_, configs_ptree_, srv->GetServerConfigs()));
 	requestHandlers_.push_back(std::make_shared<GetNetworkInterfacesHandler>(xml_namespaces_, configs_ptree_));
-	requestHandlers_.push_back(std::make_shared<GetRelayOutputsHandler>(xml_namespaces_, configs_ptree_));
+	for (const auto* operation : {"GetRelayOutputs", "SetRelayOutputSettings", "SetRelayOutputState"})
+		requestHandlers_.push_back(MakeDeviceIoHandler(xml_namespaces_, configs_ptree_, srv, operation, false));
 	requestHandlers_.push_back(
 			std::make_shared<GetServicesHandler>(xml_namespaces_, configs_ptree_, srv));
 	requestHandlers_.push_back(std::make_shared<GetScopesHandler>(xml_namespaces_, configs_ptree_));

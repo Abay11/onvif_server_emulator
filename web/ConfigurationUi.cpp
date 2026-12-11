@@ -315,6 +315,24 @@ std::string ConfigurationUi::Change(const Tree& command)
 			issues.push_back({"", std::move(error)});
 			throw utility::ConfigValidationError(std::move(issues));
 		}
+		for (std::size_t index = 0; const auto& [_, channel] : topology.Channels())
+		{
+			if (const auto path = channel.get_optional<std::string>("videoSource.input.path"))
+				try
+				{
+					rtsp::ValidateFileVideoSource(*path);
+				}
+				catch (const std::invalid_argument& failure)
+				{
+					Tree error, issues;
+					error.put("file", file);
+					error.put("path", "/channels/" + std::to_string(index) + "/videoSource/input/path");
+					error.put("message", failure.what());
+					issues.push_back({"", std::move(error)});
+					throw utility::ConfigValidationError(std::move(issues));
+				}
+			++index;
+		}
 		const auto& media = topology.Media();
 		auto nodes = Parse(ReadDocument(server_, "ptz.config")).get_child("Nodes");
 		ptz::NormalizeNodes(nodes, media, true);

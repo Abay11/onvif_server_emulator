@@ -176,8 +176,7 @@
   }
   function simpleDetectors() {
     if (!data.channel_sources?.length) return data.simple;
-    return [...data.simple.filter((item) => item.id === "DigitalInputsAlarm"),
-      ...data.scoped_simple.filter((item) => item.source === selectedSource)];
+    return data.scoped_simple.filter((item) => item.source === selectedSource);
   }
   function catalog() {
     const target = el("detector-catalog");

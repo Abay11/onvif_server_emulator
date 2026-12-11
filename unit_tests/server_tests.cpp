@@ -4,7 +4,6 @@
 #include <boost/test/unit_test.hpp>
 
 #include "../Server.h"
-#include "../onvif_services/physical_components/IDigitalInput.h"
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -52,40 +51,6 @@ BOOST_AUTO_TEST_CASE(read_server_configs_func)
 	BOOST_TEST(user.login == "u");
 	BOOST_TEST(user.password == "u1");
 	BOOST_TEST(true == (user.type == USER_TYPE::USER));
-}
-
-BOOST_AUTO_TEST_CASE(read_digital_inputs_func)
-{
-	const std::string config_example =
-			R"(
-			{
-				"DigitalInputs":
-				[
-					{
-						"Token": "digital_input0",
-						"GenerateEvent": true,
-						"InitialState":true
-					},
-					{
-						"Token": "digital_input1",
-						"GenerateEvent": false,
-						"InitialState":false
-					}
-				]
-			}
-		)";
-	std::stringstream ss(config_example);
-	pt::ptree configs_node;
-	pt::json_parser::read_json(ss, configs_node);
-
-	auto result = osrv::read_digital_inputs(configs_node.get_child("DigitalInputs"));
-	BOOST_TEST(2 == result.size());
-	auto di0 = result[0];
-	BOOST_TEST("digital_input0" == di0->GetToken());
-	BOOST_TEST(true == di0->IsEnabled());
-	auto di1 = result[1];
-	BOOST_TEST("digital_input1" == di1->GetToken());
-	BOOST_TEST(false == di1->IsEnabled());
 }
 
 BOOST_AUTO_TEST_CASE(advertised_endpoints_are_independent_of_bind_addresses)

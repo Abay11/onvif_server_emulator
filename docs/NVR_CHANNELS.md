@@ -88,8 +88,22 @@ share one on-demand JPEG encoder across profile mounts. Each mount handles its
 own audio and metadata tracks. On an OSD change, the RTSP worker prepares
 compatible producers and switches the existing subscriptions while carrying
 forward their video timestamps. Producers stop after their last subscriber leaves.
-File input through `fileStreaming` uses an independent JPEG decoder and encoder
-per active profile and refreshes the compositor from the committed catalog.
+A file-backed profile uses an independent JPEG decoder and encoder and
+refreshes the compositor from the committed catalog.
+
+### Channel video input
+
+In **NVR Channels**, choose the **Video input** for each channel and save the
+topology. Restart to activate the selection. **Use device setting** inherits
+`fileStreaming` from `common.config`. **Synthetic** selects test video.
+**JPEG file or sequence** takes an absolute path visible to the emulator,
+including the container filesystem when using Docker.
+
+The corresponding optional `videoSource.input` settings in `channels.config`
+are `{"mode":"synthetic"}` and `{"mode":"file","path":"/media/camera/frame%04d.jpg"}`.
+Omit `input` to inherit the device setting. A numbered sequence starts at index
+zero. Profile streams use the input selected by their video source's owner
+channel. The manual aliases use the device setting.
 See [video and file input](../BUILD.md#video-and-file-input) for sequence syntax.
 
 ### Upgrade saved video configuration

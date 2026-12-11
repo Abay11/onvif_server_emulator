@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+namespace osrv::device_io { class Controller; struct Snapshot; }
+
 namespace osrv::osd
 {
 inline constexpr int MaxTotal = 8, MaxText = 6, MaxImage = 2;
@@ -36,6 +38,18 @@ struct Color
 	auto operator<=>(const Color&) const = default;
 };
 
+enum class PortKind { DigitalInput, RelayOutput };
+
+std::string_view PortKindName(PortKind kind);
+PortKind ParsePortKind(std::string_view name);
+
+struct PortBinding
+{
+	PortKind kind;
+	std::string token;
+	auto operator<=>(const PortBinding&) const = default;
+};
+
 struct Overlay
 {
 	std::string token;
@@ -51,6 +65,7 @@ struct Overlay
 	Color background{0, 0, 0, 96};
 	std::string family{FontFamily};
 	std::vector<std::string> fields;
+	std::vector<PortBinding> ports;
 	auto operator<=>(const Overlay&) const = default;
 };
 
@@ -92,7 +107,10 @@ public:
 		std::string_view revision;
 	};
 
-	Catalog(const std::filesystem::path& directory, const std::string& advertisedBase);
+	Catalog(const std::filesystem::path& directory, const std::string& advertisedBase,
+			std::shared_ptr<device_io::Controller> io = {});
+	std::shared_ptr<const device_io::Snapshot> ReadIo() const;
+	std::vector<PortBinding> Ports() const;
 
 	std::shared_ptr<const List> Snapshot() const;
 	SourceState ReadSource(std::string_view source) const;
@@ -104,17 +122,20 @@ public:
 	std::string ImageUri(std::string_view id) const;
 	std::string ImageId(std::string_view uri) const;
 	std::string Create(Overlay overlay, std::optional<std::string_view> expected = {});
-	void Set(Overlay overlay, bool preserveFamily, bool preserveFields, std::optional<std::string_view> expected = {});
+	void Set(Overlay overlay, bool preserveFamily, bool preserveFields, std::optional<std::string_view> expected = {},
+			bool preservePorts = false);
 	void Delete(std::string_view token, std::optional<SourceRevision> expected = {});
 
 private:
 	void Validate(const List& candidate) const;
+	void ValidatePorts(const Overlay& overlay, const Overlay* previous = nullptr) const;
 	std::string Revision(std::string_view source) const;
 	void CheckRevision(std::string_view source, std::optional<std::string_view> expected) const;
 	void Commit(List candidate, unsigned nextToken, const std::string& source);
 
 	std::filesystem::path path_;
 	std::string advertisedBase_;
+	const std::shared_ptr<device_io::Controller> io_;
 	std::map<std::string, Asset> assets_;
 	mutable std::mutex mutex_;
 	std::atomic<std::shared_ptr<const List>> current_;

@@ -2,6 +2,7 @@
 #include "../onvif/PtzController.h"
 #include "../utility/ChannelTopology.h"
 #include "../utility/DateTime.hpp"
+#include "../utility/DeviceIo.h"
 #include "../utility/MediaProfilesManager.h"
 
 #include <algorithm>
@@ -44,6 +45,27 @@ std::string Operation(const ptz::Snapshot& snapshot)
 	if (snapshot.PanTiltMoving() || snapshot.ZoomMoving())
 		return "PTZ moving";
 	return {};
+}
+
+std::string PortText(const osd::PortBinding& binding, const device_io::Snapshot* state)
+{
+	auto label = std::string(binding.kind == osd::PortKind::DigitalInput ? "Input " : "Relay ") + binding.token;
+	if (state)
+	{
+		if (binding.kind == osd::PortKind::DigitalInput)
+		{
+			const auto port = std::ranges::find(state->inputs, binding.token, &device_io::InputState::token);
+			if (port != state->inputs.end())
+				return label + (port->active ? ": Active" : ": Inactive");
+		}
+		else
+		{
+			const auto port = std::ranges::find(state->relays, binding.token, &device_io::RelayState::token);
+			if (port != state->relays.end())
+				return label + (port->closed ? ": Closed" : ": Open");
+		}
+	}
+	return label + ": Unavailable";
 }
 
 std::string DateTime(const osd::Overlay& overlay, std::time_t now)
@@ -113,12 +135,12 @@ struct Renderer
 		}
 	}
 
-	std::string Text(const OsdLayer& layer, std::time_t now) const
+	std::string Text(const OsdLayer& layer, std::time_t now, const device_io::Snapshot* io) const
 	{
 		const auto& overlay = layer.overlay;
 		if (overlay.textType != "Plain")
 			return DateTime(overlay, now);
-		if (overlay.fields.empty())
+		if (overlay.fields.empty() && overlay.ports.empty())
 			return overlay.text;
 		std::string values;
 		const auto snapshot = positions.find(layer.node);
@@ -144,6 +166,12 @@ struct Renderer
 			if (!values.empty())
 				values += "  ";
 			values += value;
+		}
+		for (const auto& port : overlay.ports)
+		{
+			if (!values.empty())
+				values += "  ";
+			values += PortText(port, io);
 		}
 		if (values.empty() || overlay.text.empty())
 			return values;
@@ -204,6 +232,8 @@ struct Renderer
 		}
 
 		const auto now = std::time(nullptr);
+		const auto io = std::ranges::any_of(plan, [](const auto& layer) { return !layer.overlay.ports.empty(); })
+				? catalog->ReadIo() : nullptr;
 		for (std::size_t index = 0; index < plan.size(); ++index)
 		{
 			const auto& overlay = plan[index].overlay;
@@ -212,7 +242,7 @@ struct Renderer
 				cache.surface = catalog->Assets().at(overlay.image).surface;
 			else
 			{
-				auto text = Text(plan[index], now);
+				auto text = Text(plan[index], now, io.get());
 				if (text.empty())
 					continue;
 				if (!cache.surface || cache.text != text)
@@ -319,7 +349,7 @@ OsdPlan PrepareOsd(const osd::Catalog::List& overlays, const OsdContext& context
 		{
 			if (context.node.empty())
 				std::erase_if(layer.overlay.fields, IsPtz);
-			if (layer.overlay.fields.empty())
+			if (layer.overlay.fields.empty() && layer.overlay.ports.empty())
 				continue;
 			if (std::ranges::any_of(layer.overlay.fields, IsPtz))
 				layer.node = context.node;
@@ -328,7 +358,7 @@ OsdPlan PrepareOsd(const osd::Catalog::List& overlays, const OsdContext& context
 			if (std::ranges::find(layer.overlay.fields, "Stream") != layer.overlay.fields.end())
 				layer.stream = context.stream;
 		}
-		if (layer.overlay.textType == "Plain" && layer.overlay.fields.empty() && layer.overlay.text.empty() &&
+		if (layer.overlay.textType == "Plain" && layer.overlay.fields.empty() && layer.overlay.ports.empty() && layer.overlay.text.empty() &&
 				layer.overlay.image.empty())
 			continue;
 		result.push_back(std::move(layer));

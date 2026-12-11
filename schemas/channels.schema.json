@@ -39,7 +39,19 @@
               "token": { "$ref": "#/$defs/identity" },
               "width": { "$ref": "types.schema.json#/$defs/positiveInteger" },
               "height": { "$ref": "types.schema.json#/$defs/positiveInteger" },
-              "frameRate": { "$ref": "types.schema.json#/$defs/positiveInteger" }
+              "frameRate": { "$ref": "types.schema.json#/$defs/positiveInteger" },
+              "input": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode"],
+                "properties": {
+                  "mode": { "enum": ["synthetic", "file"] },
+                  "path": { "type": "string", "pattern": "^/[^\\u0000]+$" }
+                },
+                "if": { "properties": { "mode": { "const": "file" } } },
+                "then": { "required": ["path"] },
+                "else": { "not": { "required": ["path"] } }
+              }
             }
           },
           "media": {

@@ -47,6 +47,14 @@ struct AudioInfo
 	const unsigned int samplerate;
 };
 
+struct VideoFileInput
+{
+	std::string path;
+	bool numbered = false;
+};
+
+bool ValidateFileVideoSource(const std::string& path);
+
 class Server
 {
 public:
@@ -57,6 +65,7 @@ public:
 	unsigned short Port() const;
 	void ConfigureProfile(const std::string& path, const std::string& encoder, std::shared_ptr<const metadata::Settings> settings, bool audio = false);
 	void ConfigureChannelProfile(const std::string& path, const boost::property_tree::ptree* video,
+															 const VideoFileInput* input,
 															 std::optional<utility::media::ForwardAudio> audio,
 															 std::shared_ptr<const metadata::Settings> settings,
 										std::optional<AudioBackchannelSettings> backchannel = {}, bool validateOnly = false,

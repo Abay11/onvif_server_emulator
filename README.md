@@ -321,11 +321,34 @@ Advertised endpoint settings do not configure NAT or firewall rules. See the
 
 `DigitalInputs` is an array of emulated digital inputs. Each entry specifies a
 `Token`, an `InitialState`, and a `GenerateEvent` flag that controls simulated
-event generation for that input.
+event generation for that input. The bundled file seeds two digital inputs,
+`digital_input0` and `digital_input1`, when `device_io_state.json` is absent.
+
+The optional `RelayOutputs` array seeds the same configuration. Each entry
+specifies a unique `Token`, a `Monostable` flag, a `DelayMilliseconds` value,
+and an `IdleClosed` flag. The bundled file seeds two normally open bistable
+relays. Both start inactive and unwired.
 
 Each entry in `GetServices` can include an `Enabled` flag. Setting it to `false`
 excludes the service from the `GetServices` response; the default is `true`.
 This controls service advertisement and does not disable the service handler.
+
+### Device I/O state (`device_io_state.json`)
+
+Use **Input / Output** in the [administration UI](docs/DEVICE_IO.md#administration).
+The emulator saves I/O settings and pending counts in this file. It also stores
+the revision, generated token sequence, port definitions and virtual wiring.
+Without saved I/O state, legacy configurations without `RelayOutputs` start
+with zero relays and preserve their legacy input tokens, initial states and
+simulation preferences. Saved I/O state takes precedence over both seed arrays,
+including when the saved relay count is zero.
+Each port count can be set independently from 0 to 1024. Count changes take
+effect on restart. Retained ports keep their tokens, links to retired inputs
+are removed, and retired tokens are never reused.
+
+Back up the configuration directory before upgrading. An older binary reads
+the original legacy files. Keep the saved I/O state to retain the new settings
+if you upgrade again.
 
 ### Event Service (`event.config`)
 
@@ -334,8 +357,9 @@ response is produced. If `true`, the response is read from `ResponseFilePath`
 within the `GetEventProperties` section, relative to the configuration directory.
 If `false`, the response is generated from the event settings.
 
-`DigitalInputsAlarm.Topic` specifies the digital input event topic, for example,
-`tns1:Device/Trigger/DigitalInput`.
+Digital Input and relay properties use the standard ONVIF topics. Update any
+client filters that reference an old `DigitalInputsAlarm.Topic` override.
+See [device I/O event delivery](docs/DEVICE_IO.md#event-delivery).
 
 The `PullPoint` section contains the following settings:
 

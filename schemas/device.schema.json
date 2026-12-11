@@ -21,6 +21,9 @@
             "IO": {
               "type": "object",
               "properties": {
+                "InputConnectors": {
+                  "$ref": "types.schema.json#/$defs/nonNegativeInteger"
+                },
                 "RelayOutputs": {
                   "$ref": "types.schema.json#/$defs/nonNegativeInteger"
                 }
@@ -386,6 +389,33 @@
         "DaylightSavings"
       ],
       "additionalProperties": false
+    },
+    "RelayOutputs": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "properties": {
+          "Token": {
+            "$ref": "types.schema.json#/$defs/token"
+          },
+          "Monostable": {
+            "type": "boolean"
+          },
+          "DelayMilliseconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 120000
+          },
+          "IdleClosed": {
+            "type": "boolean"
+          }
+        },
+        "required": ["Token", "Monostable", "DelayMilliseconds", "IdleClosed"],
+        "if": {"properties": {"Monostable": {"const": true}}},
+        "then": {"properties": {"DelayMilliseconds": {"minimum": 1}}},
+        "additionalProperties": false
+      }
     },
     "DigitalInputs": {
       "type": "array",

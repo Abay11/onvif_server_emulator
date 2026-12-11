@@ -121,7 +121,7 @@
     $("osd-images").hidden = Boolean(limits.image);
     $("osd-list").replaceChildren(...overlays.map(overlay => {
       const row = node("li");
-      const content = overlay.image || overlay.text || overlay.fields?.map(display).join(", ");
+      const content = overlay.image || overlay.text || [...(overlay.fields || []).map(display), ...(overlay.ports || []).map(portLabel)].join(", ");
       const label = display(typeOf(overlay)) + " · " + overlay.token + (content ? " · " + content : "");
       const edit = button("Edit", () => begin(overlay));
       const remove = button("Delete", () => deleteOverlay(overlay));
@@ -172,7 +172,7 @@
   function defaults(options) {
     const [dark, light] = options.rgb;
     return {
-      position: options.positions[0], x: 0, y: 0, text: "", fields: [],
+      position: options.positions[0], x: 0, y: 0, text: "", fields: [], ports: [],
       dateFormat: options.dateFormats[0], timeFormat: options.timeFormats[0],
       fontSize: Math.min(options.fontSizes[1], Math.max(options.fontSizes[0], 24)),
       family: options.families[0], image: options.images[0],
@@ -225,43 +225,53 @@
     $(id)?.focus();
   }
 
-  function orderedFields(parent, options, fields) {
+  function portLabel(port) {
+    return `${port.kind === "DigitalInput" ? "Digital Input" : "Relay Output"} ${port.token}`;
+  }
+
+  function orderedFields(parent, options, fields, port = false) {
     const group = node("fieldset");
-    group.append(node("legend", "Dynamic fields"));
+    group.append(node("legend", port ? "Device I/O status" : "Dynamic fields"));
     const list = node("ol", undefined, "osd-fields");
     const chooseField = node("select");
-    chooseField.id = "osd-field-choice";
-    const choices = options.filter(value => !fields.includes(value));
-    selectOptions(chooseField, choices);
-    chooseField.setAttribute("aria-label", "Dynamic field to add");
-    const add = button("Add field", () => {
-      fields.push(chooseField.value);
+    const id = port ? "osd-port-" : "osd-field-";
+    const key = port ? value => `${value.kind}:${value.token}` : value => value;
+    const label = port ? portLabel : display;
+    const available = new Map(options.map(value => [key(value), value]));
+    const selected = new Set(fields.map(key));
+    chooseField.id = id + "choice";
+    const choices = [...available.keys()].filter(value => !selected.has(value));
+    selectOptions(chooseField, choices, undefined, value => label(available.get(value)));
+    chooseField.setAttribute("aria-label", port ? "Device I/O port to add" : "Dynamic field to add");
+    const add = button(port ? "Add port" : "Add field", () => {
+      fields.push(available.get(chooseField.value));
       draft.dirty = true;
-      redraw("osd-field-choice");
+      redraw(chooseField.id);
     });
     add.disabled = !choices.length;
     chooseField.disabled = !choices.length;
     fields.forEach((value, index) => {
       const row = node("li");
-      const move = (offset, label) => {
+      const field = key(value), nameId = id + field;
+      const move = (offset, action) => {
         const target = index + offset;
-        const control = button(label, () => {
+        const control = button(action, () => {
           [fields[index], fields[target]] = [fields[target], fields[index]];
           draft.dirty = true;
-          redraw("osd-field-" + value);
+          redraw(nameId);
         });
         control.disabled = target < 0 || target >= fields.length;
-        control.setAttribute("aria-label", label + " " + display(value));
+        control.setAttribute("aria-label", action + " " + label(value));
         return control;
       };
       const remove = button("Remove", () => {
         fields.splice(index, 1);
         draft.dirty = true;
-        redraw("osd-field-choice");
+        redraw(chooseField.id);
       });
-      remove.setAttribute("aria-label", "Remove " + display(value));
-      const name = node("span", display(value));
-      name.id = "osd-field-" + value;
+      remove.setAttribute("aria-label", "Remove " + label(value));
+      const name = node("span", label(value) + (available.has(field) ? "" : " (unavailable)"));
+      name.id = nameId;
       name.tabIndex = -1;
       row.append(name, move(-1, "Move up"), move(1, "Move down"), remove);
       list.append(row);
@@ -315,6 +325,7 @@
       text.value = values.text;
       field(settings, "Plain text", text, "text", input => { values.text = input.value; });
       orderedFields(settings, options.fields, values.fields);
+      orderedFields(settings, options.ports, values.ports, true);
     }
     color(settings, "Foreground", "foreground", options, values.foreground);
     color(settings, "Background", "background", options, values.background);
@@ -322,14 +333,14 @@
 
   function readForm() {
     const {values, type} = draft;
-    const {position, x, y, image, text, fields, dateFormat, timeFormat, fontSize, family, foreground, background} = values;
+    const {position, x, y, image, text, fields, ports, dateFormat, timeFormat, fontSize, family, foreground, background} = values;
     const overlay = {position};
     if (position === "Custom") Object.assign(overlay, {x: Number(x), y: Number(y)});
     if (type === "Image") return {...overlay, image};
     const numbers = color => Object.fromEntries(Object.entries(color).map(([field, value]) => [field, Number(value)]));
     Object.assign(overlay, {textType: type, fontSize: Number(fontSize), family,
       foreground: numbers(foreground), background: numbers(background)});
-    if (type === "Plain") Object.assign(overlay, {text, fields});
+    if (type === "Plain") Object.assign(overlay, {text, fields, ports});
     if (type === "Date" || type === "DateAndTime") overlay.dateFormat = dateFormat;
     if (type === "Time" || type === "DateAndTime") overlay.timeFormat = timeFormat;
     return overlay;
