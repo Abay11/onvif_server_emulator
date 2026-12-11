@@ -358,6 +358,27 @@ updates availability independently of the archive
 mutex. Committed changes are queued for Event subscribers. For configuration and playback scope,
 see [NVR channels](NVR_CHANNELS.md#recording).
 
+Unpaced forward archive PLAY merges the SETUP tracks with coverage in the
+selected span. Each track publishes stamped RTP access units to its own bounded
+queue. A dispatcher compares the archive NTP timestamps and breaks ties by track
+index. It keeps fragments in RTP sequence order and holds completion BYEs until
+all selected media has crossed the transport. Interleaved TCP uses the existing
+connection writer and waits for each submitted batch to be written before
+submitting another. UDP sends in the same order from the negotiated sockets.
+Paced playback follows the GStreamer transport clocks.
+
+An accepted Immediate PLAY stops the previous dispatcher before the response
+and starts the replacement after it. An invalid range leaves delivery running.
+Pause, teardown, disconnect, and shutdown discard pending media and wake blocked
+producers for the affected session.
+
+Each PLAY uses a finite coverage snapshot. Even a request with an open end runs
+only through the selected span in that snapshot. Extending an already running
+PLAY as recording continues is outside the simulator's scope. A final access
+unit signals track completion with T. It also signals E when that track reaches
+a closed coverage boundary. See [ONVIF Streaming 26.06, §§6.3, 6.5.2, 6.8–6.11](https://www.onvif.org/specs/2606/ONVIF-Streaming-Spec-v2606.pdf)
+and the [pinned Replay WSDL and schema references](NVR_PROTOCOL.md).
+
 ### Replay session configuration
 
 Replay Control implements SOAP 1.2 `GetReplayConfiguration` (`READ_MEDIA`) and

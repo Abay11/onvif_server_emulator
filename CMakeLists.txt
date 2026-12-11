@@ -212,6 +212,10 @@ add_library(onvif_server STATIC
 	RtspServer.h
 	rtsp/ArchiveReplay.cpp
 	rtsp/ArchiveReplay.h
+	rtsp/ArchiveReplayDelivery.cpp
+	rtsp/ArchiveReplayDelivery.h
+	rtsp/ArchiveReplayOrder.cpp
+	rtsp/ArchiveReplayOrder.h
 	rtsp/AudioBackchannel.cpp
 	rtsp/AudioBackchannel.h
 	rtsp/ForwardAudioPipeline.h

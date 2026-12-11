@@ -1,9 +1,11 @@
 #include "ArchiveReplay.h"
+#include "ArchiveReplayDelivery.h"
 #include "ForwardAudioPipeline.h"
 #include "../utility/DateTime.hpp"
 #include "../utility/VideoEncoding.h"
 
 #include <gst/app/gstappsrc.h>
+#include <gst/base/gstbasesink.h>
 #include <gst/rtsp/gstrtsprange.h>
 #include <gst/sdp/gstsdpmessage.h>
 #include <gst/rtsp-server/rtsp-onvif-client.h>
@@ -38,7 +40,8 @@ struct ReplayState
 	std::optional<ReplayPosition> pending;
 	bool immediate = false;
 	std::vector<gulong> inactiveProbes;
-	std::vector<bool> available;
+	std::vector<ArchiveReplayOrder::TrackSelection> selections;
+	ArchiveReplayDelivery delivery;
 };
 
 using State = std::shared_ptr<ReplayState>;
@@ -46,6 +49,11 @@ using State = std::shared_ptr<ReplayState>;
 State* GetReplayState(GstRTSPMedia* media)
 {
 	return media ? static_cast<State*>(g_object_get_data(G_OBJECT(media), "onvif-archive-state")) : nullptr;
+}
+
+GstRTSPMedia* SessionMedia(GstRTSPContext* context)
+{
+	return context->sessmedia ? gst_rtsp_session_media_get_media(context->sessmedia) : nullptr;
 }
 
 struct TrackClock
@@ -145,11 +153,11 @@ void ConfigureReplayClock(GstRTSPMedia* media)
 {
 	auto state = std::make_shared<ReplayState>();
 	state->inactiveProbes.resize(gst_rtsp_media_n_streams(media));
-	state->available.resize(state->inactiveProbes.size(), true);
+	state->selections.resize(state->inactiveProbes.size());
 	g_object_set_data_full(G_OBJECT(media), "onvif-archive-state", new State(state),
 			+[](gpointer data) { delete static_cast<State*>(data); });
 	g_autoptr(GstElement) root = gst_rtsp_media_get_element(media);
-	for (std::size_t index = 0; index < state->available.size(); ++index)
+	for (std::size_t index = 0; index < state->selections.size(); ++index)
 	{
 		const auto name = std::format("pay{}", index);
 		g_autoptr(GstElement) branch = gst_bin_get_by_name(GST_BIN(root), name.c_str());
@@ -307,7 +315,7 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 	if (begin < stop)
 	{
 		auto end = stop;
-		std::vector<bool> available(tracks->size(), false);
+		std::vector<std::optional<RecordingArchive::Span>> selectedSpans(tracks->size());
 		for (std::size_t index = 0; index < tracks->size(); ++index)
 			for (const auto& interval : coverage[index])
 			{
@@ -318,7 +326,7 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 				}
 				if (!interval.Contains(begin))
 					continue;
-				available[index] = true;
+				selectedSpans[index] = interval;
 				end = std::min(end, interval.end);
 				const auto& track = entry->tracks.at(tracks->at(index));
 				const auto selected = std::ranges::find_if(track.history, [&](const auto& span) {
@@ -356,22 +364,25 @@ GstRTSPStatusCode ReplayRange(GstRTSPClient*, GstRTSPContext* context, gpointer 
 		ReplayPosition position{std::chrono::duration_cast<Nano>(begin.time_since_epoch()).count() + NtpEpoch};
 		if (gst_rtsp_message_get_header(context->request, GST_RTSP_HDR_CSEQ, &value, 0) == GST_RTSP_OK)
 			position.sequence = static_cast<guint>(g_ascii_strtoull(value, nullptr, 10) & 0xff);
+		std::vector<ArchiveReplayOrder::TrackSelection> selections;
+		for (const auto& span : selectedSpans)
+			selections.push_back({span.has_value(), span && !span->open && span->end == end});
 		std::scoped_lock lock(state.mutex);
 		state.pending = position;
 		state.immediate = immediate;
-		state.available = std::move(available);
+		state.selections = std::move(selections);
 		return GST_RTSP_STS_OK;
 	}
 	return GST_RTSP_STS_INVALID_RANGE;
 }
 
-void GateUnnegotiatedTracks(GstRTSPMedia* media, ReplayState& state)
+void GateUnnegotiatedTracks(GstRTSPMedia* media, ReplayState& state, bool rateControl)
 {
 	for (guint index = 0; index < state.inactiveProbes.size(); ++index)
 	{
 		auto* stream = gst_rtsp_media_get_stream(media, index);
 		auto& probe = state.inactiveProbes[index];
-		const bool enabled = gst_rtsp_stream_is_complete(stream) && state.available[index];
+		const bool enabled = gst_rtsp_stream_is_complete(stream) && (!rateControl || state.selections[index].available);
 		if (enabled == (probe == 0))
 			continue;
 		auto* source = gst_rtsp_stream_get_srcpad(stream);
@@ -438,6 +449,30 @@ void ConfigureUdpPacing(GstRTSPMedia* media, gboolean rateControl)
 	}
 }
 
+void ConfigurePausePreroll(GstRTSPMedia* media, bool pausing)
+{
+	auto* stream = gst_rtsp_media_get_stream(media, 0);
+	g_autoptr(GstBin) bin = gst_rtsp_stream_get_joined_bin(stream);
+	g_autoptr(GstIterator) sinks = gst_bin_iterate_sinks(bin);
+	GValue item = G_VALUE_INIT;
+	while (gst_iterator_next(sinks, &item) == GST_ITERATOR_OK)
+	{
+		auto* sink = GST_ELEMENT(g_value_get_object(&item));
+		if (GST_IS_BASE_SINK(sink))
+		{
+			constexpr auto key = "archive-restore-async";
+			if (pausing && gst_base_sink_is_async_enabled(GST_BASE_SINK(sink)))
+			{
+				g_object_set_data(G_OBJECT(sink), key, GINT_TO_POINTER(TRUE));
+				gst_base_sink_set_async_enabled(GST_BASE_SINK(sink), FALSE);
+			}
+			else if (!pausing && g_object_steal_data(G_OBJECT(sink), key))
+				gst_base_sink_set_async_enabled(GST_BASE_SINK(sink), TRUE);
+		}
+		g_value_unset(&item);
+	}
+}
+
 struct ArchiveClient
 {
 	GstRTSPOnvifClient parent;
@@ -457,28 +492,81 @@ GstRTSPStatusCode AdjustPlay(GstRTSPClient* client, GstRTSPContext* context, Gst
 {
 	auto* parent = GST_RTSP_CLIENT_CLASS(archive_client_parent_class);
 	const auto result = parent->adjust_play_mode(client, context, range, flags, rate, interval, rateControl);
-	auto* state = GetReplayState(context->media);
-	if (result != GST_RTSP_STS_OK || !state)
+	auto* configured = GetReplayState(context->media);
+	if (result != GST_RTSP_STS_OK || !configured)
 		return result;
-	GateUnnegotiatedTracks(context->media, **state);
-	if ((*state)->immediate)
-	{
-		if (*rate != 1.0)
-			return GST_RTSP_STS_OPTION_NOT_SUPPORTED;
+	auto& state = **configured;
+	if (state.immediate && *rate != 1.0)
+		return GST_RTSP_STS_OPTION_NOT_SUPPORTED;
 
+	const bool coordinating = state.delivery.Coordinating();
+	const bool playing = gst_rtsp_session_media_get_rtsp_state(context->sessmedia) == GST_RTSP_STATE_PLAYING;
+	if (state.immediate || (playing && (!*rateControl || coordinating)))
+	{
 		// Hold delivery until the new seek prerolls and the PLAY response is sent.
-		if (!gst_rtsp_session_media_set_state(context->sessmedia, GST_STATE_PAUSED) ||
-				!gst_rtsp_media_unsuspend(context->media))
+		state.delivery.Cancel();
+		// During ordered delivery the native sinks do not receive media to
+		// satisfy an async pause. Re-enable their preroll for the flushing seek.
+		if (coordinating)
+			ConfigurePausePreroll(context->media, true);
+		const bool paused = gst_rtsp_session_media_set_state(context->sessmedia, GST_STATE_PAUSED);
+		if (coordinating)
+			ConfigurePausePreroll(context->media, false);
+		if (!paused || !gst_rtsp_media_unsuspend(context->media))
 			return GST_RTSP_STS_SERVICE_UNAVAILABLE;
 		*flags = static_cast<GstSeekFlags>(*flags | GST_SEEK_FLAG_FLUSH);
 	}
+	if (!*rateControl)
+	{
+		*flags = static_cast<GstSeekFlags>(*flags | GST_SEEK_FLAG_FLUSH);
+		if (!state.delivery.Prepare(context, state.selections, state.pending.value_or(ReplayPosition{}).sequence))
+			return GST_RTSP_STS_SERVICE_UNAVAILABLE;
+	}
+	else
+		state.delivery.PassThrough();
+	GateUnnegotiatedTracks(context->media, state, *rateControl);
+	gst_rtsp_media_set_stop_on_disconnect(context->media, !*rateControl);
 	ConfigureUdpPacing(context->media, *rateControl);
 	return GST_RTSP_STS_OK;
+}
+
+GstRTSPStatusCode AdjustPlayResponse(GstRTSPClient* client, GstRTSPContext* context)
+{
+	auto* parent = GST_RTSP_CLIENT_CLASS(archive_client_parent_class);
+	const auto result = parent->adjust_play_response ? parent->adjust_play_response(client, context) : GST_RTSP_STS_OK;
+	const auto* state = GetReplayState(context->media);
+	gchar* header = nullptr;
+	if (result != GST_RTSP_STS_OK || !state || !(*state)->delivery.Coordinating() ||
+			gst_rtsp_message_get_header(context->response, GST_RTSP_HDR_RTP_INFO, &header, 0) != GST_RTSP_OK)
+		return result;
+
+	// When an existing transport prerolls on a GAP, its first staged RTP
+	// packet is more precise than the payloader statistics in RTP-Info.
+	std::string info(header);
+	for (guint index = 0; index < gst_rtsp_media_n_streams(context->media); ++index)
+	{
+		const auto first = (*state)->delivery.FirstPacket(index);
+		if (!first)
+			continue;
+		auto* transport = gst_rtsp_session_media_get_transport(context->sessmedia, index);
+		g_autofree gchar* url = gst_rtsp_url_get_request_uri(gst_rtsp_stream_transport_get_url(transport));
+		const auto field = std::format("url={};", url);
+		const auto start = info.find(field);
+		if (start == std::string::npos)
+			continue;
+		const auto end = info.find(',', start);
+		info.replace(start, end == std::string::npos ? std::string::npos : end - start,
+				std::format("{}seq={};rtptime={}", field, first->sequence, first->timestamp));
+	}
+	gst_rtsp_message_remove_header(context->response, GST_RTSP_HDR_RTP_INFO, 0);
+	gst_rtsp_message_add_header(context->response, GST_RTSP_HDR_RTP_INFO, info.c_str());
+	return result;
 }
 
 void archive_client_class_init(ArchiveClientClass* klass)
 {
 	GST_RTSP_CLIENT_CLASS(klass)->adjust_play_mode = AdjustPlay;
+	GST_RTSP_CLIENT_CLASS(klass)->adjust_play_response = AdjustPlayResponse;
 }
 
 struct ArchiveServer
@@ -559,7 +647,22 @@ gboolean SetupSdp(GstRTSPMedia* media, GstSDPMessage* sdp, GstSDPInfo* info)
 
 void archive_media_class_init(ArchiveMediaClass* klass)
 {
-	GST_RTSP_MEDIA_CLASS(klass)->setup_sdp = SetupSdp;
+	auto* mediaClass = GST_RTSP_MEDIA_CLASS(klass);
+	mediaClass->setup_sdp = SetupSdp;
+	mediaClass->handle_message = +[](GstRTSPMedia* media, GstMessage* message) {
+		if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR)
+			if (auto* state = GetReplayState(media))
+				(*state)->delivery.Cancel();
+		return GST_RTSP_MEDIA_CLASS(archive_media_parent_class)->handle_message(media, message);
+	};
+	mediaClass->setup_rtpbin = +[](GstRTSPMedia* media, GstElement* rtpbin) -> gboolean {
+		auto* parent = GST_RTSP_MEDIA_CLASS(archive_media_parent_class);
+		if (parent->setup_rtpbin && !parent->setup_rtpbin(media, rtpbin))
+			return FALSE;
+		if (auto* state = GetReplayState(media))
+			(*state)->delivery.WatchRtpBin(rtpbin);
+		return TRUE;
+	};
 }
 
 struct FactoryData
@@ -684,6 +787,11 @@ GstRTSPMediaFactory* ArchiveFactory(Archive archive, std::string recording)
 			+[](gpointer data) { delete static_cast<TrackTokens*>(data); });
 		ConfigureReplayClock(media);
 		ConfigureMetadata(media);
+		g_signal_connect(media, "target-state", G_CALLBACK((+[](GstRTSPMedia* media, GstState target, gpointer) {
+			if (target < GST_STATE_PLAYING)
+				if (auto* state = GetReplayState(media))
+					(*state)->delivery.Cancel();
+		})), nullptr);
 		if (const auto bits = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(element), "archive-rfc3551-bits")))
 			AttachRfc3551Packing(media, bits);
 	})), nullptr);
@@ -697,14 +805,50 @@ void AttachArchiveReplay(GstRTSPServer* server, Archive archive)
 				g_signal_connect_data(
 						client, "pre-setup-request", G_CALLBACK(ReplaySetup), new Archive(*static_cast<Archive*>(data)),
 						+[](gpointer data, GClosure*) { delete static_cast<Archive*>(data); }, G_CONNECT_DEFAULT);
+				g_signal_connect(client, "setup-request",
+						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, gpointer) {
+							if (auto* state = GetReplayState(context->media); state && context->trans)
+								(*state)->delivery.WatchTransport(context->trans);
+						})), nullptr);
 				g_signal_connect_data(
 						client, "pre-play-request", G_CALLBACK(ReplayRange), new Archive(*static_cast<Archive*>(data)),
 						+[](gpointer data, GClosure*) { delete static_cast<Archive*>(data); }, G_CONNECT_DEFAULT);
+				g_signal_connect(client, "play-request",
+						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, gpointer) {
+							if (auto* state = GetReplayState(context->media))
+								(*state)->delivery.Start();
+						})), nullptr);
+				g_signal_connect(client, "pre-pause-request",
+						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, gpointer) {
+							auto* media = SessionMedia(context);
+							if (auto* state = GetReplayState(media); state && (*state)->delivery.Coordinating() &&
+									gst_rtsp_session_media_get_rtsp_state(context->sessmedia) == GST_RTSP_STATE_PLAYING)
+							{
+								(*state)->delivery.Cancel();
+								ConfigurePausePreroll(media, true);
+							}
+							return GST_RTSP_STS_OK;
+						})), nullptr);
+				g_signal_connect(client, "pause-request",
+						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, gpointer) {
+							auto* media = SessionMedia(context);
+							if (auto* state = GetReplayState(media); state && (*state)->delivery.Coordinating())
+								ConfigurePausePreroll(media, false);
+						})), nullptr);
+				g_signal_connect(client, "teardown-request",
+						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, gpointer) {
+							if (auto* state = GetReplayState(SessionMedia(context)))
+								(*state)->delivery.Cancel();
+						})), nullptr);
 				g_signal_connect(client, "send-message",
-						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, GstRTSPMessage*, gpointer) {
+						G_CALLBACK((+[](GstRTSPClient*, GstRTSPContext* context, GstRTSPMessage* message, gpointer) {
 							if (context->method == GST_RTSP_PLAY)
 								if (auto* state = GetReplayState(context->media))
 								{
+									GstRTSPStatusCode code;
+									if (gst_rtsp_message_parse_response(message, &code, nullptr, nullptr) == GST_RTSP_OK &&
+											code != GST_RTSP_STS_OK)
+										(*state)->delivery.Cancel(true);
 									std::scoped_lock lock((*state)->mutex);
 									(*state)->pending.reset();
 									(*state)->immediate = false;

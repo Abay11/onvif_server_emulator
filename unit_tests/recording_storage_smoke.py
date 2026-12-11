@@ -5,6 +5,7 @@ import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -14,6 +15,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -882,8 +884,80 @@ def check_immediate_udp(soap, recording, *, rate_control=True):
     print(f"PASS same-session immediate PLAY on the original video-only UDP transport with {mode}")
 
 
+@dataclass(frozen=True)
+class ReplayRtp:
+    packet: bytes
+    extension: bytes
+    payload: bytes
+    archive_ntp: int
+    sequence: int
+    marker: bool
+    ssrc: int
+
+    @classmethod
+    def decode(cls, packet, payload_type):
+        assert len(packet) >= 12 and packet[0] >> 6 == 2 and packet[0] & 16
+        assert packet[1] & 127 == payload_type
+        offset = 12 + 4 * (packet[0] & 15)
+        end = offset + 4 + 4 * int.from_bytes(packet[offset+2:offset+4], "big")
+        extension = packet[offset:end]
+        assert len(extension) == 16 and extension[:2] == b"\xab\xac", extension
+        padding = packet[-1] if packet[0] & 0x20 else 0
+        assert padding <= len(packet) - end
+        return cls(packet, extension, packet[end:len(packet)-padding],
+                   int.from_bytes(extension[4:12], "big"), int.from_bytes(packet[2:4], "big"),
+                   bool(packet[1] & 128), int.from_bytes(packet[8:12], "big"))
+
+
+@dataclass(frozen=True)
+class ReplayRtcp:
+    packet_type: int
+    packet: bytes
+    bye_ssrcs: tuple[int, ...]
+
+
+def compound_rtcp(packet):
+    reports = []
+    while packet:
+        assert len(packet) >= 4 and packet[0] >> 6 == 2, packet
+        count = packet[0] & 31
+        length = 4 * (1 + int.from_bytes(packet[2:4], "big"))
+        assert length <= len(packet), packet
+        report = packet[:length]
+        bye_ssrcs = ()
+        if report[1] == 203:
+            assert length >= 4 + count * 4, report
+            bye_ssrcs = struct.unpack_from(f"!{count}I", report, 4)
+        reports.append(ReplayRtcp(report[1], report, bye_ssrcs))
+        packet = packet[length:]
+    return tuple(reports)
+
+
+def check_interleaved_packet_parser():
+    stamp = 0xE1B65F8000000000
+    extension = struct.pack("!HHQBBH", 0xABAC, 3, stamp, 0x20, 7, 0)
+    video_ssrc, audio_ssrc = 0x10203040, 0x50607080
+    first = bytes.fromhex("000000000001a05a") + b"jpeg start"
+    last = bytes.fromhex("0000000a0001a05a") + b"jpeg end"
+    for sequence, marker, payload in ((65535, False, first), (0, True, last)):
+        packet = struct.pack("!BBHII", 0x90, 96 | (128 if marker else 0), sequence, 90000, video_ssrc)
+        decoded = ReplayRtp.decode(packet + extension + payload, 96)
+        assert (decoded.archive_ntp, decoded.sequence, decoded.marker, decoded.ssrc, decoded.payload) == (
+            stamp, sequence, marker, video_ssrc, payload)
+    audio = struct.pack("!BBHII", 0x91, 0, 98, 8000, audio_ssrc) + bytes(4)
+    decoded = ReplayRtp.decode(audio + extension + bytes(160), 0)
+    assert (decoded.archive_ntp, decoded.sequence, decoded.marker, decoded.ssrc, len(decoded.payload)) == (
+        stamp, 98, False, audio_ssrc, 160)
+
+    sr = struct.pack("!BBH6I", 0x80, 200, 6, audio_ssrc, 0, 0, 0, 1, 160)
+    sdes = struct.pack("!BBHI", 0x81, 202, 2, audio_ssrc) + b"\x01\x01c\x00"
+    bye = struct.pack("!BBHII", 0x82, 203, 2, audio_ssrc, video_ssrc)
+    assert compound_rtcp(sr + sdes + bye) == (
+        ReplayRtcp(200, sr, ()), ReplayRtcp(202, sdes, ()), ReplayRtcp(203, bye, (audio_ssrc, video_ssrc)))
+
+
 class InterleavedReplay:
-    def __init__(self, client, uri, rate_control):
+    def __init__(self, client, uri, rate_control, kinds):
         self.client = client
         self.uri = uri
         self.session = None
@@ -897,6 +971,8 @@ class InterleavedReplay:
         _, sdp = client.request("DESCRIBE", uri, "Accept: application/sdp\r\n")
         for index, media in enumerate(re.split(rb"(?m)^m=", sdp)[1:]):
             kind, _, _, payload = media.splitlines()[0].split()
+            if kind not in kinds:
+                continue
             control = re.search(rb"(?m)^a=control:([^\r\n]+)", media)[1].decode()
             track = uri + "/" + control
             channel = index * 2
@@ -912,49 +988,43 @@ class InterleavedReplay:
             self.tracks[channel] = (track, kind, int(payload))
             mapping = re.search(rb"(?m)^a=rtpmap:" + payload + rb" [^/]+/(\d+)", media)
             self.clock_rates[channel] = int(mapping[1]) if mapping else {0: 8000, 8: 8000}[int(payload)]
-        assert {kind for _, kind, _ in self.tracks.values()} == {b"video", b"audio", b"application"}
+        assert {kind for _, kind, _ in self.tracks.values()} == kinds
 
-    def check_rtcp(self, channel, packet):
+    def read_rtcp(self, channel, packet):
         assert channel - 1 in self.tracks, channel
-        if self.rate_control:
-            return
-        while packet:
-            assert len(packet) >= 4 and packet[0] >> 6 == 2, packet
-            length = 4 * (1 + int.from_bytes(packet[2:4], "big"))
-            assert length <= len(packet), packet
-            if packet[1] == 200:
-                assert length >= 28 and packet[8:20] == bytes(12), packet[:length]
+        reports = compound_rtcp(packet)
+        for report in reports:
+            if not self.rate_control and report.packet_type == 200:
+                assert len(report.packet) >= 28 and report.packet[8:20] == bytes(12), report.packet
                 self.sender_reports += 1
-            packet = packet[length:]
+        return reports
 
     def queue_interleaved(self, channel, packet):
-        if channel in self.tracks:
-            self.pending.append((channel, packet))
-        else:
-            self.check_rtcp(channel, packet)
+        self.pending.append((channel, packet))
 
-    def read(self, deadline):
-        while True:
+    def read_wire(self, deadline):
+        if self.pending:
+            channel, packet = self.pending.popleft()
+        else:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Timed out waiting for replay RTP")
-            if self.pending:
-                channel, packet = self.pending.popleft()
-            else:
-                self.client.socket.settimeout(remaining)
-                channel, packet = self.client.interleaved()
-            if channel in self.tracks:
-                break
-            self.check_rtcp(channel, packet)
+                raise TimeoutError("Timed out waiting for replay data")
+            self.client.socket.settimeout(remaining)
+            channel, packet = self.client.interleaved()
+        if channel not in self.tracks:
+            return channel, self.read_rtcp(channel, packet)
         _, kind, payload = self.tracks[channel]
-        assert packet[0] >> 6 == 2 and packet[0] & 16 and packet[1] & 127 == payload
-        offset = 12 + 4 * (packet[0] & 15)
-        extension_end = offset + 4 + 4 * int.from_bytes(packet[offset+2:offset+4], "big")
-        extension = packet[offset:extension_end]
-        assert len(extension) == 16 and extension[:2] == b"\xab\xac", extension
+        rtp = ReplayRtp.decode(packet, payload)
         if kind == b"application":
-            assert etree.fromstring(packet[extension_end:]).tag == f"{{{TT}}}MetadataStream"
-        return channel, packet, extension
+            assert etree.fromstring(rtp.payload).tag == f"{{{TT}}}MetadataStream"
+        return channel, rtp
+
+    def read(self, deadline):
+        while time.monotonic() < deadline:
+            channel, data = self.read_wire(deadline)
+            if isinstance(data, ReplayRtp):
+                return channel, data.packet, data.extension
+        raise TimeoutError("Timed out waiting for replay RTP")
 
     def request_play(self, start, stop=None, *, immediate=False, expected=200):
         self.client.socket.settimeout(4)
@@ -1016,11 +1086,11 @@ class InterleavedReplay:
 
 
 @contextmanager
-def interleaved_replay(uri, *, rate_control=True):
+def interleaved_replay(uri, *, rate_control=True, kinds=frozenset({b"video", b"audio", b"application"})):
     address = urlsplit(uri)
     client = Rtsp(address.hostname, address.port)
     try:
-        yield InterleavedReplay(client, uri, rate_control)
+        yield InterleavedReplay(client, uri, rate_control, kinds)
     finally:
         client.socket.close()
 
@@ -1132,6 +1202,257 @@ def check_unpaced_tcp(soap, recording):
     check_replay_labels(frames)
 
 
+def start_slow_replay(replay):
+    replay.client.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+    replay.request_play(utc(0))
+    time.sleep(0.35)
+
+
+def check_slow_immediate_tcp(uri):
+    with interleaved_replay(uri, rate_control=False) as replay:
+        start_slow_replay(replay)
+        original = replay.client.sequence
+        replay.request_play(utc(11), utc(14), immediate=True, expected=457)
+        replay.pending.clear()  # These packets preceded the 457 on the wire.
+        _, _, extension = replay.read(time.monotonic() + 4)
+        replay_timestamp(extension, original)
+        assert not extension[12] & 0x20
+
+        time.sleep(0.35)
+        replacement = replay.request_play(utc(2), utc(9), immediate=True)
+        queued = [ReplayRtp.decode(packet, replay.tracks[channel][2])
+                  for channel, packet in replay.pending if channel in replay.tracks]
+        assert queued, "The slow client did not encounter queued old media"
+        assert all(packet.extension[13] == original & 255 for packet in queued)
+        replay.pending.clear()  # The response separates these packets from the replacement.
+        first = set()
+        deadline = time.monotonic() + 4
+        while first != replay.tracks.keys():
+            channel, packet, extension = replay.read(deadline)
+            replay_timestamp(extension, replay.client.sequence)
+            if channel in first:
+                assert not extension[12] & 0x20
+            else:
+                track = replay.tracks[channel][0]
+                check_replay_start(packet, extension, replay.client.sequence, utc(2), replacement[track])
+                first.add(channel)
+        replay.teardown()
+    print("PASS slow TCP client sees only replacement PLAY media after the response, and 457 preserves delivery")
+
+
+def check_backpressure_cancellation(uri):
+    with interleaved_replay(uri, rate_control=False) as independent:
+        independent.play(utc(15))
+        with interleaved_replay(uri, rate_control=False) as slow:
+            start_slow_replay(slow)
+            slow.client.request("PAUSE", uri, f"Session: {slow.session}\r\n",
+                                on_interleaved=slow.queue_interleaved)
+            assert any(channel in slow.tracks for channel, _ in slow.pending), "Expected queued RTP before PAUSE"
+            slow.pending.clear()
+            deadline = time.monotonic() + 0.3
+            try:
+                while True:
+                    _, packet = slow.read_wire(deadline)
+                    assert not isinstance(packet, ReplayRtp), "RTP arrived after PAUSE"
+            except TimeoutError:
+                pass
+            slow.play(utc(2))
+            time.sleep(0.35)
+            slow.teardown()
+        independent.play(utc(16), immediate=True)
+        independent.video_frame(datetime.fromisoformat(utc(16)).timestamp() + 0.25)
+        with interleaved_replay(uri, rate_control=False) as disconnected:
+            start_slow_replay(disconnected)
+        independent.play(utc(17), immediate=True)
+        independent.video_frame(datetime.fromisoformat(utc(17)).timestamp() + 0.25)
+        independent.teardown()
+    print("PASS backpressured PAUSE, resume, TEARDOWN, and disconnect with independent replay")
+
+
+def check_finite_replay(soap, binary, directory):
+    config = directory / "finite-replay"
+    topology = configure_recordings(config)
+    media = topology["channels"][0]["media"]
+    profile = media["MediaProfiles"][0]
+    profile["Metadata"] = ""
+    (config / "channels.config").write_text(json.dumps(topology))
+    common = config / "common.config"
+    settings = json.loads(common.read_text())
+    settings["recording"]["initialize_archive"] = False
+    common.write_text(json.dumps(settings))
+    video, = [item for item in media["VideoEncoder"] if item["token"] == profile["VideoEncoder"]]
+    fps = int(video["RateControl"]["FrameRateLimit"])
+    with running(binary, config, directory / "finite-replay.log") as process:
+        fill(0, end=6, template={"kind": "continuous"})
+        entry = jobs()["Channel0"]
+        span, = entry["coverage"]
+        start = datetime.fromisoformat(span["start"])
+        end = datetime.fromisoformat(span["end"])
+        uri = replay_uri(soap, entry["recording"])
+        check_finite_tcp(uri, start, end, end + timedelta(seconds=1), fps)
+        check_finite_tcp(uri, start, end, start + timedelta(seconds=3), fps)
+        check_paced_tcp(uri, start.isoformat())
+        check_unpaced_udp_order(replay_uri(soap, entry["recording"], "UDP"), start)
+        with interleaved_replay(uri, rate_control=False, kinds={b"video"}) as replay:
+            replay.play(start.isoformat())
+            frame, payload, sequence = replay.video_frame(end.timestamp() - 1.1 / fps)
+            assert replay_timestamp(jpeg_rtp(frame[0], payload)[1], sequence) < end.timestamp()
+            replay.teardown()
+        print("PASS video-only SETUP reaches the end of the A/V archive")
+        fill(0, end=30, template={"kind": "continuous"})
+        with interleaved_replay(uri, rate_control=False, kinds={b"video", b"audio"}) as replay:
+            start_slow_replay(replay)
+            process.terminate()
+            assert process.wait(timeout=10) == 0
+        print("PASS shutdown joins the replay producers and dispatcher with a slow TCP client")
+
+    archive_path = config / "recording_archive.json"
+    archive = json.loads(archive_path.read_text())
+    recording, = [item for item in archive["recordings"] if item["token"] == entry["recording"]]
+    audio, = [track for track in recording["tracks"] if track["type"] == "Audio"]
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    audio["history"][0]["start"] = str((start + timedelta(seconds=15) - epoch) // timedelta(microseconds=1))
+    archive_path.write_text(json.dumps(archive))
+    with running(binary, config, directory / "finite-replay-unavailable.log"):
+        uri = replay_uri(soap, entry["recording"])
+        with interleaved_replay(uri, rate_control=False, kinds={b"video", b"audio"}) as replay:
+            replay.request_play(start.isoformat(), end.isoformat())
+            deadline = time.monotonic() + 4
+            while True:
+                channel, packet, extension = replay.read(deadline)
+                assert replay.tracks[channel][1] == b"video", "Audio arrived outside its coverage"
+                if packet[1] & 128 and replay_timestamp(extension, replay.client.sequence) >= end.timestamp() - 1.1 / fps:
+                    break
+            replay.teardown()
+    print("PASS a negotiated track with no coverage in the range cannot hold back video")
+
+
+def check_finite_tcp(uri, start, end, requested_end, fps):
+    with interleaved_replay(uri, rate_control=False, kinds={b"video", b"audio"}) as replay:
+        video_channel, = [channel for channel, (_, kind, _) in replay.tracks.items() if kind == b"video"]
+        audio_channel, = [channel for channel, (_, kind, _) in replay.tracks.items() if kind == b"audio"]
+        assert replay.tracks[audio_channel][2] == 0
+        started = time.monotonic()
+        response, _ = replay.client.request(
+            "PLAY", uri, f"Session: {replay.session}\r\nRequire: onvif-replay\r\nRate-Control: no\r\n"
+            f"Range: clock={rtsp_clock(start.isoformat())}-{rtsp_clock(requested_end.isoformat())}\r\n",
+            on_interleaved=replay.queue_interleaved)
+        assert rtsp_header(response, "Rate-Control") == "no"
+        npt = re.fullmatch(r"npt=([\d.]+)-([\d.]+)", rtsp_header(response, "Range"))
+        assert npt, response
+        duration = float(npt[2]) - float(npt[1])
+        assert float(npt[1]) == 0 and duration == (min(end, requested_end) - start).total_seconds(), response
+        frames = math.ceil(duration * fps)
+        audio_rate = replay.clock_rates[audio_channel]
+        audio_samples = round(duration * audio_rate)
+        last_stamp = 0
+        track_sequence = {}
+        ssrcs = {}
+        video_frames = samples = 0
+        deadline = time.monotonic() + 10
+        archive_boundary = requested_end >= end
+        byes = set()
+        while True:
+            try:
+                channel, packet = replay.read_wire(deadline)
+            except (TimeoutError, EOFError):
+                break
+            complete = video_frames == frames and samples >= audio_samples
+            if not isinstance(packet, ReplayRtp):
+                for report in packet:
+                    for ssrc in report.bye_ssrcs:
+                        assert ssrc == ssrcs.get(channel - 1), (channel, ssrc, ssrcs)
+                        byes.add(ssrc)
+                        assert complete, ("Early BYE", channel, ssrc, video_frames, frames, samples, audio_samples)
+                continue
+            assert packet.archive_ntp >= last_stamp, ("Archive RTP order", channel, packet.archive_ntp, last_stamp)
+            last_stamp = packet.archive_ntp
+            if channel in track_sequence:
+                assert packet.sequence == (track_sequence[channel] + 1) % 65536
+            track_sequence[channel] = packet.sequence
+            assert ssrcs.setdefault(channel, packet.ssrc) == packet.ssrc
+            stamp = replay_timestamp(packet.extension, replay.client.sequence)
+            if channel == video_channel:
+                first_fragment = int.from_bytes(packet.payload[1:4], "big") == 0
+                terminal = first_fragment and video_frames == frames - 1
+                assert abs(stamp - (start.timestamp() + video_frames / fps)) < 0.000002
+                video_frames += int(packet.marker)
+            else:
+                assert channel == audio_channel
+                assert abs(stamp - (start.timestamp() + samples / audio_rate)) < 0.000002
+                samples += len(packet.payload)
+                terminal = samples == audio_samples
+            flags = packet.extension[12]
+            assert bool(flags & 0x10) == terminal, (channel, stamp, flags)
+            assert bool(flags & 0x40) == (terminal and archive_boundary), (channel, stamp, flags)
+            if not complete and video_frames == frames and samples >= audio_samples:
+                assert time.monotonic() - started < duration, "Unpaced TCP replay ran at the media clock rate"
+                deadline = min(deadline, time.monotonic() + 3)
+        assert video_frames == frames, (video_frames, frames)
+        assert samples == audio_samples, (samples, audio_samples)
+        replay.teardown()
+        assert replay.sender_reports, "No unpaced RTCP Sender Report was received"
+        print(f"PASS finite unpaced JPEG and PCMU replay ({replay.sender_reports} zero-time SRs, "
+              f"{len(byes)} terminal BYEs, archive boundary {archive_boundary})")
+
+
+def check_paced_tcp(uri, start):
+    with interleaved_replay(uri, kinds={b"video", b"audio"}) as replay:
+        started = time.monotonic()
+        first = replay.play(start)
+        video, = [channel for channel, (_, kind, _) in replay.tracks.items() if kind == b"video"]
+        while True:
+            channel, _, extension = replay.read(started + 5)
+            if channel == video and replay_timestamp(extension, replay.sequence) - first[video] >= 1.5:
+                break
+        assert time.monotonic() - started >= 1.35, "Paced TCP replay ran faster than real time"
+        replay.teardown()
+    print("PASS aggregate paced TCP replay follows the media clock")
+
+
+def check_unpaced_udp_order(uri, start):
+    address = urlsplit(uri)
+    client = Rtsp(address.hostname, address.port)
+    receivers, port = udp_pair()
+    # One receiving socket preserves the order in which the Linux loopback
+    # delivers the datagrams from the two negotiated source ports.
+    rtp = receivers[0]
+    rtp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+    rtp.settimeout(4)
+    try:
+        _, sdp = client.request("DESCRIBE", uri, "Accept: application/sdp\r\n")
+        tracks = {}
+        session = None
+        for media in re.split(rb"(?m)^m=", sdp)[1:]:
+            kind, _, _, payload = media.splitlines()[0].split()
+            control = re.search(rb"(?m)^a=control:([^\r\n]+)", media)[1].decode()
+            headers = f"Require: onvif-replay\r\nTransport: RTP/AVP;unicast;client_port={port}-{port + 1}\r\n"
+            if session:
+                headers += f"Session: {session}\r\n"
+            response, _ = client.request("SETUP", uri + "/" + control, headers)
+            session = rtsp_header(response, "Session").split(";")[0]
+            server_port = int(re.search(r"server_port=(\d+)-\d+", rtsp_header(response, "Transport"))[1])
+            tracks[server_port] = kind, int(payload)
+        assert {kind for kind, _ in tracks.values()} == {b"video", b"audio"}
+        replay_play(client, uri, session, start.isoformat(), rate_control=False)
+        last_stamp = 0
+        advanced = set()
+        while advanced != {b"video", b"audio"}:
+            payload, source = rtp.recvfrom(65536)
+            kind, payload_type = tracks[source[1]]
+            packet = ReplayRtp.decode(payload, payload_type)
+            assert packet.archive_ntp >= last_stamp, (kind, packet.archive_ntp, last_stamp)
+            last_stamp = packet.archive_ntp
+            if replay_timestamp(packet.extension, client.sequence) >= start.timestamp() + 1:
+                advanced.add(kind)
+        client.request("TEARDOWN", uri, f"Session: {session}\r\n")
+    finally:
+        client.socket.close()
+        for receiver in receivers:
+            receiver.close()
+    print("PASS aggregate unpaced UDP submission order observed on loopback")
+
+
 def check_replay_label_without_live_osds(soap, recording):
     from media2_osd_smoke import delete_osd, osds
 
@@ -1164,6 +1485,8 @@ def check_replay(soap, first, other):
     check_immediate_ranges(soap, first)
     check_unpaced_tcp(soap, first)
     uri = replay_uri(soap, first)
+    check_slow_immediate_tcp(uri)
+    check_backpressure_cancellation(uri)
     play(uri, utc(2), utc(8), utc(2))
     play(uri, utc(12), utc(20), utc(15))
     play(uri, utc(12), utc(15))
@@ -1177,13 +1500,22 @@ def check_replay(soap, first, other):
 
 @contextmanager
 def running(binary, config, log):
+    # All SOAP and admin helpers below target this fixed loopback port.
+    # Refuse to send fixture mutations to a server left running there.
+    try:
+        existing = socket.create_connection(("127.0.0.1", 8080), timeout=0.25)
+    except ConnectionRefusedError:
+        pass
+    else:
+        existing.close()
+        raise RuntimeError("The recording storage smoke test needs an unused loopback HTTP port 8080")
     with log.open("w+") as output:
         environment = {**os.environ, "TZ": REPLAY_ZONE.key}
         process = subprocess.Popen([str(binary.resolve()), str(config)], stdout=output, stderr=subprocess.STDOUT,
                                    env=environment)
         try:
             wait(process)
-            yield
+            yield process
         except BaseException:
             output.seek(0)
             print("".join(output.readlines()[-160:]))
@@ -1453,11 +1785,14 @@ def check_initial_archive(args, soap, directory):
 
 
 def main(args):
+    check_interleaved_packet_parser()
     soap = Soap(args.contract)
     with tempfile.TemporaryDirectory(prefix="onvif-recording-storage-") as temporary:
         directory = Path(temporary)
         check_shipped_archive(args, soap, directory)
         check_saved_audio_video_archive(args, soap, directory)
+        if not args.search_only:
+            check_finite_replay(soap, args.binary, directory)
         check_initial_archive(args, soap, directory)
         config = directory / "configs"
         configure_recordings(config)

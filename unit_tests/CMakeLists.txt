@@ -38,6 +38,7 @@ add_executable(test_executable
 	pull_point_tests.cpp
 	recording_tests.cpp
 	recording_archive_tests.cpp
+	archive_replay_order_tests.cpp
 	rtsp_metadata_tests.cpp
 	scene_description_tests.cpp
 	server_tests.cpp	
