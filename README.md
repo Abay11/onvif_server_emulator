@@ -321,7 +321,8 @@ Advertised endpoint settings do not configure NAT or firewall rules. See the
 
 `DigitalInputs` is an array of emulated digital inputs. Each entry specifies a
 `Token`, an `InitialState`, and a `GenerateEvent` flag that controls simulated
-event generation for that input. The bundled file seeds two digital inputs,
+event generation for that input. The optional `IdleClosed` flag defaults to
+false (normally open). The bundled file seeds two digital inputs,
 `digital_input0` and `digital_input1`, when `device_io_state.json` is absent.
 
 The optional `RelayOutputs` array seeds the same configuration. Each entry
@@ -338,6 +339,9 @@ This controls service advertisement and does not disable the service handler.
 Use **Input / Output** in the [administration UI](docs/DEVICE_IO.md#administration).
 The emulator saves I/O settings and pending counts in this file. It also stores
 the revision, generated token sequence, port definitions and virtual wiring.
+DeviceIO `SetDigitalInputConfigurations` persists per-input idle polarity
+in `Inputs[].IdleClosed`. Saved inputs without that field use normally open
+polarity. See the [Digital Input SOAP workflow](docs/DEVICE_IO.md#digital-input-configuration).
 Without saved I/O state, legacy configurations without `RelayOutputs` start
 with zero relays and preserve their legacy input tokens, initial states and
 simulation preferences. Saved I/O state takes precedence over both seed arrays,

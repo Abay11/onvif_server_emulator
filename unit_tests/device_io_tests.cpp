@@ -183,6 +183,54 @@ BOOST_AUTO_TEST_CASE(concurrent_saves_and_persistence_failure)
 	BOOST_CHECK_EQUAL(Controller(directory).GetConfiguration().pendingInputs, saved.pendingInputs);
 }
 
+BOOST_AUTO_TEST_CASE(input_idle_states_commit_as_one_update)
+{
+	const auto path = directory / "device_io_state.json";
+	std::ofstream(path) << R"({
+		"Revision": 0, "NextToken": 9, "PendingInputs": 2, "PendingRelays": 1,
+		"Simulation": {"Enabled": false, "AutoGenerateEvents": false, "EventGenerationTimeout": 9},
+		"Inputs": [
+			{"Token": "legacy.input", "InitialState": false, "GenerateEvent": false},
+			{"Token": "digital_input8", "InitialState": false, "GenerateEvent": false}
+		],
+		"Relays": [{"Token": "relay", "Monostable": false, "DelayMilliseconds": 1000,
+			"IdleClosed": false, "Inputs": ["legacy.input", "digital_input8"]}]
+	})";
+	Controller controller(directory);
+	BOOST_CHECK(!controller.GetSnapshot()->inputs[0].idleClosed);
+	BOOST_CHECK(!controller.GetSnapshot()->inputs[0].active);
+	controller.SetRelayState("relay", true);
+	BOOST_CHECK(controller.GetSnapshot()->inputs[0].active);
+
+	controller.SetInputIdleStates({{"legacy.input", true}, {"digital_input8", true}});
+	const auto saved = controller.GetSnapshot();
+	BOOST_CHECK(saved->inputs[0].idleClosed);
+	BOOST_CHECK(saved->inputs[1].idleClosed);
+	BOOST_CHECK(!saved->inputs[0].active);
+	BOOST_CHECK_EQUAL(controller.GetConfiguration().revision, 1);
+	controller.SetInputIdleStates({{"legacy.input", true}, {"digital_input8", std::nullopt}});
+	BOOST_CHECK(controller.GetSnapshot() == saved);
+	BOOST_CHECK_EQUAL(controller.GetConfiguration().revision, 1);
+	BOOST_CHECK_THROW(controller.SetInputIdleStates({{"digital_input8", false}, {"missing", std::nullopt}}),
+			UnknownDigitalInput);
+	BOOST_CHECK(controller.GetSnapshot() == saved);
+
+	const auto backup = directory / "saved.json";
+	fs::rename(path, backup);
+	fs::create_directory(path);
+	BOOST_CHECK_THROW(controller.SetInputIdleStates({{"legacy.input", false}}), std::exception);
+	BOOST_CHECK(controller.GetSnapshot() == saved);
+	BOOST_CHECK_EQUAL(controller.GetConfiguration().revision, 1);
+	fs::remove(path);
+	fs::rename(backup, path);
+
+	const auto restarted = Controller(directory).GetSnapshot();
+	BOOST_CHECK(restarted->inputs[0].idleClosed);
+	BOOST_CHECK(restarted->inputs[0].active);
+	BOOST_CHECK(restarted->inputs[1].idleClosed);
+	BOOST_CHECK(restarted->inputs[1].active);
+}
+
 BOOST_AUTO_TEST_CASE(contacts_fan_out_and_rewire_while_closed)
 {
 	const Controller::Time now{};

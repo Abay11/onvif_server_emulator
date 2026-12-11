@@ -61,8 +61,9 @@ void ReadInputs(Configuration& config, const Tree& tree)
 	{
 		if (!key.empty())
 			throw std::invalid_argument("Expected an array of Digital Inputs");
-		config.inputs.push_back(
-				{input.get<std::string>("Token"), input.get<bool>("InitialState"), input.get<bool>("GenerateEvent")});
+		const auto idleClosed = input.get_child_optional("IdleClosed");
+		config.inputs.push_back({input.get<std::string>("Token"), input.get<bool>("InitialState"),
+				input.get<bool>("GenerateEvent"), idleClosed && idleClosed->get_value<bool>()});
 	}
 }
 
@@ -258,6 +259,27 @@ void Controller::SetRelaySettings(std::string_view token, RelaySettings settings
 	});
 }
 
+void Controller::SetInputIdleStates(const InputIdleStatesByToken& settings, Time now)
+{
+	Invoke([&] {
+		auto candidate = config_;
+		bool changed = false;
+		for (const auto& [token, idleClosed] : settings)
+		{
+			const auto input = std::ranges::find(candidate.inputs, token, &Input::token);
+			if (input == candidate.inputs.end())
+				throw UnknownDigitalInput();
+			if (idleClosed && *idleClosed != input->idleClosed)
+			{
+				input->idleClosed = *idleClosed;
+				changed = true;
+			}
+		}
+		if (changed)
+			Commit(std::move(candidate), now);
+	});
+}
+
 void Controller::Commit(Configuration candidate, Time now)
 {
 	Validate(candidate);
@@ -363,7 +385,8 @@ void Controller::Refresh(Time now)
 			runtime.automatic.reset();
 		else if (!runtime.automatic)
 			runtime.automatic = now + config_.simulation.interval;
-		current->inputs.push_back({input.token, runtime.pulse.has_value() || (wired ? contact->second : runtime.baseline)});
+		const bool active = wired ? (contact->second != input.idleClosed) : runtime.baseline;
+		current->inputs.push_back({input.token, runtime.pulse.has_value() || active, input.idleClosed});
 	}
 	const auto previous = snapshot_.exchange(current);
 	if (onChange_)
@@ -417,6 +440,7 @@ void Controller::Persist(const Configuration& candidate) const
 		item.put("Token", input.token);
 		item.put("InitialState", input.initial);
 		item.put("GenerateEvent", input.automatic);
+		item.put("IdleClosed", input.idleClosed);
 		inputs.push_back({"", std::move(item)});
 	}
 	if (!inputs.empty())

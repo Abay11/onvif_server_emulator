@@ -26,6 +26,7 @@ struct Input
 	std::string token;
 	bool initial = false;
 	bool automatic = true;
+	bool idleClosed = false;
 };
 
 inline constexpr std::chrono::milliseconds MinRelayDelay{1};
@@ -61,6 +62,7 @@ struct Simulation
 
 using Wiring = std::map<std::string, std::vector<std::string>>;
 using RelaySettingsByToken = std::map<std::string, RelaySettings>;
+using InputIdleStatesByToken = std::map<std::string, std::optional<bool>>;
 
 struct Configuration
 {
@@ -76,6 +78,7 @@ struct InputState
 {
 	std::string token;
 	bool active;
+	bool idleClosed = false;
 };
 
 struct RelayState
@@ -94,6 +97,13 @@ struct Snapshot
 struct UnknownRelay : std::invalid_argument
 {
 	UnknownRelay() : std::invalid_argument("Unknown Relay Output token")
+	{
+	}
+};
+
+struct UnknownDigitalInput : std::invalid_argument
+{
+	UnknownDigitalInput() : std::invalid_argument("Unknown Digital Input token")
 	{
 	}
 };
@@ -118,6 +128,7 @@ public:
 	void Start(const std::shared_ptr<event::EventSource>& executor, OnChange onChange = {});
 	void Shutdown();
 	std::shared_ptr<const Snapshot> GetSnapshot() const;
+	void SetInputIdleStates(const InputIdleStatesByToken& settings, Time now = Clock::now());
 	void SetRelaySettings(std::string_view token, RelaySettings settings, Time now = Clock::now());
 	void SetRelayState(std::string_view token, bool active, Time now = Clock::now());
 	bool RunOnce(std::string_view token, Time now = Clock::now());

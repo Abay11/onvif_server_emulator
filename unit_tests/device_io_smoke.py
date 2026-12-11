@@ -12,13 +12,15 @@ from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
 from urllib.request import Request
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 from event_delivery_smoke import A, S, T, TOPICS, W, call, pull, topic_filter, CONCRETE_SET
 
 DEVICE = "http://www.onvif.org/ver10/device/wsdl"
 IO = "http://www.onvif.org/ver10/deviceIO/wsdl"
 IO_ACTION = "http://www.onvif.org/ver10/deviceio/wsdl"
+INPUT_OPTIONS = "GetDigitalInputConfigurationOptions"
+SET_INPUTS = "SetDigitalInputConfigurations"
 INPUT_TOPIC = "tns1:Device/Trigger/DigitalInput"
 RELAY_TOPIC = "tns1:Device/Trigger/Relay"
 
@@ -29,6 +31,11 @@ def soap(host, port, operation, parameters="", *, io=True, device_body=False, st
     route = "deviceio_service" if io else "device_service"
     request = (f'<s:Envelope xmlns:s="{S}" xmlns:q="{wrapper}" xmlns:tt="{T}">'
                f'<s:Body><q:{operation}>{parameters}</q:{operation}></s:Body></s:Envelope>')
+    if schemas and operation in (INPUT_OPTIONS, "GetDigitalInputs", SET_INPUTS):
+        from lxml import etree
+
+        request_body, = etree.fromstring(request.encode()).find(f"{{{S}}}Body")
+        schemas[IO].validate(request_body)
     connection = http.client.HTTPConnection(host, port, timeout=10)
     try:
         connection.request("POST", f"/onvif/{route}", request, {
@@ -73,6 +80,19 @@ def set_relay(host, port, token, active, io=True, *, schemas=None, status=200):
     return soap(host, port, "SetRelayOutputState", parameters, io=io, device_body=True, schemas=schemas, status=status)
 
 
+def input_idle_states(host, port, schemas):
+    response = soap(host, port, "GetDigitalInputs", schemas=schemas)
+    return {element.attrib["token"]: element.attrib["IdleState"] for element in response}
+
+
+def set_input_idle_states(host, port, settings, schemas, status=200):
+    arguments = []
+    for token, state in settings:
+        idle = f" IdleState={quoteattr(state)}" if state is not None else ""
+        arguments.append(f"<q:DigitalInputs token={quoteattr(token)}{idle}/>")
+    return soap(host, port, SET_INPUTS, "".join(arguments), status=status, schemas=schemas)
+
+
 def check_contract(host, port, schemas):
     inputs, relays = inventory(host, port, schemas=schemas)
     options = soap(host, port, "GetRelayOutputOptions", schemas=schemas)
@@ -80,9 +100,46 @@ def check_contract(host, port, schemas):
     capabilities = soap(host, port, "GetServiceCapabilities", schemas=schemas)
     counts, = capabilities
     assert (int(counts.get("DigitalInputs")), int(counts.get("RelayOutputs"))) == (len(inputs), len(relays))
+    assert counts.get("DigitalInputOptions") == "true"
+    for parameters in ["", *(f"<q:Token>{escape(token)}</q:Token>" for token in inputs)]:
+        response = soap(host, port, INPUT_OPTIONS, parameters, schemas=schemas)
+        assert response.tag == f"{{{IO}}}{INPUT_OPTIONS}Response"
+        options, = response
+        assert options.tag == f"{{{IO}}}DigitalInputOptions"
+        assert [(state.tag, state.text) for state in options] == [
+            (f"{{{IO}}}IdleState", "open"), (f"{{{IO}}}IdleState", "closed")]
+    missing_input = soap(host, port, INPUT_OPTIONS, "<q:Token>missing-input</q:Token>",
+                         status=400, schemas=schemas)
+    assert missing_input.tag == f"{{{S}}}Fault"
+    code = missing_input.find(f"{{{S}}}Code")
+    assert code.findtext(f"{{{S}}}Value") == "s:Sender"
+    assert code.findtext(f"{{{S}}}Subcode/{{{S}}}Value") == "ter:InvalidArgVal"
+    assert code.findtext(f"{{{S}}}Subcode/{{{S}}}Subcode/{{{S}}}Value") == "ter:NoConfig"
     fault = set_relay(host, port, "missing-relay", True, schemas=schemas, status=400)
     assert fault.findtext(f"{{{S}}}Code/{{{S}}}Subcode/{{{S}}}Subcode/{{{S}}}Value") == "ter:RelayToken"
     print("PASS DeviceIO inventory, options, capabilities, compatibility operations and fault")
+
+
+def check_input_settings(host, port, inputs, schemas):
+    first, second = inputs
+    expected = {first: "open", second: "open"}
+    assert input_idle_states(host, port, schemas) == expected
+    response = set_input_idle_states(host, port, [(first, "closed"), (second, None)], schemas)
+    assert response.tag == f"{{{IO}}}{SET_INPUTS}Response" and not len(response) and not response.text
+    expected[first] = "closed"
+    assert input_idle_states(host, port, schemas) == expected
+    for token, fault_type in ((second, "SettingsInvalid"), ("missing-input", "NoConfig")):
+        settings = [(second, "closed"), (token, "open")]
+        fault = set_input_idle_states(host, port, settings, schemas, status=400)
+        code = fault.find(f"{{{S}}}Code")
+        assert code.findtext(f"{{{S}}}Value") == "s:Sender"
+        assert code.findtext(f"{{{S}}}Subcode/{{{S}}}Value") == "ter:InvalidArgVal"
+        assert code.findtext(f"{{{S}}}Subcode/{{{S}}}Subcode/{{{S}}}Value") == f"ter:{fault_type}"
+        if fault_type == "SettingsInvalid":
+            assert fault.findtext(f"{{{S}}}Detail/{{{IO}}}Token") == token
+        assert input_idle_states(host, port, schemas) == expected
+    set_input_idle_states(host, port, [(first, "open")], schemas)
+    print("PASS Digital Input configuration readback and atomic SOAP faults")
 
 
 def io_properties(messages, operation):
@@ -400,7 +457,7 @@ def observe_video(frames, payload, expected):
     raise AssertionError((expected, observed))
 
 
-def check_active_workflow(host, port, ports, relay, log, browser=False, file_video=False, mixed_video=False):
+def check_active_workflow(host, port, ports, relay, log, schemas, browser=False, file_video=False, mixed_video=False):
     from jpeg_video_smoke import RESOLUTION, crop, decode, jpeg_frames, video_packets
     from media_profile_lifecycle_smoke import uri
     from metadata_configuration_smoke import M2, soap as media
@@ -494,6 +551,16 @@ def check_active_workflow(host, port, ports, relay, log, browser=False, file_vid
             if browser:
                 expected_label = "Closed" if active else "Open"
                 wait.until(lambda driver: driver.find_element("css selector", relay_selector).text.startswith(expected_label))
+        for idle, logical_state in (("closed", "true"), ("open", "false")):
+            set_input_idle_states(host, port, [(inputs[0], idle)], schemas)
+            expected = {(INPUT_TOPIC, inputs[0]): logical_state}
+            assert io_properties(pull(url), "Changed") == expected
+            document = reader.document(changed=True)
+            assert io_properties(document.findall(f".//{{{W}}}NotificationMessage"), "Changed") == expected
+            revision = admin_io()["revision"]
+            set_input_idle_states(host, port, [(inputs[0], idle)], schemas)
+            assert admin_io()["revision"] == revision
+            assert not pull(url, timeout="PT0S")
     print("PASS synchronized SOAP actuation, I/O status, PullPoint, RTSP metadata and decoded live video")
     if mixed_video:
         print("PASS open synthetic and JPEG file channels reflected the same relay command")
@@ -668,6 +735,7 @@ def workflow(binary, schemas, network=False, browser=False, file_video=False, mi
             assert [entry["token"] for entry in admin_io()["relays"]] == starting_relays
             assert [entry["token"] for entry in admin_io(suffix="/status")["relays"]] == starting_relays
             check_contract(host, port, schemas)
+            check_input_settings(host, port, starting_inputs, schemas)
             result = save_io(inputs=3, relays=1)
             assert (result["pendingInputs"], result["pendingRelays"]) == (3, 1)
             assert inventory(host, port) == (starting_inputs, starting_relays)
@@ -688,13 +756,15 @@ def workflow(binary, schemas, network=False, browser=False, file_video=False, mi
                 overlay = {key: value for key, value in template.items()
                            if key not in {"token", "x", "y", "dateFormat", "timeFormat"}}
                 admin_change(admin_source(), "create", overlay=overlay)
-            check_active_workflow(host, port, ports, relay, config.parent / "server.log",
+            check_active_workflow(host, port, ports, relay, config.parent / "server.log", schemas,
                                   browser, file_video, mixed_video)
             if browser:
                 check_web_relay_modes(host, port, ports, relay, schemas)
+            set_input_idle_states(host, port, [(ports[2], "closed")], schemas)
 
         with running(str(binary.resolve()), config):
             assert inventory(host, port) == (ports, relays)
+            assert input_idle_states(host, port, schemas) == dict(zip(ports, ("open", "open", "closed")))
             assert [(item["token"], item["inputs"]) for item in admin_io()["relays"]] == [(relay, ports[:2])]
             assert osd_bindings(osds(token=token)[0]) == bindings
             if browser:

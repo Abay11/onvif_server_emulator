@@ -21,6 +21,55 @@ in the Device Management namespace. These forms follow the WSDL message
 definitions where the specification's request summaries differ. Both
 endpoints share relay tokens, settings and logical state.
 
+## Digital Input configuration
+
+Clients can send `GetDigitalInputConfigurationOptions` to
+`POST /onvif/deviceio_service` with `READ_SYSTEM` access. Use a token from
+`GetDigitalInputs`, or omit `Token` for the device-wide options. An unknown
+token returns the SOAP Sender fault `ter:InvalidArgVal / ter:NoConfig`.
+
+```xml
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <GetDigitalInputConfigurationOptions xmlns="http://www.onvif.org/ver10/deviceIO/wsdl">
+      <Token>digital_input0</Token>
+    </GetDigitalInputConfigurationOptions>
+  </s:Body>
+</s:Envelope>
+```
+
+Send the request as `application/soap+xml` using the server's configured
+authentication. The response contains one `DigitalInputOptions` element with
+two `IdleState` elements, `open` and `closed`. DeviceIO advertises
+`DigitalInputOptions=true` through `GetServiceCapabilities` and through
+Device Management `GetServices` when capabilities are requested.
+
+Use `SetDigitalInputConfigurations` with `ACTUATE` access to set the idle
+state for one or more running inputs.
+
+```xml
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <SetDigitalInputConfigurations xmlns="http://www.onvif.org/ver10/deviceIO/wsdl">
+      <DigitalInputs token="digital_input0" IdleState="open"/>
+    </SetDigitalInputConfigurations>
+  </s:Body>
+</s:Envelope>
+```
+
+Successful requests return HTTP 200 with an empty
+`SetDigitalInputConfigurationsResponse` element. Omit an input's `IdleState`
+to keep its value. Unknown tokens return `ter:NoConfig`. Invalid idle values
+and duplicate tokens return `ter:SettingsInvalid` with the offending token in
+`s:Detail/tmd:Token`. A fault discards the entire update.
+
+`GetDigitalInputs` returns the configured `IdleState` attribute for each
+input. Settings apply immediately and survive restart in
+`device_io_state.json`. The optional per-input `IdleClosed` field defaults
+to false (`open`) in older configurations.
+
+## Relay simulation
+
 The simulated relays support bistable and monostable modes, and either idle
 polarity. Monostable delays range from 1 ms to 120 seconds and are rounded to
 the nearest millisecond. Bistable settings ignore the delay value.
@@ -29,7 +78,7 @@ the nearest millisecond. Bistable settings ignore the delay value.
 
 | Topic | Source | `LogicalState` |
 | --- | --- | --- |
-| `tns1:Device/Trigger/DigitalInput` | `InputToken` | `xsd:boolean`, with `true` for a closed input circuit |
+| `tns1:Device/Trigger/DigitalInput` | `InputToken` | `xsd:boolean`, with `true` for an active input and `false` at idle |
 | `tns1:Device/Trigger/Relay` | `RelayToken` | `tt:RelayLogicalState`, with `active` or `inactive` |
 
 Both topics use the ONVIF topic namespace `http://www.onvif.org/ver10/topics`.
@@ -68,10 +117,12 @@ physical contact and the logical state. These commands and timer expiry
 publish relay and linked-input property changes to matching ONVIF subscribers.
 
 Select each Digital Input that a relay should drive. Any closed linked
-contact activates the input and the input releases when all its contacts
-open. Automatic toggling applies to unwired inputs. **Run once** applies a
-two-second pulse to an inactive input. An input stays active at pulse expiry
-while a linked contact is still closed.
+contact closes the input's effective contact. For an input configured
+`open`, a closed contact is active. For an input configured `closed`,
+the input becomes active when all linked contacts open. Automatic toggling
+applies to unwired inputs. **Run once** applies a two-second pulse to an
+inactive input. On pulse expiry, the effective contact and idle polarity
+determine the state of a wired input.
 
 ## Validation
 

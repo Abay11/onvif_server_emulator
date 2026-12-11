@@ -13,8 +13,10 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
+#include <algorithm>
 #include <cmath>
 #include <format>
+#include <glib.h>
 #include <regex>
 
 // List of implemented methods
@@ -40,7 +42,7 @@ pt::ptree DeviceIOCapabilities(IOnvifServer& server)
 	const auto state = configs && configs->device_io ? configs->device_io->GetSnapshot() : nullptr;
 	attributes.put("DigitalInputs", state ? state->inputs.size() : 0);
 	attributes.put("RelayOutputs", state ? state->relays.size() : 0);
-	attributes.put("DigitalInputOptions", false);
+	attributes.put("DigitalInputOptions", true);
 	pt::ptree result;
 	result.put_child("<xmlattr>", std::move(attributes));
 	return result;
@@ -104,10 +106,17 @@ using auth::SECURITY_LEVELS;
 using device_io::RelayMode;
 using device_io::RelaySettings;
 constexpr auto DeviceIoAction = "http://www.onvif.org/ver10/deviceio/wsdl";
+constexpr auto GetDigitalInputOptions = "GetDigitalInputConfigurationOptions";
+constexpr auto SetDigitalInputConfigurations = "SetDigitalInputConfigurations";
+
+struct InvalidDigitalInputSettings
+{
+	std::string token;
+};
 
 SECURITY_LEVELS IoAccess(std::string_view operation)
 {
-	if (operation == "GetDigitalInputs")
+	if (operation == "GetDigitalInputs" || operation == GetDigitalInputOptions)
 		return SECURITY_LEVELS::READ_SYSTEM;
 	if (operation == "GetRelayOutputs")
 		return SECURITY_LEVELS::READ_MEDIA;
@@ -120,6 +129,34 @@ struct ModeError : std::invalid_argument
 {
 	using std::invalid_argument::invalid_argument;
 };
+
+device_io::InputIdleStatesByToken ReadDigitalInputSettings(ArgumentReader& args)
+{
+	device_io::InputIdleStatesByToken settings;
+	while (const auto input = args.Optional("DigitalInputs", SERVICE_URI::DEVICEIO))
+	{
+		input->Contents(true);
+		const auto& node = input->Node();
+		const auto token = node.get_optional<std::string>("<xmlattr>.token");
+		if (!token || !g_utf8_validate(token->data(), token->size(), nullptr) ||
+				g_utf8_strlen(token->data(), token->size()) > 64)
+			throw RequestFault::InvalidArgs;
+		const auto idleState = node.get_optional<std::string>("<xmlattr>.IdleState");
+		std::optional<bool> idleClosed;
+		if (idleState)
+		{
+			if (*idleState != "open" && *idleState != "closed")
+				throw InvalidDigitalInputSettings{*token};
+			idleClosed = *idleState == "closed";
+		}
+		if (!settings.emplace(*token, idleClosed).second)
+			throw InvalidDigitalInputSettings{*token};
+	}
+	args.Finish();
+	if (settings.empty())
+		throw RequestFault::InvalidArgs;
+	return settings;
+}
 
 std::chrono::milliseconds ReadDelay(const std::string& duration, RelayMode mode)
 {
@@ -206,6 +243,15 @@ public:
 		{
 			AddRequestFault(body, fault);
 		}
+		catch (const device_io::UnknownDigitalInput& fault)
+		{
+			AddFault(body, "s:Sender", "ter:InvalidArgVal", "ter:NoConfig", fault.what());
+		}
+		catch (const InvalidDigitalInputSettings& fault)
+		{
+			AddFault(body, "s:Sender", "ter:InvalidArgVal", "ter:SettingsInvalid", "Invalid Digital Input settings");
+			body.put("s:Fault.s:Detail.tmd:Token", fault.token);
+		}
 		catch (const device_io::UnknownRelay& fault)
 		{
 			AddFault(body, "s:Sender", "ter:InvalidArgVal", "ter:RelayToken", fault.what());
@@ -221,7 +267,7 @@ public:
 		catch (const std::system_error&)
 		{
 			writer = utility::http::ServerErrorDefaultWriter;
-			AddFault(body, "s:Receiver", "ter:Action", "", "Could not persist relay settings");
+			AddFault(body, "s:Receiver", "ter:Action", "", "Could not persist device I/O settings");
 		}
 		pt::ptree root;
 		root.add_child("s:Envelope", envelope);
@@ -248,8 +294,31 @@ private:
 				{
 					pt::ptree entity;
 					entity.put("<xmlattr>.token", input.token);
+					entity.put("<xmlattr>.IdleState", input.idleClosed ? "closed" : "open");
 					result.add_child("tmd:DigitalInputs", entity);
 				}
+		}
+		else if (name() == GetDigitalInputOptions)
+		{
+			const auto selected = args.Optional("Token", SERVICE_URI::DEVICEIO);
+			args.Finish();
+			if (selected)
+			{
+				const auto token = selected->Text(64);
+				const auto state = controller ? controller->GetSnapshot() : nullptr;
+				if (!state || std::ranges::find(state->inputs, token, &device_io::InputState::token) == state->inputs.end())
+					throw device_io::UnknownDigitalInput();
+			}
+			auto& options = result.put_child("tmd:DigitalInputOptions", {});
+			options.add("tmd:IdleState", "open");
+			options.add("tmd:IdleState", "closed");
+		}
+		else if (name() == SetDigitalInputConfigurations)
+		{
+			const auto settings = ReadDigitalInputSettings(args);
+			if (!controller)
+				throw device_io::UnknownDigitalInput();
+			controller->SetInputIdleStates(settings);
 		}
 		else if (name() == "GetRelayOutputs")
 		{
@@ -341,8 +410,9 @@ DeviceIOService::DeviceIOService(const std::string& service_uri, const std::stri
 {
 	for (const auto& operation : {GetVideoSources, GetAudioSources, GetAudioOutputs})
 		requestHandlers_.push_back(std::make_shared<DeviceIOHandler>(xml_namespaces_, configs_ptree_, srv, operation));
-	for (const auto* operation : {"GetServiceCapabilities", "GetDigitalInputs", "GetRelayOutputs", "GetRelayOutputOptions",
-			"SetRelayOutputState", "SetRelayOutputSettings"})
+	for (const auto* operation : {"GetServiceCapabilities", "GetDigitalInputs", GetDigitalInputOptions,
+			SetDigitalInputConfigurations, "GetRelayOutputs", "GetRelayOutputOptions", "SetRelayOutputState",
+			"SetRelayOutputSettings"})
 		requestHandlers_.push_back(MakeDeviceIoHandler(xml_namespaces_, configs_ptree_, srv, operation, true));
 }
 

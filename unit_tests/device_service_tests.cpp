@@ -18,6 +18,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <boost/algorithm/hex.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <boost/uuid/random_generator.hpp>
@@ -25,6 +26,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <openssl/evp.h>
 
 namespace pt = boost::property_tree;
 
@@ -929,9 +931,10 @@ BOOST_AUTO_TEST_CASE(device_io_shares_inventory_settings_and_state_across_servic
 	const auto initial = controller->GetConfiguration();
 	const auto token = initial.relays.front().token;
 	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, true, false, {}, controller);
-	char nonce = 'A';
-	const auto user = [&] { return UsernameToken("u", "u1", nonce++); };
-	const auto oper = [&] { return UsernameToken("o", "o1", nonce++); };
+	const std::string_view nonceAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::size_t nonce = 0;
+	const auto user = [&] { return UsernameToken("u", "u1", nonceAlphabet.at(nonce++)); };
+	const auto oper = [&] { return UsernameToken("o", "o1", nonceAlphabet.at(nonce++)); };
 	const auto call = [&](bool io, std::string action, const std::string& operation,
 			const std::string& header = {}, const std::string& code = "200") {
 		const auto response = endpoint.client->request("POST", io ? "/onvif/deviceio_service" : "/onvif/device_service",
@@ -946,7 +949,15 @@ BOOST_AUTO_TEST_CASE(device_io_shares_inventory_settings_and_state_across_servic
 	const auto& attributes = caps.get_child("tmd:GetServiceCapabilitiesResponse.tmd:Capabilities.<xmlattr>");
 	BOOST_CHECK_EQUAL(attributes.get<int>("DigitalInputs"), 2);
 	BOOST_CHECK_EQUAL(attributes.get<int>("RelayOutputs"), 1);
-	BOOST_CHECK(!attributes.get<bool>("DigitalInputOptions"));
+	BOOST_CHECK(attributes.get<bool>("DigitalInputOptions"));
+	const auto services = call(false, "GetServices",
+			"<d:GetServices><d:IncludeCapability>true</d:IncludeCapability></d:GetServices>", user());
+	const auto& entries = services.get_child("tds:GetServicesResponse");
+	const auto deviceIo = std::ranges::find_if(entries, [](const auto& entry) {
+		return entry.second.template get<std::string>("tds:Namespace") == osrv::SERVICE_URI::DEVICEIO;
+	});
+	BOOST_REQUIRE(deviceIo != entries.end());
+	BOOST_CHECK(deviceIo->second.get<bool>("tds:Capabilities.tmd:Capabilities.<xmlattr>.DigitalInputOptions"));
 	const auto legacy = call(false, "GetCapabilities", "<d:GetCapabilities/>");
 	const auto& device = legacy.get_child("tds:GetCapabilitiesResponse.tds:Capabilities");
 	BOOST_CHECK_EQUAL(device.get<int>("tt:Device.tt:IO.tt:InputConnectors"), 2);
@@ -957,6 +968,40 @@ BOOST_AUTO_TEST_CASE(device_io_shares_inventory_settings_and_state_across_servic
 	BOOST_CHECK_EQUAL(inputs.get_child("tmd:GetDigitalInputsResponse").size(), 2);
 	const auto denied = call(true, "GetDigitalInputs", "<i:GetDigitalInputs/>", {}, "400");
 	BOOST_CHECK_EQUAL(denied.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:NotAuthorized");
+
+	const std::string inputOptions = "GetDigitalInputConfigurationOptions";
+	const auto queryInput = [&](const std::string& args, const std::string& status = "200") {
+		return call(true, inputOptions, "<i:" + inputOptions + ">" + args + "</i:" + inputOptions + ">", user(), status);
+	};
+	const auto checkIdleState = [](const pt::ptree& response) {
+		const auto& options = response.get_child("tmd:GetDigitalInputConfigurationOptionsResponse");
+		BOOST_REQUIRE_EQUAL(options.size(), 1);
+		const auto& states = options.get_child("tmd:DigitalInputOptions");
+		BOOST_REQUIRE_EQUAL(states.size(), 2);
+		auto state = states.begin();
+		BOOST_CHECK_EQUAL(state->first, "tmd:IdleState");
+		BOOST_CHECK_EQUAL(state++->second.data(), "open");
+		BOOST_CHECK_EQUAL(state->first, "tmd:IdleState");
+		BOOST_CHECK_EQUAL(state->second.data(), "closed");
+	};
+	const auto checkNoConfig = [](const pt::ptree& response) {
+		const auto& code = response.get_child("s:Fault.s:Code");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Value"), "s:Sender");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Value"), "ter:InvalidArgVal");
+		BOOST_CHECK_EQUAL(code.get<std::string>("s:Subcode.s:Subcode.s:Value"), "ter:NoConfig");
+	};
+	const auto inputToken = "<i:Token>" + initial.inputs.front().token + "</i:Token>";
+	checkIdleState(queryInput(inputToken));
+	checkIdleState(queryInput(""));
+	checkNoConfig(queryInput("<i:Token/>", "400"));
+	checkNoConfig(queryInput("<i:Token>missing-input</i:Token>", "400"));
+	for (const auto& [args, subcode] : {std::pair{inputToken + inputToken, "ter:InvalidArgs"},
+			 std::pair{std::string{"<t:Token>digital_input0</t:Token>"}, "ter:TagMismatch"},
+			 std::pair{"<i:Token>" + std::string(65, 'x') + "</i:Token>", "ter:InvalidArgs"}})
+	{
+		const auto response = queryInput(args, "400");
+		BOOST_CHECK_EQUAL(response.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), subcode);
+	}
 
 	const auto options = call(true, "GetRelayOutputOptions", "<i:GetRelayOutputOptions/>");
 	const auto& option = options.get_child("tmd:GetRelayOutputOptionsResponse.tmd:RelayOutputOptions");
@@ -1013,6 +1058,117 @@ BOOST_AUTO_TEST_CASE(device_io_shares_inventory_settings_and_state_across_servic
 	BOOST_CHECK_EQUAL(configured.get<std::string>("tt:DelayTime"), "PT0.5S");
 	BOOST_CHECK_EQUAL(configured.get<std::string>("tt:IdleState"), "open");
 	BOOST_CHECK(!controller->GetSnapshot()->relays[0].closed);
+
+	const std::string setInputsOperation = "SetDigitalInputConfigurations";
+	const auto setInputs = [&](const std::string& elements, const std::string& header,
+			const std::string& status = "200") {
+		return call(true, setInputsOperation, "<i:" + setInputsOperation + ">" + elements +
+				"</i:" + setInputsOperation + ">", header, status);
+	};
+	const auto inputSettings = [](const std::string& token, const std::string& idle) {
+		return "<i:DigitalInputs token='" + token + "'" + idle + "/>";
+	};
+	const auto& first = initial.inputs[0].token;
+	const auto& second = initial.inputs[1].token;
+	const auto closed = inputSettings(first, " IdleState='closed'");
+	const auto open = inputSettings(first, " IdleState='open'");
+	const auto secondClosed = inputSettings(second, " IdleState='closed'");
+	const auto deniedSetting = setInputs(closed, user(), "400");
+	BOOST_CHECK_EQUAL(deniedSetting.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:NotAuthorized");
+	const auto savedInputs = setInputs(closed + secondClosed, oper());
+	BOOST_CHECK(savedInputs.get_child("tmd:SetDigitalInputConfigurationsResponse").empty());
+	setInputs(open + inputSettings(second, ""), oper());
+	const auto readInputs = call(true, "GetDigitalInputs", "<i:GetDigitalInputs/>", user());
+	std::map<std::string, std::string> idleStates;
+	for (const auto& [element, input] : readInputs.get_child("tmd:GetDigitalInputsResponse"))
+	{
+		BOOST_CHECK_EQUAL(element, "tmd:DigitalInputs");
+		idleStates.emplace(input.get<std::string>("<xmlattr>.token"), input.get<std::string>("<xmlattr>.IdleState"));
+	}
+	BOOST_CHECK_EQUAL(idleStates.at(first), "open");
+	BOOST_CHECK_EQUAL(idleStates.at(second), "closed");
+	const auto committed = controller->GetSnapshot();
+	checkNoConfig(setInputs(closed + inputSettings("missing-input", ""), oper(), "400"));
+	for (const auto& invalid : {inputSettings(second, " IdleState='active'"), closed})
+	{
+		const auto fault = setInputs(closed + invalid, oper(), "400");
+		BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgVal");
+		BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:SettingsInvalid");
+		BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Detail.tmd:Token"), invalid == closed ? first : second);
+	}
+	const auto empty = setInputs("", oper(), "400");
+	BOOST_CHECK_EQUAL(empty.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgs");
+	BOOST_CHECK(controller->GetSnapshot() == committed);
+
+	const auto running = controller->GetConfiguration();
+	controller->Save(running.revision, 0, running.pendingRelays, running.simulation, {});
+	checkIdleState(queryInput(inputToken));
+	auto restarted = std::make_shared<osrv::device_io::Controller>(config.directory);
+	BOOST_REQUIRE(restarted->GetSnapshot()->inputs.empty());
+	DeviceEndpoint restartedEndpoint({}, osrv::AUTH_SCHEME::NONE, true, false, {}, restarted);
+	const auto queryAfterRestart = [&](const std::string& args, const std::string& status) {
+		return RecordingBody(restartedEndpoint.client->request("POST", "/onvif/deviceio_service",
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
+				"xmlns:i='http://www.onvif.org/ver10/deviceIO/wsdl'><s:Body><i:" + inputOptions + ">" + args +
+				"</i:" + inputOptions + "></s:Body></s:Envelope>",
+				{{"Connection", "close"}, {"Content-Type", "application/soap+xml"}}), status);
+	};
+	checkIdleState(queryAfterRestart("", "200"));
+	checkNoConfig(queryAfterRestart(inputToken, "400"));
+}
+
+BOOST_AUTO_TEST_CASE(device_io_digital_input_configuration_accepts_digest_without_action)
+{
+	auto controller = std::make_shared<osrv::device_io::Controller>("../../server_configs");
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::DIGEST, true, false, {}, controller);
+	const std::string path = "/onvif/deviceio_service";
+	const auto getOptions = "<GetDigitalInputConfigurationOptions xmlns='http://www.onvif.org/ver10/deviceIO/wsdl'>"
+			"<Token>digital_input0</Token></GetDigitalInputConfigurationOptions>";
+	const auto setInput = "<SetDigitalInputConfigurations xmlns='http://www.onvif.org/ver10/deviceIO/wsdl'>"
+			"<DigitalInputs token='digital_input0' IdleState='open'/></SetDigitalInputConfigurations>";
+	const auto send = [&](const std::string& operation, const std::string& authorization = {}) {
+		SimpleWeb::CaseInsensitiveMultimap headers{
+				{"Connection", "close"}, {"Content-Type", "application/soap+xml; charset=utf-8"}};
+		if (!authorization.empty())
+			headers.emplace("Authorization", authorization);
+		return endpoint.client->request("POST", path,
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope'><s:Body>" + operation +
+				"</s:Body></s:Envelope>", headers);
+	};
+	const auto challenge = send(setInput);
+	BOOST_REQUIRE(challenge->status_code.starts_with("401 "));
+	const auto challenges = challenge->header.equal_range("WWW-Authenticate");
+	const auto md5 = std::find_if(challenges.first, challenges.second, [](const auto& header) {
+		return header.second.starts_with("Digest algorithm=MD5,");
+	});
+	BOOST_REQUIRE(md5 != challenges.second);
+	const auto parameters = utility::digest::extract_DA(md5->second);
+	BOOST_REQUIRE(!parameters.nonce.empty());
+	BOOST_REQUIRE(!parameters.realm.empty());
+
+	const auto hash = [](const std::string& input) {
+		unsigned char digest[EVP_MAX_MD_SIZE];
+		unsigned int size = 0;
+		BOOST_REQUIRE_EQUAL(EVP_Digest(input.data(), input.size(), digest, &size, EVP_md5(), nullptr), 1);
+		std::string output;
+		boost::algorithm::hex_lower(digest, digest + size, std::back_inserter(output));
+		return output;
+	};
+	const auto authorize = [&](const std::string& password, const std::string& nonceCount) {
+		const auto response = hash(hash("a:" + parameters.realm + ":" + password) +
+				":" + parameters.nonce + ":" + nonceCount + ":test-client:auth:" + hash("POST:" + path));
+		return "Digest username=\"a\",realm=\"" + parameters.realm + "\",qop=auth,algorithm=MD5,uri=\"" + path +
+				"\",nonce=\"" + parameters.nonce + "\",nc=" + nonceCount +
+				",cnonce=\"test-client\",response=\"" + response + "\"";
+	};
+	const auto invalid = send(setInput, authorize("incorrect-password", "00000001"));
+	BOOST_CHECK(invalid->status_code.starts_with("401 "));
+	BOOST_CHECK_GT(invalid->header.count("WWW-Authenticate"), 0u);
+	const auto success = RecordingBody(send(getOptions, authorize("a1", "00000001")), "200");
+	BOOST_CHECK_EQUAL(success.get<std::string>(
+			"tmd:GetDigitalInputConfigurationOptionsResponse.tmd:DigitalInputOptions.tmd:IdleState"), "open");
+	const auto configured = RecordingBody(send(setInput, authorize("a1", "00000002")), "200");
+	BOOST_CHECK(configured.get_child("tmd:SetDigitalInputConfigurationsResponse").empty());
 }
 
 BOOST_AUTO_TEST_CASE(audio_encoder_profile_options_follow_the_attached_encoder)
