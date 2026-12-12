@@ -424,7 +424,12 @@ tracker frames for each analytics configuration.
 
 The fixed `ObjectTracker`, `LicensePlateRecognition` and `FaceRecognition` modules
 publish immutable scene snapshots from the same samples used by Line Detector,
-Line Counting, Field Detector, License Plate Recognition and Face Recognition. Each module has its own Frame.Source and state. LPR observations
+Line Counting, Field Detector, License Plate Recognition and Face Recognition.
+The per-source line simulator also runs a 200 ms scene timer on the EventSource
+worker. Its intermediate observations interpolate the synthetic position and
+publish to the same tracker buffer, leaving rule evaluation to the configured
+Line Detector timer and manual triggers. Both paths use the same object ID and
+record the simulator sample UTC. Each module has its own Frame.Source and state. LPR observations
 include LicensePlateInfo and share plate geometry, confidence and sample UTC with
 recognition events, independently of rule filtering and event throttling. Plate
 objects reference a Vehicle parent with type, RGB color and speed; plate objects also expose a 240x120 synthetic PNG preview through ImageRef and a matching

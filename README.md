@@ -385,7 +385,7 @@ ports; see [transport selection and client examples](docs/RTSP_HTTP.md).
 
 ### RTSP metadata (`common.config`)
 
-ONVIF event metadata configuration and streaming are enabled by default
+ONVIF metadata configuration and streaming are enabled by default
 (`rtsp_metadata.enabled=true`, including when the setting is omitted). The
 shipped main profile `ProfileToken0` uses `MetadataToken0`. Use the profile's
 `GetStreamUri` result to select metadata alone or with video and audio. To
@@ -394,13 +394,14 @@ Media or Media2 before setting `rtsp_metadata.enabled=false`. PullPoint
 subscriptions receive notifications independently. Normal Docker runtime builds
 include the required GStreamer payloader.
 
-The example metadata catalog has two configurations with events enabled.
+Both shipped metadata configurations enable events and synthetic scene analytics.
+The main profile streams both at startup.
 Supported controls include event enable/disable, topic and
 ItemFilter content filters, and media synchronization points. See
 [live RTSP metadata](docs/RTSP_METADATA.md) for SOAP operations, filter examples,
-persistence/session behavior and validation commands. Synthetic analytics scene
-frames can be enabled separately with `Analytics=true` on a profile that also
-references an analytics configuration. PTZ metadata, compression and multicast
+persistence/session behavior and validation commands. Scene frames require
+`Analytics=true` in the metadata configuration and an analytics configuration
+on the profile. PTZ metadata, compression and multicast
 metadata are unsupported.
 
 ### Discovery Service (`discovery.config`)

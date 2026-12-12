@@ -1,9 +1,11 @@
 #include "../onvif_services/EventSource.h"
+#include "../utility/AnalyticsRules.h"
 #include "../utility/SystemJournal.h"
 #include "../utility/DetectorControls.h"
 #include "../onvif_services/pullpoint/event_generators.h"
 #include "../onvif_services/pullpoint/pull_point.h"
 
+#include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <boost/test/unit_test.hpp>
 
@@ -449,6 +451,89 @@ BOOST_AUTO_TEST_CASE(manual_step_uses_generator_with_auto_off_and_cancels_old_ti
 	source->GenerateOnce("MotionAlarm");
 	BOOST_REQUIRE_EQUAL(client->Take(100).messages.size(), 1u);
 	BOOST_CHECK_THROW(source->GenerateOnce("missing"), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(line_tracker_updates_between_rule_samples)
+{
+	using namespace std::chrono_literals;
+	constexpr const char* video = "VideoSource0";
+	constexpr const char* analytics = "AnalyticsConfig_0";
+	constexpr const char* detectorId = "tt:LineDetector";
+	pt::ptree profiles;
+	pt::read_json("../../server_configs/media_profiles.config", profiles);
+	auto rules = std::make_shared<utility::AnalyticsRules>(profiles, [](const auto&, const auto&) {});
+	rules->Execute("CreateRules",
+			"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
+			"xmlns:tan='http://www.onvif.org/ver20/analytics/wsdl' xmlns:tt='http://www.onvif.org/ver10/schema'>"
+			"<s:Body><tan:CreateRules><tan:ConfigurationToken>AnalyticsConfig_0</tan:ConfigurationToken>"
+			"<tan:Rule Name='tracking-line' Type='tt:LineDetector'><tt:Parameters/></tan:Rule>"
+			"</tan:CreateRules></s:Body></s:Envelope>");
+
+	QuietLogger logger;
+	auto controls = std::make_shared<osrv::DetectorControls>();
+	auto source = std::make_shared<EventSource>(logger, nullptr, controls);
+	auto generator = std::make_shared<LineDetectorEventGenerator>(rules, 30, source->GetIoContext(), logger);
+	generator->SetVideoSource(video);
+	source->AddGenerator(generator);
+	auto client = source->Subscribe({}, false);
+	auto scenes = rules->Scenes();
+	auto latest = [&] { return scenes->Read(video, analytics, 0).frames.front(); };
+	auto wait = [&](std::chrono::milliseconds duration) {
+		std::promise<void> elapsed;
+		boost::asio::steady_timer barrier(source->GetIoContext());
+		source->Invoke([&] {
+			barrier.expires_after(duration);
+			barrier.async_wait([&](const auto&) { elapsed.set_value(); });
+		});
+		elapsed.get_future().get();
+	};
+
+	source->Run();
+	wait(350ms);
+	BOOST_REQUIRE(!scenes->Read(video, analytics, 0).frames.empty());
+	const auto first = latest();
+	wait(550ms);
+	const auto observations = scenes->Read(video, analytics, first->sequence).frames;
+	BOOST_REQUIRE_GE(observations.size(), 2u);
+	BOOST_TEST(observations.back()->utc_time > first->utc_time);
+	BOOST_TEST(observations.back()->objects.front().x < first->objects.front().x);
+	BOOST_TEST(observations.back()->objects.front().x > -0.75);
+	BOOST_TEST(client->Take(100).messages.empty());
+
+	const auto crossing = source->Invoke([&] {
+		for (int step = 0; step < 3; ++step)
+			source->GenerateOnce(detectorId, {}, {}, video);
+		return latest();
+	});
+	const auto crossed = client->Take(100).messages;
+	BOOST_REQUIRE_EQUAL(crossed.size(), 1u);
+	BOOST_TEST(crossing->objects.front().x == 0.25);
+	BOOST_TEST(crossing->objects.front().id == first->objects.front().id);
+	BOOST_TEST(crossing->objects.front().id == crossed.front()->data_value);
+	BOOST_TEST(crossing->utc_time == crossed.front()->utc_time);
+
+	const auto before = source->Invoke([&] {
+		for (int step = 0; step < 3; ++step)
+			source->GenerateOnce(detectorId, {}, {}, video);
+		source->ConfigureDetector(detectorId, 1, false, true, video);
+		return latest();
+	});
+	wait(1300ms);
+	const auto after = scenes->Read(video, analytics, before->sequence).frames;
+	BOOST_REQUIRE_GE(after.size(), 3u);
+	BOOST_TEST(after.front()->objects.front().x < before->objects.front().x);
+	BOOST_TEST(std::any_of(after.begin(), after.end(), [](const auto& frame) {
+		return frame->objects.front().x == -0.25;
+	}));
+	BOOST_TEST(after.back()->objects.front().id == first->objects.front().id);
+	BOOST_TEST(client->Take(100).messages.empty());
+
+	source->Invoke([&] { generator->Stop(); });
+	const auto stopped = latest();
+	wait(450ms);
+	BOOST_TEST(latest()->sequence == stopped->sequence);
+	generator.reset();
+	source.reset();
 }
 
 BOOST_AUTO_TEST_CASE(manual_rule_step_is_scoped_and_respects_rule_and_parent_gates)

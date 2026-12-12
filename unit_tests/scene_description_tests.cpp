@@ -280,7 +280,11 @@ BOOST_AUTO_TEST_CASE(slow_readers_recover_current_state_without_blocking_fast_re
 	Buffer buffer;
 	buffer.Sample("source", {{"analytics", {}}}, "1", 0, 0, "2000-01-01T00:00:00Z");
 	auto slow = buffer.Read("source", "analytics", 0).frames.front()->sequence;
-	auto cursor = slow;
+	const auto plate = buffer.Sample("source", {{"analytics", {}}}, "2", 0, 0, "2000-01-01T00:00:00Z",
+																	"LicensePlate", {}, {}, scene::LprModule);
+	const auto face = buffer.Sample("source", {{"analytics", {}}}, "3", 0, 0, "2000-01-01T00:00:00Z",
+																 "HumanFace", {}, {}, scene::FaceModule);
+	auto cursor = buffer.Read("source", "analytics", 0).frames.back()->sequence;
 	for (unsigned i = 0; i < 200; ++i)
 	{
 		buffer.Sample("source", {{"analytics", {}}}, "1", double(i % 10) / 10, 0, "2000-01-01T00:00:01Z");
@@ -291,15 +295,20 @@ BOOST_AUTO_TEST_CASE(slow_readers_recover_current_state_without_blocking_fast_re
 	}
 	auto recovered = buffer.Read("source", "analytics", slow);
 	BOOST_TEST(recovered.skipped);
-	BOOST_REQUIRE(recovered.frames.size() == 1);
-	BOOST_TEST(recovered.frames.front()->sequence == cursor);
+	BOOST_REQUIRE_EQUAL(recovered.frames.size(), 3u);
+	BOOST_TEST(recovered.frames[0]->module == scene::LprModule);
+	BOOST_TEST(recovered.frames[0]->objects.front().id == plate);
+	BOOST_TEST(recovered.frames[1]->module == scene::FaceModule);
+	BOOST_TEST(recovered.frames[1]->objects.front().id == face);
+	BOOST_TEST(recovered.frames[2]->module == scene::ModuleName);
+	BOOST_TEST(recovered.frames[2]->sequence == cursor);
 	// A quiet source's last snapshot survives a burst from other configurations.
 	for (unsigned i = 0; i < 150; ++i)
 		buffer.Sample("busy", {{"other", {}}}, "1", 0, 0, "2000-01-01T00:00:02Z");
-	BOOST_REQUIRE(buffer.Read("source", "analytics", 0).frames.size() == 1);
+	BOOST_REQUIRE(buffer.Read("source", "analytics", 0).frames.size() == 3);
 	for (unsigned i = 2; i < 70; ++i)
 		buffer.Sample("source", {{"analytics", {}}}, std::to_string(i), 0, 0, "2000-01-01T00:00:03Z");
-	BOOST_TEST(buffer.Read("source", "analytics", 0).frames.front()->objects.size() == 64);
+	BOOST_TEST(buffer.Read("source", "analytics", 0).frames.back()->objects.size() == 64);
 }
 BOOST_AUTO_TEST_CASE(scene_frames_and_rule_events_use_the_same_sample_identity_and_time)
 {
@@ -313,7 +322,9 @@ BOOST_AUTO_TEST_CASE(scene_frames_and_rule_events_use_the_same_sample_identity_a
 			.front()
 			.second.get_child("CompatibleAnalyticsConfigurations")
 			.push_back({"", ptree("SiblingTracker")});
-	utility::AnalyticsRules rules(profiles, [](const auto&, const auto&) {});
+	using namespace std::chrono_literals;
+	utility::counting::Time now = std::chrono::sys_days(std::chrono::year(2026) / 1 / 1) + 1s;
+	utility::AnalyticsRules rules(profiles, [](const auto&, const auto&) {}, [&] { return now; });
 	rules.Execute(
 			"CreateRules",
 			"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' "
@@ -327,9 +338,26 @@ BOOST_AUTO_TEST_CASE(scene_frames_and_rule_events_use_the_same_sample_identity_a
 	settings.put(scene::ClassificationLikelihood, 0.25f);
 	settings.put(scene::IncludeBodyDescriptor, false);
 	rules.CommitTrackerSettings(TrackerToken, settings, [] {});
+	now += 200ms;
+	rules.ObserveTrackedObject("VideoSource0", "7", 0.125, 0, "Human");
+	auto observation = rules.Scenes()->Read("VideoSource0", TrackerToken, before->sequence).frames.front();
+	BOOST_TEST(observation->utc_time == "2026-01-01T00:00:01.200000Z");
+	BOOST_TEST(observation->objects.front().id == before->objects.front().id);
+	BOOST_TEST(observation->objects.front().classification_likelihood == 0.25f);
+	BOOST_TEST(!observation->objects.front().body);
+	auto shape = scene::FrameXml(*observation).get_child("tt:Object.tt:Appearance.tt:Shape");
+	BOOST_TEST(shape.get<double>("tt:BoundingBox.<xmlattr>.left") == 0.045, boost::test_tools::tolerance(1e-9));
+	BOOST_TEST(shape.get<double>("tt:BoundingBox.<xmlattr>.right") == 0.205, boost::test_tools::tolerance(1e-9));
+	BOOST_TEST(shape.get<double>("tt:CenterOfGravity.<xmlattr>.x") == 0.125);
+	auto siblingObservation = rules.Scenes()->Read("VideoSource0", "SiblingTracker", 0).frames.front();
+	BOOST_TEST(siblingObservation->utc_time == observation->utc_time);
+	BOOST_TEST(siblingObservation->objects.front().classification_likelihood == 1.0f);
+	BOOST_TEST(siblingObservation->objects.front().body.has_value());
+	BOOST_TEST(rules.Scenes()->Read("OtherSource", TrackerToken, 0).frames.empty());
+	now += 200ms;
 	auto events = rules.SampleObject("VideoSource0", "7", 0.25, 0, "Human");
 	BOOST_REQUIRE(events.size() == 1);
-	auto frame = rules.Scenes()->Read("VideoSource0", "AnalyticsConfig_0", before->sequence).frames.front();
+	auto frame = rules.Scenes()->Read("VideoSource0", TrackerToken, observation->sequence).frames.front();
 	BOOST_TEST(events.front().data_value == frame->objects.front().id);
 	BOOST_TEST(events.front().utc_time == frame->utc_time);
 	BOOST_TEST(frame->objects.front().classification == "Human");

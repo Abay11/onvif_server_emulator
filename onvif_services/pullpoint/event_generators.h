@@ -3,6 +3,7 @@
 #include "../Logger.h"
 #include "../../onvif/Notification.h"
 
+#include <chrono>
 #include <functional>
 #include <cstdint>
 #include <stdexcept>
@@ -35,7 +36,7 @@ namespace osrv
 			}
 
 			// Accessed only on the EventSource worker, including manual generation.
-			void Run()
+			virtual void Run()
 			{
 				if (running_)
 					return;
@@ -43,13 +44,13 @@ namespace osrv
 				if (automatic_)
 					schedule_next_alarm();
 			}
-			void Stop()
+			virtual void Stop()
 			{
 				running_ = false;
 				++generation_;
 				alarm_timer_.cancel();
 			}
-			void Configure(int interval, bool automatic)
+			virtual void Configure(int interval, bool automatic)
 			{
 				if (interval < 1)
 					throw std::invalid_argument("Invalid event interval");
@@ -165,11 +166,21 @@ namespace osrv
 		public:
 			LineDetectorEventGenerator(std::shared_ptr<utility::AnalyticsRules> detector, int interval,
 				boost::asio::io_context& io, const ILogger& logger);
+			void Run() override;
+			void Stop() override;
+			void Configure(int interval, bool automatic) override;
 			std::deque<NotificationMessage> GenerateSynchronizationEvent() const override;
 		protected:
 			void generate_event() override;
 		private:
+			using SceneClock = std::chrono::steady_clock;
+			double ScenePosition(SceneClock::time_point now) const;
+			void ScheduleScene();
+
 			std::shared_ptr<utility::AnalyticsRules> detector_;
+			boost::asio::steady_timer scene_timer_;
+			SceneClock::time_point segment_start_;
+			double segment_origin_ = -0.25;
 			unsigned step_ = 0;
 		};
 

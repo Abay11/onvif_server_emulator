@@ -49,6 +49,8 @@ public:
 	std::deque<Message> Sample(double x, double y, double strength, const std::string& videoSource = {});
 	std::deque<Message> SampleObject(const std::string& videoSource, const std::string& objectId, double x, double y,
 																	 const std::string& classification = {});
+	void ObserveTrackedObject(const std::string& videoSource, const std::string& objectId, double x, double y,
+														const std::string& classification);
 	std::deque<Message> TickCounting(const std::string& videoSource = {});
 	std::deque<Message> SynchronizeCounts() const;
 	std::deque<Message> SynchronizeFields() const;
@@ -69,6 +71,8 @@ public:
 
 private:
 	std::vector<osrv::scene::Configuration> TrackerConfigurations(const std::string& videoSource) const;
+	std::string PublishTrackedObject(const std::string& videoSource, const std::string& objectId, double x, double y,
+																	 const std::string& classification, const std::string& utc);
 	Message Notification(const std::string& token, const Tree& rule, const std::string& operation, bool state) const;
 	Message CountNotification(const std::string& token, const Tree& rule, const std::string& operation, int count) const;
 	Message FieldNotification(const std::string& token, const Tree& rule, const std::string& operation,

@@ -3,21 +3,23 @@
 
 Exercises the fixed module, metadata selection, profile isolation and shared
 scene/event sample identity over real RTSP. Requires metadata transport enabled.
-Use one-second event generator intervals in the disposable event.config so that
-the default 30-second simulator period does not exceed the receive windows.
+Use --tracker-cadence with the default 30-second Line Detector interval. For the
+full suite, use one-second event generator intervals in disposable event.config.
 """
 import argparse
 import base64
 from contextlib import ExitStack
 from copy import deepcopy
+from datetime import datetime
 import http.client
 from pathlib import Path
+from statistics import median
 import sys
 import time
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
-from event_delivery_smoke import call, pull, A, T, W, S
+from event_delivery_smoke import call, pull, A, CONCRETE_SET, T, TOPICS, W, S
 from metadata_configuration_smoke import soap, attach, stream_path, M, M2
 from rtsp_metadata_smoke import Receiver
 
@@ -68,6 +70,8 @@ def main():
     parser.add_argument("--http-port", type=int, default=8080)
     parser.add_argument("--rtsp-port", type=int, default=8554)
     parser.add_argument("--contract", type=Path)
+    parser.add_argument("--tracker-cadence", action="store_true",
+                        help="check tracker motion with the default 30-second Line Detector interval")
     args = parser.parse_args()
     validate = None
     analytics_schema = None
@@ -129,6 +133,46 @@ def main():
         client = Receiver(args.host, args.rtsp_port, path, transport, validate=validate)
         stack.callback(client.close)
         return client
+
+    if args.tracker_cadence:
+        engine = ET.SubElement(config, f"{{{T}}}AnalyticsEngineConfiguration")
+        module = ET.SubElement(engine, f"{{{T}}}AnalyticsModule", Name=MODULE, Type=f"osrv:{MODULE}")
+        ET.SubElement(module, f"{{{T}}}Parameters")
+        attach(args.host, args.http_port, "ProfileToken0")
+        try:
+            save()
+            with ExitStack() as stack:
+                client = receiver(stack, "ProfileToken0")
+                samples = {}
+                deadline = time.monotonic() + 6
+                while len(samples) < 8 and time.monotonic() < deadline:
+                    root = client.document()
+                    assert not root.findall(f".//{{{W}}}NotificationMessage")
+                    for frame in root.findall(f"{{{T}}}VideoAnalytics/{{{T}}}Frame"):
+                        assert frame.get("Source") == MODULE
+                        obj, = frame.findall(f"{{{T}}}Object")
+                        shape = obj.find(f"{{{T}}}Appearance/{{{T}}}Shape")
+                        box = shape.find(f"{{{T}}}BoundingBox")
+                        center = shape.find(f"{{{T}}}CenterOfGravity")
+                        left, right, bottom, top = (float(box.get(side)) for side in ("left", "right", "bottom", "top"))
+                        x, y = float(center.get("x")), float(center.get("y"))
+                        assert -1 <= left < x < right <= 1 and -1 <= bottom < y < top <= 1
+                        timestamp = datetime.fromisoformat(frame.get("UtcTime"))
+                        assert not samples or timestamp >= next(reversed(samples))
+                        samples[timestamp] = obj.get("ObjectId"), left, x
+                assert len(samples) >= 8, f"Only {len(samples)} fresh tracker frames in six seconds"
+                assert len({obj for obj, _, _ in samples.values()}) == 1, "ObjectId changed while tracking"
+                assert len({left for _, left, _ in samples.values()}) >= 3, "BoundingBox did not move"
+                assert len({x for _, _, x in samples.values()}) >= 3, "CenterOfGravity did not move"
+                timestamps = list(samples)
+                period = median((after - before).total_seconds() for before, after in zip(timestamps, timestamps[1:]))
+                assert 0.15 <= period <= 0.35, f"Median tracker interval was {period:.3f}s"
+                print(f"PASS ObjectTracker cadence, moving box and center, stable ObjectId ({period:.3f}s median)")
+        finally:
+            media("RemoveMetadataConfiguration", "<m:ProfileToken>ProfileToken0</m:ProfileToken>")
+            media("SetMetadataConfiguration", ET.tostring(original, encoding="unicode") +
+                  "<m:ForcePersistence>true</m:ForcePersistence>")
+        return
 
     image_cache = {}
 
@@ -331,6 +375,9 @@ def main():
                       '</tt:Parameters></m:Rule>')
             face_rule_created = True
             event_node = ET.Element(f"{{{T}}}Events")
+            filters = ET.SubElement(event_node, f"{{{T}}}Filter", {"xmlns:tns1": TOPICS})
+            ET.SubElement(filters, f"{{{W}}}TopicExpression", Dialect=CONCRETE_SET).text = "|".join(
+                (TOPIC, LPR_TOPIC, FACE_TOPIC))
             index = list(config).index(config.find(f"{{{T}}}Analytics"))
             config.insert(index, event_node)
             save()
@@ -338,6 +385,7 @@ def main():
             frames, rtsp_events, pull_events = set(), set(), set()
             plates, rtsp_plates, pull_plates = set(), set(), set()
             faces, rtsp_faces, pull_faces = set(), set(), set()
+            recognition_times = {LPR_MODULE: set(), FACE_MODULE: set()}
 
             def plate_key(utc, info, likelihood, box):
                 country = info.find(f"{{{T}}}CountryCode")
@@ -348,8 +396,11 @@ def main():
             def collect(root):
                 check_images(root)
                 for item in root.findall(f"{{{T}}}VideoAnalytics/{{{T}}}Frame"):
+                    if item.get("Source") in recognition_times:
+                        recognition_times[item.get("Source")].add(datetime.fromisoformat(item.get("UtcTime")))
                     for obj in item.findall(f"{{{T}}}Object"):
-                        frames.add((item.get("UtcTime"), obj.get("ObjectId")))
+                        if item.get("Source") == MODULE:
+                            frames.add((item.get("UtcTime"), obj.get("ObjectId")))
                         if item.get("Source") == FACE_MODULE:
                             assert obj.find(f"{{{T}}}Appearance/{{{T}}}Class/{{{T}}}Type").text == "HumanFace"
                             faces.add((item.get("UtcTime"), obj.get("ObjectId")))
@@ -411,11 +462,21 @@ def main():
                 pull_events.update(keys(messages))
                 pull_plates.update(plate_keys(messages))
                 pull_faces.update(face_keys(messages))
-                if frames & rtsp_events & pull_events and plates & rtsp_plates & pull_plates and faces & rtsp_faces & pull_faces:
+                if (frames & rtsp_events & pull_events and plates & rtsp_plates & pull_plates
+                        and faces & rtsp_faces & pull_faces and all(len(times) >= 3 for times in recognition_times.values())
+                        and len(rtsp_events & pull_events) >= 2):
                     break
             assert frames & rtsp_events & pull_events, "Scene ObjectId/UtcTime did not match RTSP and PullPoint line events"
             assert plates & rtsp_plates & pull_plates, "LPR scene/event plate, country, confidence, box and UTC did not match"
             assert faces & rtsp_faces & pull_faces, "Face scene/event ObjectId/UtcTime did not match"
+            for name, times in recognition_times.items():
+                ordered = sorted(times)
+                gaps = [(after - before).total_seconds() for before, after in zip(ordered, ordered[1:])]
+                assert len(gaps) >= 2 and min(gaps) >= 0.8 and min(gaps) <= 1.6, (name, gaps)
+            for line_events in (rtsp_events, pull_events):
+                times = sorted(datetime.fromisoformat(utc) for utc, _ in line_events)
+                assert len(times) >= 2, "Expected two line crossings"
+                assert all((after - before).total_seconds() >= 3.5 for before, after in zip(times, times[1:])), times
             config.remove(event_node)
             config.find(f"{{{T}}}Analytics").text = "false"
             save()

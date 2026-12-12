@@ -33,9 +33,9 @@ setting without configuration changes.
 
 With the transport enabled, Media and Media2 expose metadata configuration APIs.
 The bundled channel in `channels.config` has two reusable configurations,
-`MetadataToken0` and `MetadataToken1`, initially enabling all events. The shipped
-main profile `ProfileToken0` uses `MetadataToken0`. Enabling the transport for a
-custom catalog requires a metadata association on each profile that should
+`MetadataToken0` and `MetadataToken1`, with events and scene analytics enabled.
+The shipped main profile `ProfileToken0` uses `MetadataToken0`. A custom catalog
+requires a metadata association on each profile that should
 expose an application track.
 Older configuration directories need the `Metadata` catalog from the example.
 Detach metadata from all profiles before disabling the transport. Startup rejects
@@ -117,10 +117,12 @@ ignores the deprecated timeout field.
 
 ### Synthetic scene description
 
-Set `tt:Analytics` to `true` in a metadata configuration and attach it to a profile
-that references both a VideoSourceConfiguration and a VideoAnalyticsConfiguration.
-The default metadata configurations retain `Analytics=false`. Three fixed modules (`ObjectTracker`, `LicensePlateRecognition`, `FaceRecognition`) produce `tt:VideoAnalytics/tt:Frame` with UTC time,
-numeric object identifiers, identity transformation, normalized bounding boxes,
+The shipped main profile delivers scene analytics on its metadata track at
+startup. For a custom profile, set `tt:Analytics` to `true` in its metadata
+configuration and associate both a VideoSourceConfiguration and a
+VideoAnalyticsConfiguration. Three fixed modules (`ObjectTracker`,
+`LicensePlateRecognition`, `FaceRecognition`) produce `tt:VideoAnalytics/tt:Frame`
+with UTC time, numeric object identifiers, identity transformation, normalized bounding boxes,
 centers and Human, Vehicle, LicensePlate or HumanFace classification, scoped to the originating module. LPR objects include
 `tt:Appearance/tt:LicensePlateInfo` with PlateNumber, its Likelihood and optional
 CountryCode. `Frame.Source` identifies the module name.
@@ -171,10 +173,17 @@ stream; enabling both yields scene frames and notifications. Event topic/content
 filters do not filter scene frames. A profile without an analytics association
 receives no scene frames. Existing sessions retain their settings until reconnect.
 
-The Line Detector simulator supplies the same object samples to the scene buffer
-and rule engine. A line-crossing event and its corresponding frame have identical
-ObjectId and UTC time. IDs remain stable for an object's lifetime and are not
-reused after deletion within a running simulator. Each frame describes the current
+ObjectTracker publishes live scene observations every 200 ms (5 Hz). The
+simulator interpolates the bounding box and center between Line Detector rule
+samples. The Line Detector interval (30 seconds by default) still controls
+automatic rule evaluation. Manual triggers still sample the next waypoint
+immediately. Tracker observations continue when automatic Line Detector
+notifications are disabled. Face and license plate recognition keep their own
+configured schedules.
+
+A line-crossing event and its corresponding frame have identical ObjectId and
+UTC time. IDs remain stable for an object's lifetime and are never reused after
+deletion within a running simulator. Each frame describes the current
 objects; deletion records remove objects previously delivered to that media
 instance. The buffer retains 128 frames and at most 64 active objects per video
 source and module. A slow reader that falls behind receives the latest full snapshot and a
@@ -386,7 +395,14 @@ python3 unit_tests/metadata_configuration_smoke.py --contract /contract
 python3 unit_tests/scene_metadata_smoke.py --contract /contract
 ```
 
-For the RTSP metadata and scene checks, set `EventGenerationTimeout=1` on the
+First check ObjectTracker with the default 30-second Line Detector interval in
+a writable disposable configuration:
+
+```bash
+python3 unit_tests/scene_metadata_smoke.py --tracker-cadence --contract /contract
+```
+
+For the full RTSP metadata and scene checks above, set `EventGenerationTimeout=1` on the
 enabled generators in a disposable `event.config` before starting the test
 server. The bounded receive windows can expire before the default 30-second
 simulator tick.

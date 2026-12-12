@@ -93,6 +93,9 @@ BOOST_AUTO_TEST_CASE(multiple_objects_boundary_and_disappearance)
 {
 	create();
 	BOOST_TEST(sample(0.75).empty());
+	detector.ObserveTrackedObject("VideoSource0", "1", 0, 0, "Human");
+	BOOST_TEST(detector.TickFields().empty());
+	BOOST_TEST(detector.SynchronizeFields().front().data_value == "false");
 	auto events = sample(0);
 	BOOST_REQUIRE_EQUAL(events.size(), 1u);
 	BOOST_TEST(events.front().data_value == "true");

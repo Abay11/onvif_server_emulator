@@ -674,27 +674,55 @@ std::vector<osrv::scene::Configuration> AnalyticsRules::TrackerConfigurations(co
 	return configurations;
 }
 
+namespace
+{
+bool ValidObjectSample(const std::string& objectId, double x, double y)
+{
+	return !objectId.empty() && objectId.find_first_of(" \t\r\n") == std::string::npos && std::isfinite(x) &&
+			std::isfinite(y) && x >= -1 && x <= 1 && y >= -1 && y <= 1;
+}
+
+std::string TrackerSampleUtc(utility::counting::Time time)
+{
+	const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
+	return datetime::posix_datetime_to_utc(boost::posix_time::ptime(boost::gregorian::date(1970, 1, 1)) +
+																				 boost::posix_time::microseconds(micros));
+}
+}
+
+std::string AnalyticsRules::PublishTrackedObject(const std::string& videoSource, const std::string& objectId,
+																								double x, double y, const std::string& classification,
+																								const std::string& utc)
+{
+	auto configurations = TrackerConfigurations(videoSource);
+	if (configurations.empty())
+		return objectId;
+	namespace scene = osrv::scene;
+	return scenes_->Sample(videoSource, configurations, objectId, x, y, utc, classification, {}, {},
+												 scene::ModuleName, {}, {}, {},
+												 classification == "Human" ? std::optional{scene::SampleHumanBody()} : std::nullopt);
+}
+
+void AnalyticsRules::ObserveTrackedObject(const std::string& videoSource, const std::string& objectId,
+																				 double x, double y, const std::string& classification)
+{
+	if (!ValidObjectSample(objectId, x, y))
+		return;
+	std::lock_guard lock(mutex_);
+	PublishTrackedObject(videoSource, objectId, x, y, classification, TrackerSampleUtc(clock_()));
+}
+
 std::deque<AnalyticsRules::Message> AnalyticsRules::SampleObject(const std::string& videoSource,
 																																 const std::string& objectId, double x, double y,
 																																 const std::string& classification)
 {
+	if (!ValidObjectSample(objectId, x, y))
+		return {};
 	std::lock_guard lock(mutex_);
-	std::deque<Message> result;
-	if (objectId.empty() || objectId.find_first_of(" \t\r\n") != std::string::npos || !std::isfinite(x) ||
-			!std::isfinite(y) || x < -1 || x > 1 || y < -1 || y > 1)
-		return result;
-	auto now = clock_();
-	auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
-	auto utc = datetime::posix_datetime_to_utc(boost::posix_time::ptime(boost::gregorian::date(1970, 1, 1)) +
-																						 boost::posix_time::microseconds(micros));
-	auto configurations = TrackerConfigurations(videoSource);
-	auto sceneId =
-			configurations.empty()
-					? objectId
-					: scenes_->Sample(videoSource, configurations, objectId, x, y, utc, classification, {}, {},
-														osrv::scene::ModuleName, {}, {}, {},
-														classification == "Human" ? std::optional{osrv::scene::SampleHumanBody()} : std::nullopt);
-	result = TakePending(pending_counts_, videoSource);
+	const auto now = clock_();
+	const auto utc = TrackerSampleUtc(now);
+	const auto sceneId = PublishTrackedObject(videoSource, objectId, x, y, classification, utc);
+	auto result = TakePending(pending_counts_, videoSource);
 	auto fields = TakePending(pending_fields_, videoSource);
 	result.insert(result.end(), std::make_move_iterator(fields.begin()), std::make_move_iterator(fields.end()));
 	const auto sampleEvents = result.size();

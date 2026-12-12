@@ -229,7 +229,7 @@ void EventSource::ConfigureDetector(const std::string& id, int interval, bool au
 		for (const auto& generator : generators_)
 			if (controls_->IdForTopic(generator->Topic()) == id &&
 					(videoSource.empty() || generator->VideoSource() == videoSource))
-				// Line sampling also feeds counting, field rules and scene metadata.
+				// Line sampling still drives counting and field rules when line notifications are disabled.
 				generator->Configure(interval, (enabled && automatic) || id == "tt:LineDetector");
 	});
 }

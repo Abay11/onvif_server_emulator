@@ -89,6 +89,9 @@ BOOST_AUTO_TEST_CASE(discovery_defaults_persistence_and_lifecycle)
 	BOOST_TEST(options.back().second.get<std::string>("tt:DurationRange.tt:Max") == "P1D");
 	create();
 	BOOST_TEST(sample(-0.5).empty());
+	detector.ObserveTrackedObject("VideoSource0", "1", 0.25, 0, "Human");
+	BOOST_TEST(detector.TickCounting().empty());
+	BOOST_TEST(count() == 0);
 	auto changed = sample(0.5);
 	BOOST_REQUIRE_EQUAL(changed.size(), 1u);
 	BOOST_TEST(changed.front().topic == utility::counting::Topic);

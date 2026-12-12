@@ -5,11 +5,20 @@
 
 #include "../utility/DateTime.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 
 namespace osrv
 {
 	namespace event
 	{
+	namespace
+	{
+	constexpr std::array LineWaypoints{-0.75, -0.25, 0.25, 0.75, 0.75, 0.25, -0.25, -0.75};
+	constexpr auto SceneInterval = std::chrono::milliseconds(200);
+	constexpr const char* TrackedObject = "1";
+	}
 
 	FaceRecognitionEventGenerator::FaceRecognitionEventGenerator(std::shared_ptr<utility::AnalyticsRules> detector,
 			boost::asio::io_context& io, const ILogger& logger)
@@ -77,10 +86,58 @@ namespace osrv
 
 	LineDetectorEventGenerator::LineDetectorEventGenerator(std::shared_ptr<utility::AnalyticsRules> detector,
 			int interval, boost::asio::io_context& io, const ILogger& logger)
-			: IEventGenerator(interval, utility::line::Topic, io, logger), detector_(std::move(detector))
+			: IEventGenerator(interval, utility::line::Topic, io, logger), detector_(std::move(detector)), scene_timer_(io)
 	{
 		if (interval <= 0)
 			throw std::invalid_argument("LineDetector.EventGenerationTimeout must be positive");
+	}
+
+	void LineDetectorEventGenerator::Run()
+	{
+		if (running_)
+			return;
+		segment_start_ = SceneClock::now();
+		IEventGenerator::Run();
+		ScheduleScene();
+	}
+
+	void LineDetectorEventGenerator::Stop()
+	{
+		IEventGenerator::Stop();
+		scene_timer_.cancel();
+	}
+
+	void LineDetectorEventGenerator::Configure(int interval, bool automatic)
+	{
+		const auto now = SceneClock::now();
+		const auto origin = running_ ? ScenePosition(now) : segment_origin_;
+		IEventGenerator::Configure(interval, automatic);
+		segment_origin_ = origin;
+		segment_start_ = now;
+	}
+
+	double LineDetectorEventGenerator::ScenePosition(SceneClock::time_point now) const
+	{
+		const auto end = automatic_ ? alarm_timer_.expiry() : segment_start_ + std::chrono::seconds(event_interval_);
+		if (end <= segment_start_)
+			return segment_origin_;
+		const auto progress = std::chrono::duration<double>(now - segment_start_) / (end - segment_start_);
+		return std::lerp(segment_origin_, LineWaypoints[step_], std::clamp(progress, 0.0, 1.0));
+	}
+
+	void LineDetectorEventGenerator::ScheduleScene()
+	{
+		scene_timer_.expires_after(SceneInterval);
+		const auto deadline = scene_timer_.expiry();
+		scene_timer_.async_wait([this, deadline](const boost::system::error_code& error) {
+			if (error || !running_ || deadline != scene_timer_.expiry())
+				return;
+			const auto x = ScenePosition(SceneClock::now());
+			const auto sources = VideoSource().empty() ? detector_->VideoSources() : std::vector<std::string>{VideoSource()};
+			for (const auto& source : sources)
+				detector_->ObserveTrackedObject(source, TrackedObject, x, 0.0, "Human");
+			ScheduleScene();
+		});
 	}
 
 	std::deque<NotificationMessage> LineDetectorEventGenerator::GenerateSynchronizationEvent() const
@@ -90,12 +147,13 @@ namespace osrv
 
 	void LineDetectorEventGenerator::generate_event()
 	{
-		// A persistent synthetic object moves back and forth; reversal never teleports it.
-		constexpr double positions[] = {-0.75, -0.25, 0.25, 0.75, 0.75, 0.25, -0.25, -0.75};
-		auto x = positions[step_++ % 8];
+		const auto x = LineWaypoints[step_];
+		step_ = (step_ + 1) % LineWaypoints.size();
+		segment_origin_ = x;
+		segment_start_ = SceneClock::now();
 		const auto sources = VideoSource().empty() ? detector_->VideoSources() : std::vector<std::string>{VideoSource()};
 		for (const auto& source : sources)
-			for (const auto& event : detector_->SampleObject(source, "1", x, 0.0, "Human"))
+			for (const auto& event : detector_->SampleObject(source, TrackedObject, x, 0.0, "Human"))
 				event_signal_(event);
 	}
 
