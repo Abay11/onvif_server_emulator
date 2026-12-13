@@ -12,6 +12,7 @@
 #include <cmath>
 #include <future>
 #include <boost/date_time/posix_time/posix_time.hpp>
+#include <map>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -1169,6 +1170,283 @@ BOOST_AUTO_TEST_CASE(device_io_digital_input_configuration_accepts_digest_withou
 			"tmd:GetDigitalInputConfigurationOptionsResponse.tmd:DigitalInputOptions.tmd:IdleState"), "open");
 	const auto configured = RecordingBody(send(setInput, authorize("a1", "00000002")), "200");
 	BOOST_CHECK(configured.get_child("tmd:SetDigitalInputConfigurationsResponse").empty());
+}
+
+BOOST_AUTO_TEST_CASE(media_video_source_configuration_reads_use_the_active_catalog)
+{
+	pt::ptree saved;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, true);
+	auto& manager = *endpoint.server->MediaProfilesManager();
+	{
+		const auto lock = manager.Lock();
+		auto catalog = manager.ReaderWriter()->ConfigsTree();
+		auto& sources = catalog.get_child("VideoSource");
+		BOOST_REQUIRE(!sources.empty());
+		auto unused = sources.front().second;
+		unused.put("token", "UnusedVideoSourceConfig");
+		sources.push_back({"", unused});
+		manager.ReaderWriter()->UseSnapshot(catalog, [&](const pt::ptree& snapshot) { saved = snapshot; });
+	}
+
+	const auto call = [&](const std::string& operation, const std::string& fields = "",
+			const std::string& status = "200") {
+		const auto response = endpoint.client->request("POST", "/onvif/media_service",
+				"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope'><s:Body><" + operation +
+				" xmlns='" + osrv::SERVICE_URI::MEDIA + "'>" + fields + "</" + operation + "></s:Body></s:Envelope>",
+				{{"Connection", "close"}, {"Content-Type", "application/soap+xml; charset=utf-8"}});
+		BOOST_REQUIRE(response->status_code.starts_with(status + " "));
+		pt::ptree xml;
+		pt::read_xml(response->content, xml);
+		BOOST_CHECK_EQUAL(xml.get<std::string>("s:Envelope.<xmlattr>.xmlns:trt"), osrv::SERVICE_URI::MEDIA);
+		return xml.get_child("s:Envelope.s:Body");
+	};
+	const auto list = [&] {
+		return call("GetVideoSourceConfigurations").get_child("trt:GetVideoSourceConfigurationsResponse");
+	};
+	const auto lookup = [&](const std::string& token) {
+		return call("GetVideoSourceConfiguration", "<ConfigurationToken>" + token + "</ConfigurationToken>")
+				.get_child("trt:GetVideoSourceConfigurationResponse.trt:Configuration");
+	};
+
+	const auto initial = list();
+	BOOST_REQUIRE_EQUAL(initial.size(), 2u);
+	std::map<std::string, int> counts;
+	for (const auto& [element, entry] : initial)
+	{
+		BOOST_CHECK_EQUAL(element, "trt:Configurations");
+		const auto token = entry.get<std::string>("<xmlattr>.token");
+		BOOST_CHECK(counts.emplace(token, entry.get<int>("tt:UseCount")).second);
+		BOOST_CHECK_EQUAL(entry.get<std::string>("tt:SourceToken"), "VideoSource0");
+		const auto& bounds = entry.get_child("tt:Bounds.<xmlattr>");
+		BOOST_CHECK_EQUAL(bounds.get<int>("x"), 0);
+		BOOST_CHECK_EQUAL(bounds.get<int>("y"), 0);
+		BOOST_CHECK_EQUAL(bounds.get<int>("width"), 1280);
+		BOOST_CHECK_EQUAL(bounds.get<int>("height"), 720);
+		BOOST_CHECK(lookup(token) == entry);
+	}
+	BOOST_CHECK_EQUAL(counts.at("VideoSrcConfigToken0"), 2);
+	BOOST_CHECK_EQUAL(counts.at("UnusedVideoSourceConfig"), 0);
+
+	call("AddVideoSourceConfiguration",
+			"<ProfileToken>ProfileToken1</ProfileToken><ConfigurationToken>UnusedVideoSourceConfig</ConfigurationToken>");
+	{
+		const auto lock = manager.Lock();
+		BOOST_REQUIRE_EQUAL(saved.get_child("MediaProfiles").back().second.get<std::string>("VideoSource"),
+				"UnusedVideoSourceConfig");
+	}
+	for (const auto& [_, entry] : list())
+	{
+		BOOST_CHECK_EQUAL(entry.get<int>("tt:UseCount"), 1);
+		BOOST_CHECK(lookup(entry.get<std::string>("<xmlattr>.token")) == entry);
+	}
+
+	const auto fault = call("GetVideoSourceConfiguration", "<ConfigurationToken>unknown</ConfigurationToken>", "400");
+	BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Value"), "s:Sender");
+	BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgVal");
+	BOOST_CHECK_EQUAL(fault.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:NoConfig");
+	const auto missing = call("GetVideoSourceConfiguration", "", "400");
+	BOOST_CHECK_EQUAL(missing.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:WellFormed");
+
+	{
+		const auto lock = manager.Lock();
+		manager.ReaderWriter()->ConfigsTree().get_child("VideoSource").clear();
+	}
+	BOOST_CHECK(list().empty());
+}
+
+namespace
+{
+struct MediaSourceTopology
+{
+	const std::filesystem::path path = std::filesystem::temp_directory_path() /
+			("onvif-media-source-" + boost::uuids::to_string(boost::uuids::random_generator()()) + ".config");
+
+	~MediaSourceTopology()
+	{
+		std::error_code ignored;
+		std::filesystem::remove(path, ignored);
+	}
+
+	void Write(const pt::ptree& document) const
+	{
+		std::ofstream out(path);
+		out << utility::media::ChannelConfigJson(document);
+		BOOST_REQUIRE(out.good());
+	}
+
+	pt::ptree Read() const
+	{
+		pt::ptree document;
+		pt::read_json(path.string(), document);
+		return document;
+	}
+};
+
+pt::ptree MediaSourceCall(DeviceEndpoint& endpoint, const std::string& operation, const std::string& fields = "",
+		const std::string& status = "200", const std::string& security = "")
+{
+	return RecordingBody(endpoint.client->request("POST", "/onvif/media_service",
+			"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope' xmlns:tt='http://www.onvif.org/ver10/schema'>"
+			+ security + "<s:Body><" + operation + " xmlns='" + osrv::SERVICE_URI::MEDIA + "'>" + fields + "</" +
+			operation + "></s:Body></s:Envelope>",
+			{{"Connection", "close"}, {"Content-Type", "application/soap+xml; charset=utf-8"}}), status);
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(media_video_source_options_use_the_selected_configuration_and_profile)
+{
+	MediaSourceTopology topology;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::NONE, true);
+	pt::ptree document;
+	pt::read_json(endpoint.path + "/channels.config", document);
+	auto& channels = document.get_child("channels");
+	auto second = channels.front().second;
+	second.put("token", "Channel1");
+	second.put("audioOutput.mode", "disabled");
+	second.put("videoSource.token", "VideoSource1");
+	second.put("videoSource.width", 640);
+	auto& media = second.get_child("media");
+	for (const auto* catalog : {"AudioSources", "AudioSource", "AudioEncoder", "PTZ", "PTZConfigurationOptions",
+			"MediaProfiles"})
+		media.put_child(catalog, {});
+	for (const auto* catalog : {"VideoEncoder", "VideoEncoderConfigurations"})
+	{
+		auto& encoders = media.get_child(catalog);
+		auto encoder = encoders.front().second;
+		encoder.put("token", "SecondEncoder");
+		encoders.clear();
+		encoders.push_back({"", encoder});
+	}
+	for (const auto* catalog : {"AudioOutput", "AudioDecoder", "Metadata", "Analytics"})
+		media.erase(catalog);
+	auto& source = media.get_child("VideoSource").front().second;
+	source.put("token", "SecondConfig");
+	source.put("SourceToken", "VideoSource1");
+	source.put("Bounds.width", 640);
+	source.put_child("CompatiblePtzNodes", {});
+	source.erase("CompatibleAnalyticsConfigurations");
+	pt::ptree unattached;
+	unattached.put("token", "UnattachedProfile");
+	unattached.put("Name", "Unattached profile");
+	unattached.put("fixed", "false");
+	media.get_child("MediaProfiles").push_back({"", unattached});
+	channels.push_back({"", second});
+	topology.Write(document);
+	{
+		auto& manager = *endpoint.server->MediaProfilesManager();
+		const auto lock = manager.Lock();
+		manager.ActivateTopology(topology.path.string());
+	}
+
+	const auto options = [&](const std::string& selectors) {
+		const auto body = MediaSourceCall(endpoint, "GetVideoSourceConfigurationOptions", selectors);
+		const auto& response = body.get_child("trt:GetVideoSourceConfigurationOptionsResponse");
+		BOOST_REQUIRE_EQUAL(response.size(), 1u);
+		return response.get_child("trt:Options");
+	};
+	const auto check = [](const pt::ptree& result, int minWidth, int maxWidth, const std::set<std::string>& sources) {
+		const auto& bounds = result.get_child("tt:BoundsRange");
+		BOOST_CHECK_EQUAL(bounds.get<int>("tt:WidthRange.tt:Min"), minWidth);
+		BOOST_CHECK_EQUAL(bounds.get<int>("tt:WidthRange.tt:Max"), maxWidth);
+		for (const auto& [range, value] : {std::pair{"XRange", 0}, {"YRange", 0}, {"HeightRange", 720}})
+		{
+			BOOST_CHECK_EQUAL(bounds.get<int>(std::string("tt:") + range + ".tt:Min"), value);
+			BOOST_CHECK_EQUAL(bounds.get<int>(std::string("tt:") + range + ".tt:Max"), value);
+		}
+		std::set<std::string> tokens;
+		for (const auto& [key, node] : result)
+			if (key == "tt:VideoSourceTokensAvailable")
+				BOOST_CHECK(tokens.insert(node.data()).second);
+		BOOST_CHECK(tokens == sources);
+	};
+	const std::string configuration = "<ConfigurationToken>VideoSrcConfigToken0</ConfigurationToken>";
+	const std::string profile = "<ProfileToken>ProfileToken0</ProfileToken>";
+	check(options(""), 640, 1280, {"VideoSource0", "VideoSource1"});
+	check(options(configuration), 1280, 1280, {"VideoSource0"});
+	check(options(profile), 1280, 1280, {"VideoSource0"});
+	check(options(configuration + profile), 1280, 1280, {"VideoSource0"});
+	check(options("<ProfileToken>UnattachedProfile</ProfileToken>"), 640, 640, {"VideoSource1"});
+	for (const auto& [fields, fault] : {
+			std::pair{std::string("<ConfigurationToken>unknown</ConfigurationToken>"), "ter:NoConfig"},
+			{std::string("<ProfileToken>unknown</ProfileToken>"), "ter:NoProfile"},
+			{"<ConfigurationToken>SecondConfig</ConfigurationToken>" + profile, "ter:IncompatibleConfiguration"}})
+	{
+		const auto body = MediaSourceCall(endpoint, "GetVideoSourceConfigurationOptions", fields, "400");
+		BOOST_CHECK_EQUAL(body.get<std::string>("s:Fault.s:Code.s:Subcode.s:Value"), "ter:InvalidArgVal");
+		BOOST_CHECK_EQUAL(body.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), fault);
+	}
+}
+
+BOOST_AUTO_TEST_CASE(media_video_source_set_persists_names_and_rolls_back_failed_writes)
+{
+	MediaSourceTopology topology;
+	DeviceEndpoint endpoint({}, osrv::AUTH_SCHEME::WSS, true);
+	std::filesystem::copy_file(endpoint.path + "/channels.config", topology.path);
+	auto& manager = *endpoint.server->MediaProfilesManager();
+	{
+		const auto lock = manager.Lock();
+		manager.ActivateTopology(topology.path.string());
+	}
+	const std::string write = "SetVideoSourceConfiguration";
+	const auto fields = [](const std::string& name, const std::string& width = "1280",
+			const std::string& token = "VideoSrcConfigToken0") {
+		return "<Configuration token='" + token + "' ViewMode='Original'><tt:Name>" + name +
+				"</tt:Name><tt:UseCount>99</tt:UseCount><tt:SourceToken>VideoSource0</tt:SourceToken>"
+				"<tt:Bounds x='0' y='0' width='" + width + "' height='720'/></Configuration>";
+	};
+	char nonce = 'a';
+	const auto set = [&](const std::string& request, const std::string& status = "200", bool canWrite = true) {
+		return MediaSourceCall(endpoint, write, request, status,
+				canWrite ? UsernameToken("a", "a1", nonce++) : UsernameToken("u", "u1", nonce++));
+	};
+	const auto savedName = [](const pt::ptree& tree) {
+		return tree.get_child("channels").front().second.get_child("media.VideoSource").front().second.get<std::string>("Name");
+	};
+	const std::string persist = "<ForcePersistence>true</ForcePersistence>";
+	BOOST_CHECK(set(fields("New source") + persist).get_child("trt:SetVideoSourceConfigurationResponse").empty());
+	BOOST_CHECK_EQUAL(savedName(topology.Read()), "New source");
+	BOOST_CHECK(set(fields("Persist false") + "<ForcePersistence>false</ForcePersistence>")
+			.get_child("trt:SetVideoSourceConfigurationResponse").empty());
+	BOOST_CHECK_EQUAL(savedName(topology.Read()), "Persist false");
+	const auto read = [&] {
+		return MediaSourceCall(endpoint, "GetVideoSourceConfiguration",
+				"<ConfigurationToken>VideoSrcConfigToken0</ConfigurationToken>", "200", UsernameToken("u", "u1", nonce++))
+				.get_child("trt:GetVideoSourceConfigurationResponse.trt:Configuration");
+	};
+	BOOST_CHECK_EQUAL(read().get<std::string>("tt:Name"), "Persist false");
+	BOOST_CHECK_EQUAL(read().get<int>("tt:UseCount"), 2);
+	for (const auto& [request, expectedFault] : {
+			std::pair{fields("Denied") + persist, "ter:NotAuthorized"},
+			{fields("Missing"), "ter:InvalidArgs"},
+			{fields("Malformed") + "<ForcePersistence>yes</ForcePersistence>", "ter:InvalidArgs"},
+			{fields("Unknown", "1280", "unknown") + persist, "ter:NoConfig"},
+			{fields("Crop", "640") + persist, "ter:ConfigModify"}})
+	{
+		const auto fault = set(request, "400", std::string_view(expectedFault) != "ter:NotAuthorized")
+				.get_child("s:Fault.s:Code.s:Subcode");
+		const auto code = fault.get("s:Subcode.s:Value", fault.get<std::string>("s:Value"));
+		BOOST_CHECK_EQUAL(code, expectedFault);
+	}
+	const auto committed = topology.Read();
+	{
+		const auto lock = manager.Lock();
+		manager.ReaderWriter()->BeforePublish([] { throw std::runtime_error("Simulated save failure"); });
+	}
+	const auto failed = set(fields("Failed save") + persist, "500");
+	BOOST_CHECK_EQUAL(failed.get<std::string>("s:Fault.s:Code.s:Value"), "s:Receiver");
+	BOOST_CHECK(topology.Read() == committed);
+	BOOST_CHECK_EQUAL(read().get<std::string>("tt:Name"), "Persist false");
+	{
+		const auto lock = manager.Lock();
+		manager.ReaderWriter()->BeforePublish({});
+	}
+	auto draft = committed;
+	draft.get_child("channels").front().second.get_child("media.VideoSource").front().second.put("Name", "Staged name");
+	topology.Write(draft);
+	const auto conflict = set(fields("Conflicting update") + persist, "500");
+	BOOST_CHECK_EQUAL(conflict.get<std::string>("s:Fault.s:Code.s:Subcode.s:Subcode.s:Value"), "ter:ConfigurationConflict");
+	BOOST_CHECK_EQUAL(read().get<std::string>("tt:Name"), "Persist false");
+	BOOST_CHECK_EQUAL(savedName(topology.Read()), "Staged name");
 }
 
 BOOST_AUTO_TEST_CASE(audio_encoder_profile_options_follow_the_attached_encoder)

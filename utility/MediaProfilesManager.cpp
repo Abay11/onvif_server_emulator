@@ -273,6 +273,27 @@ void MediaProfilesManager::SetVideoEncoder(std::string_view token, const JpegSet
 	}
 }
 
+void MediaProfilesManager::RenameVideoSourceConfiguration(std::string_view token, const std::string& name) const
+{
+	const auto lock = Lock();
+	auto& configuration = const_cast<pt::ptree&>(GetConfigByToken(token, "VideoSource"));
+	if (configuration.get<std::string>("Name") == name)
+		return;
+
+	auto previous = configuration;
+	configuration.put("Name", name);
+	try
+	{
+		// A display name does not require updating live routes or stream settings.
+		readerWriter_->Save(false);
+	}
+	catch (...)
+	{
+		configuration.swap(previous);
+		throw;
+	}
+}
+
 void MediaProfilesManager::SetForwardAudio(std::string_view type, std::string_view token,
 		std::optional<std::string> name, std::optional<std::string> source, std::optional<int> bitrate,
 		std::optional<std::string> profile, std::optional<int> sampleRate) const

@@ -80,6 +80,7 @@ public:
 		auto handlers = service_->Handlers();
 		auto handler_it =
 				std::ranges::find_if(handlers, [&method](const HandlerSP handler) { return handler->name() == method; });
+		const bool videoSourceUpdate = service_->ServiceName() == "media" && method == "SetVideoSourceConfiguration";
 
 		std::shared_ptr<ServerConfigs> srv_cfg = service_->OnvifServer()->GetServerConfigs();
 		if (handler_it != handlers.end())
@@ -318,6 +319,12 @@ public:
 			}
 			catch (const osrv::configuration_conflict& e)
 			{
+				if (videoSourceUpdate)
+				{
+					WriteProfileFault(*response, xml_ns_, "The video source configuration conflicts with another update",
+							"ter:Action", "ter:ConfigurationConflict", true);
+					return;
+				}
 				auto envelope_tree = utility::soap::getEnvelopeTree(xml_ns_);
 
 				boost::property_tree::ptree code_node;
@@ -344,7 +351,7 @@ public:
 				log_->Error(oss.str());
 				srv_cfg->journal->Add("error", "system", "ONVIF", "SOAP request processing failed; see process log");
 
-				if (recordingRoute)
+				if (recordingRoute || videoSourceUpdate)
 					WriteProfileFault(*response, xml_ns_, "The operation could not be completed", "ter:Action", "", true);
 				else
 					*response << "HTTP/1.1 500 Server error\r\nContent-Length: " << 0 << "\r\n\r\n";

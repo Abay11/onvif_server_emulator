@@ -23,8 +23,10 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
+#include <boost/algorithm/string/trim.hpp>
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <set>
 #include <glib.h>
@@ -41,6 +43,8 @@ static const std::string GetStreamUri = "GetStreamUri";
 static const std::string GetVideoAnalyticsConfigurations = "GetVideoAnalyticsConfigurations";
 static const std::string GetVideoSourceConfiguration = "GetVideoSourceConfiguration";
 static const std::string GetVideoSourceConfigurations = "GetVideoSourceConfigurations";
+static const std::string GetVideoSourceConfigurationOptions = "GetVideoSourceConfigurationOptions";
+static const std::string SetVideoSourceConfiguration = "SetVideoSourceConfiguration";
 static const std::string GetVideoSources = "GetVideoSources";
 
 // soap helper functions
@@ -809,99 +813,213 @@ struct GetVideoAnalyticsConfigurationsHandler : public OnvifRequestBase
 	const utility::media::MediaProfilesManager& manager;
 };
 
-struct GetVideoSourceConfigurationHandler : public OnvifRequestBase
+struct VideoSourceConfigurationReadHandler : OnvifRequestBase
 {
-	GetVideoSourceConfigurationHandler(const std::map<std::string, std::string>& xs,
-																		 const std::shared_ptr<pt::ptree>& configs,
-																		 const std::shared_ptr<pt::ptree>& profiles_config)
-			: OnvifRequestBase(GetVideoSourceConfiguration, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				profiles_config_(profiles_config)
+	VideoSourceConfigurationReadHandler(const std::string& operation, const std::map<std::string, std::string>& xs,
+			const std::shared_ptr<pt::ptree>& configs, const utility::media::MediaProfilesManager& manager)
+			: OnvifRequestBase(operation, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs), manager_(manager)
 	{
 	}
 
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
 	{
-		pt::ptree request_xml;
-		std::istringstream is(request->content.string());
-		pt::xml_parser::read_xml(is, request_xml);
-
-		// TODO: add way to search for child with full path like: "Envelope.Body.GetPr..."
-		std::string requested_token;
+		const auto document = exns::to_ptree(request->content.string());
+		const auto fields = Operation(document, name(), SERVICE_URI::MEDIA).Children();
+		pt::ptree result;
+		if (name() == GetVideoSourceConfiguration)
 		{
-			auto envelope_node = exns::find("Envelope", request_xml);
-			auto body_node = exns::find("Body", envelope_node->second);
-			auto videosource_node = exns::find("GetVideoSourceConfiguration", body_node->second);
-			auto profile_token = exns::find("ConfigurationToken", videosource_node->second);
-			requested_token = profile_token->second.get_value<std::string>();
+			if (fields.size() != 1)
+				throw well_formed();
+			fields.front().Require("ConfigurationToken", SERVICE_URI::MEDIA);
+			const auto token = fields.front().Text();
+			result.add_child("trt:Configuration", Serialize(manager_.GetConfigByToken(token, Catalog)));
+		}
+		else
+		{
+			if (!fields.empty())
+				throw well_formed();
+			const pt::ptree empty;
+			const auto& catalog = manager_.ReaderWriter()->ConfigsTree().get_child(Catalog, empty);
+			for (const auto& [_, configuration] : catalog)
+				result.add_child("trt:Configurations", Serialize(configuration));
 		}
 
-		auto vs_config_list = profiles_config_->get_child("VideoSourceConfigurations");
-
-		auto vs_config =
-				std::find_if(vs_config_list.begin(), vs_config_list.end(), [requested_token](pt::ptree::value_type vs_obj) {
-					return vs_obj.second.get<std::string>("token") == requested_token;
-				});
-
-		if (vs_config == vs_config_list.end())
-			throw std::runtime_error("The requested configuration indicated with ConfigurationToken does not exist.");
-
-		pt::ptree videosource_configuration_node;
-		media::util::fill_soap_videosource_configuration(vs_config->second, videosource_configuration_node);
-
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-		envelope_tree.add_child("s:Body.trt:GetVideoSourceConfigurationResponse.trt:Configuration",
-														videosource_configuration_node);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
+		auto envelope = utility::soap::getEnvelopeTree(ns_);
+		envelope.add_child("s:Body.trt:" + name() + "Response", result);
+		pt::ptree root;
+		root.add_child("s:Envelope", envelope);
+		std::ostringstream xml;
+		pt::write_xml(xml, root);
+		utility::http::fillResponseWithHeaders(*response, xml.str());
 	}
 
 private:
-	const std::shared_ptr<pt::ptree>& profiles_config_;
+	pt::ptree Serialize(const pt::ptree& configuration) const
+	{
+		pt::ptree xml;
+		util::fill_soap_videosource_configuration(configuration, xml);
+		xml.put("tt:UseCount", manager_.GetUseCount(configuration.get<std::string>("token"), Catalog));
+		return xml;
+	}
+
+	static constexpr auto Catalog = "VideoSource";
+	const utility::media::MediaProfilesManager& manager_;
 };
 
-struct GetVideoSourceConfigurationsHandler : public OnvifRequestBase
+namespace
 {
-	GetVideoSourceConfigurationsHandler(const std::map<std::string, std::string>& xs,
-																			const std::shared_ptr<pt::ptree>& configs,
-																			const std::shared_ptr<pt::ptree>& profiles_config)
-			: OnvifRequestBase(GetVideoSourceConfigurations, auth::SECURITY_LEVELS::READ_MEDIA, xs, configs),
-				profiles_config_(profiles_config)
+constexpr auto VideoSourceCatalog = "VideoSource";
+constexpr std::array BoundsAttributes{"x", "y", "width", "height"};
+constexpr std::array BoundsRanges{"XRange", "YRange", "WidthRange", "HeightRange"};
+
+struct VideoSourceSettingsHandler : OnvifRequestBase
+{
+	VideoSourceSettingsHandler(const std::string& operation, const std::map<std::string, std::string>& ns,
+			const std::shared_ptr<pt::ptree>& configs, const utility::media::MediaProfilesManager& manager)
+		: OnvifRequestBase(operation, operation == SetVideoSourceConfiguration ? auth::SECURITY_LEVELS::ACTUATE :
+				auth::SECURITY_LEVELS::READ_MEDIA, ns, configs), manager_(manager)
 	{
 	}
 
 	void operator()(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request) override
 	{
-		auto vs_config_list = profiles_config_->get_child("VideoSourceConfigurations");
-
-		pt::ptree vs_configs_node;
-		for (const auto& vs_config : vs_config_list)
+		namespace soap = utility::soap;
+		auto envelope = soap::getEnvelopeTree(ns_);
+		auto& body = envelope.put_child("s:Body", {});
+		auto writer = utility::http::NoErrorDefaultWriter;
+		try
 		{
-			pt::ptree vs_config_node;
-			media::util::fill_soap_videosource_configuration(vs_config.second, vs_config_node);
-			vs_configs_node.add_child("trt:Configurations", vs_config_node);
+			std::istringstream xml(request->content.string());
+			pt::ptree document;
+			pt::read_xml(xml, document, pt::xml_parser::no_comments);
+			soap::ArgumentReader arguments(soap::ReadOperation(document, name(), SERVICE_URI::MEDIA));
+			pt::ptree result;
+			if (name() == SetVideoSourceConfiguration)
+				Set(arguments);
+			else
+				result.add_child("trt:Options", Options(arguments));
+			body.add_child("trt:" + name() + "Response", result);
 		}
-
-		auto envelope_tree = utility::soap::getEnvelopeTree(ns_);
-		envelope_tree.add_child("s:Body.trt:GetVideoSourceConfigurationsResponse", vs_configs_node);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
+		catch (soap::RequestFault fault)
+		{
+			soap::AddRequestFault(body, fault);
+			writer = utility::http::ClientErrorDefaultWriter;
+		}
+		catch (const VideoFault& fault)
+		{
+			soap::AddFault(body, "s:Sender", "ter:InvalidArgVal", std::string("ter:") + fault.detail, fault.detail);
+			writer = utility::http::ClientErrorDefaultWriter;
+		}
+		pt::ptree root;
+		root.add_child("s:Envelope", envelope);
+		std::ostringstream xml;
+		pt::write_xml(xml, root);
+		utility::http::fillResponseWithHeaders(*response, xml.str(), writer);
 	}
 
 private:
-	const std::shared_ptr<pt::ptree>& profiles_config_;
+	pt::ptree Options(utility::soap::ArgumentReader& arguments) const
+	{
+		const auto& ns = SERVICE_URI::MEDIA;
+		const auto configurationToken = arguments.Optional("ConfigurationToken", ns);
+		const auto profileToken = arguments.Optional("ProfileToken", ns);
+		arguments.Finish();
+
+		const auto* profile = profileToken ? &manager_.GetProfileByToken(profileToken->Text(64)) : nullptr;
+		const auto attached = profile ? profile->get("VideoSource", std::string{}) : std::string{};
+		std::vector<const pt::ptree*> selected;
+		if (configurationToken || !attached.empty())
+		{
+			const auto token = configurationToken ? configurationToken->Text(64) : attached;
+			const auto& configuration = manager_.GetConfigByToken(token, VideoSourceCatalog);
+			if (profile && !manager_.Compatible(*profile, VideoSourceCatalog, token))
+				throw VideoIncompatible;
+			selected.push_back(&configuration);
+		}
+		else
+		{
+			const pt::ptree empty;
+			for (const auto& [_, configuration] : manager_.ReaderWriter()->ConfigsTree().get_child(VideoSourceCatalog, empty))
+				if (!profile || manager_.Compatible(*profile, VideoSourceCatalog, configuration.get<std::string>("token")))
+					selected.push_back(&configuration);
+		}
+		if (selected.empty())
+			throw no_config();
+
+		std::set<std::string> sourceTokens;
+		std::array<int, BoundsAttributes.size()> minimum{}, maximum{};
+		for (const auto* configuration : selected)
+		{
+			const auto& bounds = configuration->get_child("Bounds");
+			for (std::size_t i = 0; i < BoundsAttributes.size(); ++i)
+			{
+				const auto value = bounds.get<int>(BoundsAttributes[i]);
+				minimum[i] = configuration == selected.front() ? value : std::min(minimum[i], value);
+				maximum[i] = configuration == selected.front() ? value : std::max(maximum[i], value);
+			}
+			sourceTokens.insert(configuration->get<std::string>("SourceToken"));
+		}
+		pt::ptree result;
+		for (std::size_t i = 0; i < BoundsRanges.size(); ++i)
+			PutRange(result, std::string("tt:BoundsRange.tt:") + BoundsRanges[i], minimum[i], maximum[i]);
+		for (const auto& sourceToken : sourceTokens)
+			result.add("tt:VideoSourceTokensAvailable", sourceToken);
+		return result;
+	}
+
+	void Set(utility::soap::ArgumentReader& arguments) const
+	{
+		namespace soap = utility::soap;
+		auto configuration = arguments.Required("Configuration", SERVICE_URI::MEDIA);
+		const auto persistence = boost::trim_copy(arguments.Required("ForcePersistence", SERVICE_URI::MEDIA).Text());
+		arguments.Finish();
+		if (persistence != "true" && persistence != "false" && persistence != "1" && persistence != "0")
+			throw soap::RequestFault::InvalidArgs;
+
+		configuration.Contents(true);
+		const auto token = configuration.Node().get_optional<std::string>("<xmlattr>.token");
+		if (!token || !g_utf8_validate(token->data(), token->size(), nullptr) ||
+				g_utf8_strlen(token->data(), token->size()) > 64)
+			throw soap::RequestFault::InvalidArgs;
+		const auto& current = manager_.GetConfigByToken(*token, VideoSourceCatalog);
+		for (const auto& [key, value] : configuration.Node().get_child("<xmlattr>"))
+		{
+			if (key == "token" || key == "xmlns" || key.starts_with("xmlns:"))
+				continue;
+			if (key != "ViewMode" || value.data() != current.get<std::string>("ViewMode"))
+				throw ConfigModify;
+		}
+		const auto displayName = configuration.Required("Name", TypesNamespace).Text(64);
+		const auto count = configuration.Required("UseCount", TypesNamespace);
+		count.Text();
+		if (!count.Node().get_value_optional<int>())
+			throw soap::RequestFault::InvalidArgs;
+		const auto source = configuration.Required("SourceToken", TypesNamespace).Text(64);
+		const auto bounds = configuration.Required("Bounds", TypesNamespace);
+		bounds.Contents(true);
+		bounds.Finish();
+		if (configuration.Optional("Extension", TypesNamespace))
+			throw ConfigModify;
+		configuration.Finish();
+		if (source != current.get<std::string>("SourceToken"))
+			throw ConfigModify;
+		for (const auto* key : BoundsAttributes)
+		{
+			const auto proposed = bounds.Node().get_optional<int>(std::string("<xmlattr>.") + key);
+			if (!proposed)
+				throw soap::RequestFault::InvalidArgs;
+			if (*proposed != current.get_child("Bounds").get<int>(key))
+				throw ConfigModify;
+		}
+		for (const auto& [key, _] : bounds.Node().get_child("<xmlattr>"))
+			if (key != "xmlns" && !key.starts_with("xmlns:") && std::ranges::find(BoundsAttributes, key) == BoundsAttributes.end())
+				throw soap::RequestFault::InvalidArgs;
+		manager_.RenameVideoSourceConfiguration(*token, displayName);
+	}
+
+	const utility::media::MediaProfilesManager& manager_;
 };
+} // namespace
 
 struct GetVideoSourcesHandler : public OnvifRequestBase
 {
@@ -1107,10 +1225,12 @@ MediaService::MediaService(const std::string& service_uri, const std::string& se
 																																				 manager));
 	requestHandlers_.push_back(
 			std::make_shared<media::GetVideoAnalyticsConfigurationsHandler>(xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
-	requestHandlers_.push_back(std::make_shared<media::GetVideoSourceConfigurationHandler>(
-			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
-	requestHandlers_.push_back(std::make_shared<media::GetVideoSourceConfigurationsHandler>(
-			xml_namespaces_, configs_ptree_, srv->ProfilesConfig()));
+	for (const auto& operation : {GetVideoSourceConfiguration, GetVideoSourceConfigurations})
+		requestHandlers_.push_back(std::make_shared<media::VideoSourceConfigurationReadHandler>(
+				operation, xml_namespaces_, configs_ptree_, manager));
+	for (const auto& operation : {GetVideoSourceConfigurationOptions, SetVideoSourceConfiguration})
+		requestHandlers_.push_back(std::make_shared<media::VideoSourceSettingsHandler>(
+				operation, xml_namespaces_, configs_ptree_, manager));
 	requestHandlers_.push_back(std::make_shared<media::GetVideoSourcesHandler>(
 			xml_namespaces_, configs_ptree_, *srv->MediaProfilesManager()));
 	requestHandlers_.push_back(std::make_shared<media::GetSnapshotUriHandler>(

@@ -106,6 +106,45 @@ because the `tt:ElementItem` wildcard permits lax validation.
   the URI in `MediaUri`. Media2 takes `Protocol` and `ProfileToken` and
   returns `Uri` directly. Snapshot requests use `ProfileToken` and the
   same service-specific response shapes. These operations use `READ_MEDIA`.
+- Media 24.12 §§5.4.1–5.4.2 use `READ_MEDIA` on the Media v1 endpoint.
+  The SOAP 1.2 actions are
+  `http://www.onvif.org/ver10/media/wsdl/GetVideoSourceConfigurations` and
+  `http://www.onvif.org/ver10/media/wsdl/GetVideoSourceConfiguration`.
+  The list request has empty content and its response has zero or more
+  `trt:Configurations` elements. The lookup takes one
+  `trt:ConfigurationToken` of type `tt:ReferenceToken` and returns one
+  `trt:Configuration`. Both responses use `tt:VideoSourceConfiguration`
+  for each entry, with `SourceToken` identifying a physical input from
+  `GetVideoSources` and `UseCount` reflecting current profile attachments.
+  The list includes entries with no attachments. An unknown configuration
+  token in the lookup returns `Sender/InvalidArgVal/NoConfig`.
+  [Media 24.12](https://www.onvif.org/specs/2412/ONVIF-Media-Service-Spec-v2412.pdf)
+  [Pinned Media WSDL](https://raw.githubusercontent.com/onvif/specs/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/media/wsdl/media.wsdl)
+- Media 24.12 §§5.4.4–5.4.5 cover video source options and updates.
+  `GetVideoSourceConfigurationOptions` uses `READ_MEDIA` and takes optional
+  `ConfigurationToken` followed by optional `ProfileToken`. With a profile
+  alone it uses the attached source configuration or the profile-compatible
+  catalog when there is no attachment. With both selectors the configuration
+  must be compatible with the profile. The response has one `trt:Options` with
+  physical source tokens and their capture bounds. For a selected configuration
+  each range has identical minimum and maximum values. An empty request
+  reports device-wide source tokens and capture size limits. Unknown selectors
+  return `NoConfig` or `NoProfile` under `Sender/InvalidArgVal`.
+  The pinned SOAP 1.2 action is
+  `http://www.onvif.org/ver10/media/wsdlGetVideoSourceConfigurationOptions/`.
+  The service also accepts requests identified by the SOAP body alone.
+- Media v1 `SetVideoSourceConfiguration` uses `ACTUATE` and the SOAP 1.2
+  action `http://www.onvif.org/ver10/media/wsdl/SetVideoSourceConfiguration`.
+  It takes `Configuration` of type `tt:VideoSourceConfiguration` followed
+  by the required `ForcePersistence` boolean. Either boolean value saves
+  supported name changes before the service returns an empty response element.
+  The source token and capture rectangle are fixed for the configuration.
+  `UseCount` stays derived from profile attachments. An unknown configuration
+  returns `Sender/InvalidArgVal/NoConfig`. Unsupported settings return
+  `Sender/InvalidArgVal/ConfigModify`, and conflicting changes return
+  `Receiver/Action/ConfigurationConflict`. Failed saves preserve the active name.
+  [Media 24.12](https://www.onvif.org/specs/2412/ONVIF-Media-Service-Spec-v2412.pdf)
+  [Pinned Media WSDL](https://raw.githubusercontent.com/onvif/specs/68ee1b540a40f848c9599eba2c55b87547c588d6/wsdl/ver10/media/wsdl/media.wsdl)
 - Media and Device I/O source lists use `READ_MEDIA`. Device I/O returns
   repeated `Token` elements for `GetVideoSources` and `GetAudioSources`.
   Imaging `GetImagingSettings` uses `READ_MEDIA` and takes a physical
