@@ -1,6 +1,7 @@
 #include "../utility/ChannelTopology.h"
 #include "../utility/RequestAuthentication.h"
 #include "event_service.h"
+#include "BasicNotification.h"
 #include "RecordingEvents.h"
 #include "PtzEvents.h"
 
@@ -38,13 +39,32 @@ using StringPairsList_t = std::vector<std::pair<std::string, std::string>>;
 
 static ILogger* log_ = nullptr;
 
-// this instance is required when handlers should be registered for a new PullPoint's subscriber
-static osrv::HttpServer* http_server_intance = nullptr;
-
 static const osrv::ServerConfigs* server_configs = nullptr;
-static std::shared_ptr<utility::digest::IDigestSession> digest_session;
-
 static std::unique_ptr<osrv::event::NotificationsManager> notifications_manager;
+static std::unique_ptr<osrv::event::BasicNotification> basic_notification;
+namespace
+{
+struct SubscriptionListener
+{
+	std::unique_ptr<osrv::HttpServer> server;
+	std::jthread worker;
+
+	void Stop()
+	{
+		if (!server)
+			return;
+		server->stop();
+		if (server->io_service)
+			server->io_service->stop();
+		if (worker.joinable())
+			worker.join();
+	}
+
+	~SubscriptionListener() { Stop(); }
+};
+
+SubscriptionListener subscription_listener;
+} // namespace
 
 namespace pt = boost::property_tree;
 static pt::ptree EVENT_CONFIGS_TREE;
@@ -61,20 +81,20 @@ namespace osrv
 {
 namespace event
 {
-std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration)
+std::chrono::nanoseconds ParseFixedDuration(std::string_view duration, std::chrono::seconds maximum)
 {
 	constexpr auto whitespace = " \t\r\n";
 	const auto first = duration.find_first_not_of(whitespace);
-	const std::invalid_argument invalid("Timeout must be a non-negative fixed XML Schema duration");
+	const std::invalid_argument invalid("Expected a non-negative fixed XML Schema duration");
 	if (first == std::string_view::npos || duration[first] != 'P')
 		throw invalid;
 	duration = duration.substr(first + 1, duration.find_last_not_of(whitespace) - first);
 	if (duration.empty())
 		throw invalid;
 
-	constexpr unsigned maxSeconds = MaxPullMessagesTimeout.count();
+	const auto maxSeconds = static_cast<std::uint64_t>(maximum.count());
 	constexpr std::array<unsigned, 6> secondsPerUnit{0, 0, 86400, 3600, 60, 1};
-	unsigned seconds = 0;
+	std::uint64_t seconds = 0;
 	unsigned nanoseconds = 0;
 	bool calendar = false;
 	bool time = false;
@@ -90,7 +110,7 @@ std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration)
 		const auto integerEnd = duration.find_first_not_of("0123456789");
 		if (integerEnd == 0 || integerEnd == std::string_view::npos)
 			throw invalid;
-		unsigned count = 0;
+		std::uint64_t count = 0;
 		// Saturate without losing the distinction between malformed and over-limit durations.
 		for (char digit : duration.substr(0, integerEnd))
 			count = std::min(maxSeconds + 1, count * 10 + (digit - '0'));
@@ -131,8 +151,13 @@ std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration)
 	if (calendar)
 		throw invalid;
 	if (seconds > maxSeconds || (seconds == maxSeconds && nanoseconds))
-		throw std::out_of_range("Timeout exceeds the supported maximum");
+		throw std::out_of_range("Duration exceeds the supported maximum");
 	return std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanoseconds);
+}
+
+std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration)
+{
+	return ParseFixedDuration(duration, MaxPullMessagesTimeout);
 }
 
 static std::vector<utility::http::HandlerSP> handlers;
@@ -144,6 +169,11 @@ namespace
 {
 constexpr char SoapNamespace[] = "http://www.w3.org/2003/05/soap-envelope";
 constexpr char EventsNamespace[] = "http://www.onvif.org/ver10/events/wsdl";
+constexpr char AddressingNamespace[] = "http://www.w3.org/2005/08/addressing";
+constexpr char EventActions[] = "http://www.onvif.org/ver10/events/wsdl/EventPortType/";
+constexpr char PullActions[] = "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/";
+constexpr char ManagerActions[] = "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/";
+constexpr char ProducerActions[] = "http://docs.oasis-open.org/wsn/bw-2/NotificationProducer/";
 constexpr char TopicsNamespace[] = "http://docs.oasis-open.org/wsn/t-1";
 constexpr char StandardTopicsNamespace[] = "http://www.onvif.org/ver10/topics";
 constexpr char CustomNamespaceRoute[] = "onvif/event_service/custom-topics.xml";
@@ -195,6 +225,107 @@ Tree* FindElement(Tree& parent, const char* uri, const char* local, Namespaces& 
 	}
 	return found;
 }
+struct EventRequest
+{
+	const pt::ptree* envelope;
+	const pt::ptree* body;
+	const pt::ptree* operation;
+	Namespaces scope;
+	std::string uri;
+	std::string name;
+	std::optional<std::string> action;
+	std::string message_id;
+	std::string to;
+};
+
+EventRequest ReadEventRequest(const pt::ptree& document)
+{
+	Namespaces envelopeScope;
+	const auto* envelope = FindElement(document, SoapNamespace, "Envelope", envelopeScope, false);
+	auto scope = envelopeScope;
+	const auto* body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope, false) : nullptr;
+	if (!body || utility::soap::HasText(*body))
+		throw std::invalid_argument("Expected a SOAP 1.2 Body");
+	auto elements = utility::soap::Elements(*body);
+	if (elements.empty() || std::next(elements.begin()) != elements.end())
+		throw std::invalid_argument("Expected one Event operation");
+	const auto& [tag, operation] = *elements.begin();
+	AddBindings(operation, scope);
+	auto [uri, name] = ElementName(tag, scope);
+	auto headerScope = envelopeScope;
+	const auto* header = FindElement(*envelope, SoapNamespace, "Header", headerScope, false);
+	auto address = [&](const char* field) {
+		auto fieldScope = headerScope;
+		const auto* node = header ? FindElement(*header, AddressingNamespace, field, fieldScope, false) : nullptr;
+		if (node && !utility::soap::Elements(*node).empty())
+			throw std::invalid_argument(std::string("Invalid WS-Addressing ") + field);
+		return node ? std::optional(node->data()) : std::nullopt;
+	};
+	return {envelope, body, &operation, std::move(scope), std::move(uri), std::move(name),
+			address("Action"), address("MessageID").value_or(""), address("To").value_or("")};
+}
+
+std::optional<std::string> TerminationTime(const EventRequest& event, bool renew = false)
+{
+	auto scope = event.scope;
+	const auto* name = renew ? "TerminationTime" : "InitialTerminationTime";
+	const auto* element = FindElement(*event.operation, event.uri.c_str(), name, scope, false);
+	for (const auto& [tag, child] : utility::soap::Elements(*event.operation))
+		if (&child != element && exns::get_element_without_ns(tag) == name)
+			throw std::invalid_argument(std::string("Incorrect namespace for ") + name);
+	if (!element)
+	{
+		if (renew)
+			throw std::invalid_argument("Renew requires a TerminationTime element");
+		return std::nullopt;
+	}
+	if (!utility::soap::Elements(*element).empty())
+		return std::string{};
+	const auto attributes = element->get_child_optional("<xmlattr>");
+	if (attributes)
+		for (const auto& [name, value] : *attributes)
+		{
+			const auto colon = name.find(':');
+			if (colon == std::string::npos)
+				continue;
+			const auto [uri, local] = ElementName(name, scope);
+			if (uri == "http://www.w3.org/2001/XMLSchema-instance" && local == "nil" &&
+					(value.data() == "true" || value.data() == "1"))
+				return !utility::soap::HasText(*element) ? std::nullopt : std::optional<std::string>("");
+		}
+	return element->data();
+}
+
+void CheckEventAction(const EventRequest& event, const HttpServer::Request& request, const char* prefix)
+{
+	const auto expected = prefix + event.name + "Request";
+	const auto contentType = request.header.find("Content-Type");
+	if ((event.action && boost::trim_copy(*event.action) != expected) ||
+			!utility::soap::CheckAction({event.envelope, event.body, event.operation},
+					contentType == request.header.end() ? "" : contentType->second, expected))
+		throw std::invalid_argument("Action does not match the SOAP body");
+}
+
+void WriteEventResponse(HttpServer::Response& response, const std::string& action, const std::string& messageId,
+		const std::string& element, const pt::ptree& content)
+{
+	auto envelope = utility::soap::getEnvelopeTree(XML_NAMESPACES);
+	envelope.put("s:Header.wsa:Action", action);
+	envelope.put("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
+	if (!messageId.empty())
+		envelope.put("s:Header.wsa:RelatesTo", messageId);
+	envelope.add_child("s:Body." + element, content);
+	pt::ptree document;
+	document.add_child("s:Envelope", envelope);
+	utility::http::fillResponseWithHeaders(response, write_notification_xml(document));
+}
+
+void WriteEventFault(HttpServer::Response& response, const SubscriptionFault& fault,
+		SimpleWeb::StatusCode status = SimpleWeb::StatusCode::server_error_internal_server_error)
+{
+	response.write(status, serialize_subscription_fault(fault), {{"Content-Type", "application/soap+xml; charset=utf-8"}});
+}
+
 pt::ptree& StandardTopicNode(pt::ptree& parent, const Namespaces& scope, const char* local, bool root)
 {
 	constexpr auto topicNamespace = "http://www.onvif.org/ver10/topics";
@@ -464,9 +595,9 @@ void SetFilterDialects(pt::ptree& response, const Namespaces& scope)
 		element.put("<xmlattr>.xmlns:wsnt", NotificationNamespace);
 		response.insert(position, {"wsnt:TopicExpressionDialect", std::move(element)});
 	}
-	pt::ptree empty_content_dialect;
-	empty_content_dialect.put("<xmlattr>.xmlns:tev", EventsNamespace);
-	response.insert(position, {"tev:MessageContentFilterDialect", std::move(empty_content_dialect)});
+	pt::ptree content_dialect(ItemFilterDialect);
+	content_dialect.put("<xmlattr>.xmlns:tev", EventsNamespace);
+	response.insert(position, {"tev:MessageContentFilterDialect", std::move(content_dialect)});
 }
 } // namespace
 
@@ -611,18 +742,19 @@ const std::string& CustomDetectorTopicPrefix()
 	return custom_prefix;
 }
 
-TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespaces& topic_namespaces,
+struct SubscriptionFilters
+{
+	TopicPredicate topic;
+	ContentPredicate content;
+};
+
+static SubscriptionFilters ParseSubscriptionFilters(const EventRequest& event, const Namespaces& topic_namespaces,
 		const std::vector<std::string>& topics)
 {
-	Namespaces scope;
-	const auto* envelope = FindElement(request, SoapNamespace, "Envelope", scope);
-	const auto* body = envelope ? FindElement(*envelope, SoapNamespace, "Body", scope) : nullptr;
-	const auto* operation = body ? FindElement(*body, EventsNamespace, "CreatePullPointSubscription", scope) : nullptr;
-	if (!operation)
-		throw SubscriptionFault("wsnt:InvalidFilterFault", "Invalid CreatePullPointSubscription element",
-				{{EventsNamespace, "CreatePullPointSubscription"}});
+	const auto* operation = event.operation;
+	const auto& scope = event.scope;
 	auto filter_scope = scope;
-	const auto* filter = FindElement(*operation, EventsNamespace, "Filter", filter_scope);
+	const auto* filter = FindElement(*operation, event.uri.c_str(), "Filter", filter_scope);
 	for (const auto& [name, node] : *operation)
 	{
 		auto child_scope = scope;
@@ -640,6 +772,7 @@ TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespa
 		Namespaces scope;
 	};
 	std::vector<Expression> expressions;
+	std::vector<ContentPredicate> content;
 	std::vector<std::pair<std::string, std::string>> unsupported;
 	for (const auto& [name, node] : *filter)
 	{
@@ -650,15 +783,38 @@ TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespa
 		auto expanded = ElementName(name, scope);
 		if (expanded == std::pair<std::string, std::string>{NotificationNamespace, "TopicExpression"})
 			expressions.push_back({node, std::move(scope)});
+		else if (expanded == std::pair<std::string, std::string>{NotificationNamespace, "MessageContent"})
+		{
+			if (boost::trim_copy(node.get<std::string>("<xmlattr>.Dialect", "")) != ItemFilterDialect)
+				unsupported.push_back(std::move(expanded));
+			else
+			{
+				try
+				{
+					if (!utility::soap::Elements(node).empty())
+						throw std::invalid_argument("MessageContent must contain a text expression");
+					content.push_back(ParseItemFilter(node.data(), scope));
+				}
+				catch (const std::invalid_argument& error)
+				{
+					throw SubscriptionFault("wsnt:InvalidMessageContentExpressionFault", error.what());
+				}
+			}
+		}
 		else
 			unsupported.push_back(std::move(expanded));
 	}
 	if (!unsupported.empty())
 		throw SubscriptionFault("wsnt:InvalidFilterFault", "Unsupported filter elements", std::move(unsupported));
 	if (!boost::trim_copy(filter->data()).empty())
-		throw SubscriptionFault("wsnt:InvalidFilterFault", "Filter expressions must be elements", {{EventsNamespace, "Filter"}});
+		throw SubscriptionFault("wsnt:InvalidFilterFault", "Filter expressions must be elements", {{event.uri, "Filter"}});
+	SubscriptionFilters result;
+	if (!content.empty())
+		result.content = [filters = std::move(content)](const NotificationMessage& message) {
+			return std::ranges::all_of(filters, [&](const auto& filter) { return filter(message); });
+		};
 	if (expressions.empty())
-		return {};
+		return result;
 
 	std::vector<std::vector<TopicRule>> filters;
 	for (const auto& [expression, scope] : expressions)
@@ -685,7 +841,7 @@ TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespa
 	};
 	if (!std::ranges::any_of(topics, [&](const auto& topic) { return matches(ResolveTopicPath(topic, topic_namespaces)); }))
 		throw SubscriptionFault("wsnt:TopicNotSupportedFault", "Topic expression selects no supported topic");
-	return [matches, topic_namespaces](const std::string& topic) {
+	result.topic = [matches, topic_namespaces](const std::string& topic) {
 		try
 		{
 			return matches(ResolveTopicPath(topic, topic_namespaces));
@@ -695,9 +851,116 @@ TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespa
 			return false;
 		}
 	};
+	return result;
+}
+
+TopicPredicate ParsePullPointTopicFilter(const pt::ptree& request, const Namespaces& topic_namespaces,
+		const std::vector<std::string>& topics)
+{
+	EventRequest event;
+	try
+	{
+		event = ReadEventRequest(request);
+	}
+	catch (const std::invalid_argument& error)
+	{
+		throw SubscriptionFault("wsnt:InvalidFilterFault", error.what());
+	}
+	if (event.uri != EventsNamespace || event.name != "CreatePullPointSubscription")
+		throw SubscriptionFault("wsnt:InvalidFilterFault", "Invalid CreatePullPointSubscription element",
+				{{EventsNamespace, "CreatePullPointSubscription"}});
+	return ParseSubscriptionFilters(event, topic_namespaces, topics).topic;
 }
 
 void do_handler_request(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request);
+
+pt::ptree EventCapabilities()
+{
+	pt::ptree capabilities;
+	capabilities.put("<xmlattr>.WSSubscriptionPolicySupport", "false");
+	capabilities.put("<xmlattr>.WSPausableSubscriptionManagerInterfaceSupport", "false");
+	capabilities.put("<xmlattr>.MaxNotificationProducers", basic_notification ? 1 : 0);
+	capabilities.put("<xmlattr>.MaxPullPoints", MaxPullPoints);
+	capabilities.put("<xmlattr>.PersistentNotificationStorage", "false");
+	return capabilities;
+}
+
+struct GetEventCapabilitiesHandler : utility::http::RequestHandlerBase
+{
+	GetEventCapabilitiesHandler()
+		: RequestHandlerBase("GetServiceCapabilities", osrv::auth::SECURITY_LEVELS::PRE_AUTH) {}
+
+	OVERLOAD_REQUEST_HANDLER
+	{
+		auto document = exns::to_ptree(request->content.string());
+		auto event = ReadEventRequest(document);
+		if (!utility::soap::Elements(*event.operation).empty() || utility::soap::HasText(*event.operation) ||
+				utility::soap::HasAttributes(*event.operation))
+			throw std::invalid_argument("GetServiceCapabilities requires an empty body element");
+		pt::ptree content;
+		content.add_child("tet:Capabilities", EventCapabilities());
+		WriteEventResponse(*response, std::string(EventActions) + "GetServiceCapabilitiesResponse",
+				event.message_id, "tet:GetServiceCapabilitiesResponse", content);
+	}
+};
+
+static SubscriptionFilters ActiveFilters(const EventRequest& event)
+{
+	auto topics = supported_topics;
+	if (const auto source = server_configs->event_source.lock())
+	{
+		const auto catalog = source->CustomDetectors();
+		for (const auto& detector : *catalog)
+			topics.push_back(detector.topic);
+	}
+	return ParseSubscriptionFilters(event, XML_NAMESPACES, topics);
+}
+
+static std::string SubscriptionAddress()
+{
+	return server_configs->PullPointAddress(EVENT_CONFIGS_TREE.get<unsigned short>("PullPoint.Port"),
+			EVENT_CONFIGS_TREE.get<bool>("PullPoint.UseHttpServerPort"));
+}
+
+static void HandleProducer(const EventRequest& event, HttpServer::Response& response)
+{
+	if (event.name == "GetCurrentMessage")
+		throw SubscriptionFault("wsnt:NoCurrentMessageOnTopicFault", "No current notification for the topic");
+	if (!basic_notification)
+		throw SubscriptionFault("wsnt:SubscribeCreationFailedFault", "Basic Notification is disabled");
+
+	auto scope = event.scope;
+	const auto* reference = FindElement(*event.operation, NotificationNamespace, "ConsumerReference", scope, false);
+	auto addressScope = scope;
+	const auto* address = reference ? FindElement(*reference, AddressingNamespace, "Address", addressScope, false) : nullptr;
+	if (!address || !utility::soap::Elements(*address).empty())
+		throw SubscriptionFault("wsnt:SubscribeCreationFailedFault", "Expected a ConsumerReference address");
+
+	pt::ptree parameters;
+	if (const auto* node = FindElement(*reference, AddressingNamespace, "ReferenceParameters", scope, false))
+		for (const auto& [name, value] : utility::soap::Elements(*node))
+		{
+			auto parameterScope = scope;
+			AddBindings(value, parameterScope);
+			auto parameter = value;
+			for (const auto& [prefix, uri] : parameterScope)
+				parameter.put(pt::ptree::path_type(prefix.empty() ? "<xmlattr>/xmlns" :
+						"<xmlattr>/xmlns:" + prefix, '/'), uri);
+			parameter.put("<xmlattr>.xmlns:notifyAddressing", AddressingNamespace);
+			parameter.put("<xmlattr>.notifyAddressing:IsReferenceParameter", "true");
+			parameters.add_child(pt::ptree::path_type(name, '/'), parameter);
+		}
+
+	auto filters = ActiveFilters(event);
+	const auto subscription = basic_notification->Subscribe(address->data(), std::move(parameters), TerminationTime(event),
+			std::move(filters.topic), std::move(filters.content));
+	pt::ptree result;
+	result.put("wsnt:SubscriptionReference.wsa:Address", SubscriptionAddress() + subscription.path);
+	result.put("wsnt:CurrentTime", subscription.current_time);
+	result.put("wsnt:TerminationTime", subscription.termination_time);
+	WriteEventResponse(response, std::string(ProducerActions) + "SubscribeResponse", event.message_id,
+			"wsnt:SubscribeResponse", result);
+}
 
 // PullPoint handlers
 struct CreatePullPointSubscriptionHandler : public utility::http::RequestHandlerBase
@@ -709,41 +972,17 @@ struct CreatePullPointSubscriptionHandler : public utility::http::RequestHandler
 
 	OVERLOAD_REQUEST_HANDLER
 	{
-		auto topics = supported_topics;
-		if (const auto source = server_configs->event_source.lock())
-		{
-			const auto catalog = source->CustomDetectors();
-			for (const auto& detector : *catalog)
-				topics.push_back(detector.topic);
-		}
-		auto predicate = ParsePullPointTopicFilter(exns::to_ptree(request->content.string()), XML_NAMESPACES, topics);
-		auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
-
-		envelope_tree.add("s:Header.wsa:Action",
-											"http://www.onvif.org/ver10/events/wsdl/EventPortType/CreatePullPointSubscriptionResponse");
-
-		const bool use_http_port = EVENT_CONFIGS_TREE.get<bool>("PullPoint.UseHttpServerPort");
-		std::string sub_ref = server_configs->PullPointAddress(
-			EVENT_CONFIGS_TREE.get<unsigned short>("PullPoint.Port"), use_http_port);
-
-		auto pullpoint = notifications_manager->CreatePullPoint(std::move(predicate));
-		sub_ref += pullpoint->GetSubscriptionReference();
-
-		pt::ptree response_node;
-		response_node.add("tet:SubscriptionReference.wsa:Address", sub_ref);
-
-		response_node.add("wsnt:CurrentTime", pullpoint->GetLastRenew());
-		response_node.add("wsnt:TerminationTime", pullpoint->GetTerminationTime());
-
-		envelope_tree.add_child("s:Body.tet:CreatePullPointSubscriptionResponse", response_node);
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
+		const auto document = exns::to_ptree(request->content.string());
+		const auto event = ReadEventRequest(document);
+		auto filters = ActiveFilters(event);
+		const auto timing = TerminationTime(event);
+		auto point = notifications_manager->CreatePullPoint(std::move(filters.topic), timing, std::move(filters.content));
+		pt::ptree content;
+		content.put("tet:SubscriptionReference.wsa:Address", SubscriptionAddress() + point->GetSubscriptionReference());
+		content.put("wsnt:CurrentTime", point->GetLastRenew());
+		content.put("wsnt:TerminationTime", point->GetTerminationTime());
+		WriteEventResponse(*response, std::string(EventActions) + "CreatePullPointSubscriptionResponse",
+				event.message_id, "tet:CreatePullPointSubscriptionResponse", content);
 	}
 };
 
@@ -808,29 +1047,23 @@ std::pair<std::chrono::nanoseconds, int> ParsePullMessagesRequest(const pt::ptre
 void HandlePullPointRequest(std::shared_ptr<HttpServer::Response> response,
 																 std::shared_ptr<HttpServer::Request> request)
 {
-	auto request_tree = exns::to_ptree(request->content.string());
-	utility::auth::Authenticate(*server_configs, *request, request_tree, osrv::auth::SECURITY_LEVELS::READ_MEDIA);
+	auto document = exns::to_ptree(request->content.string());
+	const auto event = ReadEventRequest(document);
+	utility::auth::Authenticate(*server_configs, *request, document, osrv::auth::SECURITY_LEVELS::READ_MEDIA);
+	const auto& reference = request->path;
+	const bool push = reference.starts_with("/onvif/event_service/n");
+	if (push && !basic_notification)
+		throw SubscriptionFault("wsrf-r:ResourceUnknownFault", "Invalid notification subscription reference");
+	if (!event.to.empty() && !compare_subscription_references(event.to, reference.substr(1)))
+		throw SubscriptionFault("wsrf-r:ResourceUnknownFault", "Subscription reference does not match the request path");
 
-	auto header_action = exns::find_hierarchy("Envelope.Header.Action", request_tree);
-	auto header_message_id = exns::find_hierarchy("Envelope.Header.MessageID", request_tree);
-	auto header_to = exns::find_hierarchy("Envelope.Header.To", request_tree);
-
-	log_->Debug("Handling PullPoint/" + header_action + ". Subscription: " + request->path);
-
-	const static std::string ACTION_PULLMESSAGES =
-			"http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesRequest";
-	const static std::string ACTION_RENEWREQUEST = "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewRequest";
-	const static std::string ACTION_SETSYNCHRONIZATIONPOINT =
-			"http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/SetSynchronizationPointRequest";
-	const static std::string ACTION_UNSUBSCRIBE =
-			"http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeRequest";
-
-	if (header_action == ACTION_PULLMESSAGES)
+	if (!push && event.uri == EventsNamespace && event.name == "PullMessages")
 	{
+		CheckEventAction(event, *request, PullActions);
 		try
 		{
-			const auto [timeout, limit] = ParsePullMessagesRequest(request_tree);
-			notifications_manager->PullMessages(response, header_to, header_message_id, timeout, limit);
+			const auto [timeout, limit] = ParsePullMessagesRequest(document);
+			notifications_manager->PullMessages(response, reference, event.message_id, timeout, limit);
 		}
 		catch (const std::invalid_argument& error)
 		{
@@ -841,59 +1074,45 @@ void HandlePullPointRequest(std::shared_ptr<HttpServer::Response> response,
 			WritePullMessagesFault(*response, error.what(), true);
 		}
 	}
-	else if (header_action == ACTION_RENEWREQUEST)
+	else if (event.uri == NotificationNamespace && event.name == "Renew")
 	{
-		// it's not need now
-		// auto termination_time = exns::find_hierarchy("Envelope.Body.PullMessages.TerminationTime", request_tree);
-		notifications_manager->Renew(response, header_to, header_message_id);
+		CheckEventAction(event, *request, ManagerActions);
+		const auto timing = TerminationTime(event, true);
+		if (push)
+		{
+			const auto renewed = basic_notification->Renew(reference, timing);
+			pt::ptree result;
+			result.put("wsnt:TerminationTime", renewed.termination_time);
+			result.put("wsnt:CurrentTime", renewed.current_time);
+			WriteEventResponse(*response, std::string(ManagerActions) + "RenewResponse", event.message_id,
+					"wsnt:RenewResponse", result);
+		}
+		else
+			notifications_manager->Renew(response, reference, event.message_id, timing);
 	}
-	else if (header_action == ACTION_SETSYNCHRONIZATIONPOINT)
+	else if (event.uri == EventsNamespace && event.name == "SetSynchronizationPoint")
 	{
-		notifications_manager->SetSynchronizationPoint(header_to);
-
-		namespace pt = boost::property_tree;
-		auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
-		envelope_tree.add("s:Header.wsa:MessageID", header_message_id);
-		envelope_tree.add("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
-		envelope_tree.add("s:Header.wsa:Action",
-											"http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/SetSynchronizationPointResponse");
-
-		envelope_tree.add("s:Body.tet:SetSynchronizationPointResponse", "");
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
+		CheckEventAction(event, *request, PullActions);
+		if (push)
+			basic_notification->Synchronize(reference);
+		else
+			notifications_manager->SetSynchronizationPoint(reference);
+		WriteEventResponse(*response, std::string(PullActions) + "SetSynchronizationPointResponse", event.message_id,
+				"tet:SetSynchronizationPointResponse", {});
 	}
-	else if (header_action == ACTION_UNSUBSCRIBE)
+	else if (event.uri == NotificationNamespace && event.name == "Unsubscribe")
 	{
-		notifications_manager->Unsubscribe(header_to);
-
-		namespace pt = boost::property_tree;
-		auto envelope_tree = utility::soap::getEnvelopeTree(XML_NAMESPACES);
-		envelope_tree.add("s:Header.wsa:MessageID", header_message_id);
-		envelope_tree.add("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
-		envelope_tree.add("s:Header.wsa:Action",
-											"http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeResponse");
-
-		envelope_tree.add("s:Body.wsnt:UnsubscribeResponse", "");
-
-		pt::ptree root_tree;
-		root_tree.put_child("s:Envelope", envelope_tree);
-
-		std::ostringstream os;
-		pt::write_xml(os, root_tree);
-
-		utility::http::fillResponseWithHeaders(*response, os.str());
+		CheckEventAction(event, *request, ManagerActions);
+		if (push)
+			basic_notification->Unsubscribe(reference);
+		else
+			notifications_manager->Unsubscribe(reference);
+		WriteEventResponse(*response, std::string(ManagerActions) + "UnsubscribeResponse", event.message_id,
+				"wsnt:UnsubscribeResponse", {});
 	}
 	else
-	{
-		// TODO: send something
-		// *response << "HTTP/1.1 400 Bad request\r\n" << "Content-Length: 0\r\n" << "Connection: close\r\n" << "\r\n";
-	}
+		WriteEventFault(*response, {"", "Unsupported subscription operation"},
+				SimpleWeb::StatusCode::client_error_bad_request);
 }
 
 void PullPointPortDefaultHandler(std::shared_ptr<HttpServer::Response> response,
@@ -909,22 +1128,12 @@ void PullPointPortDefaultHandler(std::shared_ptr<HttpServer::Response> response,
 	}
 	catch (const SubscriptionFault& fault)
 	{
-		response->write(SimpleWeb::StatusCode::server_error_internal_server_error, serialize_subscription_fault(fault),
-				{{"Content-Type", "application/soap+xml; charset=utf-8"}});
+		WriteEventFault(*response, fault);
 	}
 	catch (const std::exception& error)
 	{
-		log_->Warn(std::string("Invalid PullPoint request: ") + error.what());
-		auto envelope = utility::soap::getEnvelopeTree(XML_NAMESPACES);
-		envelope.put("s:Body.s:Fault.s:Code.s:Value", "s:Sender");
-		envelope.put("s:Body.s:Fault.s:Reason.s:Text", "Invalid PullPoint request");
-		envelope.put("s:Body.s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
-		pt::ptree root;
-		root.add_child("s:Envelope", envelope);
-		std::ostringstream xml;
-		pt::write_xml(xml, root);
-		response->write(SimpleWeb::StatusCode::server_error_internal_server_error, xml.str(),
-				{{"Content-Type", "application/soap+xml; charset=utf-8"}});
+		log_->Warn(std::string("Invalid subscription request: ") + error.what());
+		WriteEventFault(*response, {"", "Invalid subscription request"}, SimpleWeb::StatusCode::client_error_bad_request);
 	}
 }
 
@@ -1082,71 +1291,61 @@ void EventServiceHandler(std::shared_ptr<HttpServer::Response> response, std::sh
 
 void do_handler_request(std::shared_ptr<HttpServer::Response> response, std::shared_ptr<HttpServer::Request> request)
 {
-	// extract requested method
-	std::string method;
-	auto content = request->content.string();
-	std::istringstream is(content);
-	exns::Parser tree;
 	try
 	{
-		pt::xml_parser::read_xml(is, static_cast<pt::ptree&>(tree));
-		method = tree.___getMethod();
+		exns::Parser tree;
+		std::istringstream input(request->content.string());
+		pt::read_xml(input, static_cast<pt::ptree&>(tree), pt::xml_parser::no_comments);
+		const auto event = ReadEventRequest(tree);
+		const bool producer = event.uri == NotificationNamespace &&
+				(event.name == "Subscribe" || event.name == "GetCurrentMessage");
+		const auto handler = std::find_if(handlers.begin(), handlers.end(), [&](const auto& entry) {
+			return event.uri == EventsNamespace && entry->get_name() == event.name;
+		});
+		if (!producer && handler == handlers.end())
+		{
+			WriteEventFault(*response, {"", "Unsupported Event operation"}, SimpleWeb::StatusCode::client_error_bad_request);
+			return;
+		}
+		CheckEventAction(event, *request, producer ? ProducerActions : EventActions);
+		const auto role = utility::auth::Authenticate(*server_configs, *request, tree,
+				producer ? osrv::auth::SECURITY_LEVELS::READ_MEDIA : (*handler)->get_security_level());
+		server_configs->journal->Client("ONVIF", request->remote_endpoint().address().to_string(),
+				role == osrv::auth::USER_TYPE::ADMIN ? "administrator" :
+				role == osrv::auth::USER_TYPE::OPERATOR ? "operator" :
+				role == osrv::auth::USER_TYPE::USER ? "user" : "unauthenticated");
+		if (producer)
+			HandleProducer(event, *response);
+		else
+			(**handler)(response, request);
 	}
-	catch (const pt::xml_parser_error& e)
+	catch (const utility::auth::Rejected& error)
 	{
-		log_->Error(e.what());
+		server_configs->journal->Add("warn", "client", "ONVIF",
+				"Authentication or access check rejected a request from " +
+						request->remote_endpoint().address().to_string());
+		log_->Error(error.what());
+		utility::auth::Reject(*response, *server_configs, error);
 	}
-
-	auto handler_it = std::find_if(handlers.begin(), handlers.end(), [&method](const utility::http::HandlerSP handler) {
-		return handler->get_name() == method;
-	});
-
-	// handle requests
-	if (handler_it != handlers.end())
+	catch (const SubscriptionFault& fault)
 	{
-		// checking user credentials
-		try
-		{
-			auto handler_ptr = *handler_it;
-			log_->Debug("Handling EventService request: " + handler_ptr->get_name());
-
-			auto current_user =
-					utility::auth::Authenticate(*server_configs, *request, tree, handler_ptr->get_security_level());
-
-			server_configs->journal->Client("ONVIF", request->remote_endpoint().address().to_string(),
-					current_user == osrv::auth::USER_TYPE::ADMIN ? "administrator" :
-				current_user == osrv::auth::USER_TYPE::OPERATOR ? "operator" :
-				current_user == osrv::auth::USER_TYPE::USER ? "user" : "unauthenticated");
-			(*handler_ptr)(response, request);
-		}
-		catch (const utility::auth::Rejected& e)
-		{
-			server_configs->journal->Add("warn", "client", "ONVIF",
-					"Authentication or access check rejected a request from " +
-					request->remote_endpoint().address().to_string());
-			log_->Error(e.what());
-
-			utility::auth::Reject(*response, *server_configs, e);
-		}
-		catch (const SubscriptionFault& fault)
-		{
-			response->write(SimpleWeb::StatusCode::server_error_internal_server_error, serialize_subscription_fault(fault, true),
-					{{"Content-Type", "application/soap+xml; charset=utf-8"}});
-		}
-		catch (const std::exception& e)
-		{
-			log_->Error("A server's error occured in DeviceService while processing: " + method + ". Info: " + e.what());
-			server_configs->journal->Add("error", "system", "ONVIF events", "Event service request failed; see process log");
-
-			*response << "HTTP/1.1 500 Server error\r\nContent-Length: " << 0 << "\r\n\r\n";
-		}
+		WriteEventFault(*response, fault);
 	}
-	else
+	catch (const pt::xml_parser_error&)
 	{
-		log_->Error("Not found an appropriate handler in DeviceService for: " + method);
-		*response << "HTTP/1.1 400 Bad request\r\nContent-Length: " << 0 << "\r\n\r\n";
+		WriteEventFault(*response, {"", "Invalid SOAP XML"}, SimpleWeb::StatusCode::client_error_bad_request);
 	}
-};
+	catch (const std::invalid_argument& error)
+	{
+		WriteEventFault(*response, {"", error.what()}, SimpleWeb::StatusCode::client_error_bad_request);
+	}
+	catch (const std::exception& error)
+	{
+		log_->Error(std::string("Event service request failed: ") + error.what());
+		server_configs->journal->Add("error", "system", "ONVIF events", "Event service request failed; see process log");
+		WriteEventFault(*response, {"", "Event service request failed"});
+	}
+}
 
 void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_instance, const std::string& configs_path,
 									ILogger& logger, const std::shared_ptr<EventSource>& source,
@@ -1159,12 +1358,8 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	log_ = &logger;
 	log_->Info("Initiating Event service...");
 
-	std::unique_ptr<osrv::HttpServer> events_http_server;
-
-	http_server_intance = &srv;
 
 	server_configs = &server_configs_instance;
-	digest_session = server_configs_instance.digest_session_;
 
 	CONFIGS_PATH = configs_path;
 
@@ -1290,18 +1485,24 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	topic_aliases = XML_NAMESPACES;
 	topic_aliases[""] = CustomTopicNamespace;
 	CollectBranches(topics, baseScope);
-	if (EVENT_CONFIGS_TREE.get_child_optional("CustomDetectors"))
+	if (EVENT_CONFIGS_TREE.get_child_optional("CustomDetectors") ||
+			EVENT_CONFIGS_TREE.get_child_optional("BasicNotification"))
 	{
 		std::ifstream config(CONFIGS_PATH + EVENT_CONFIGS_FILE);
 		const std::string json{std::istreambuf_iterator<char>(config), std::istreambuf_iterator<char>()};
 		utility::ValidateConfig(EVENT_CONFIGS_FILE, json);
-		source->CommitCustomDetectors(PrepareCustomDetectors(EVENT_CONFIGS_TREE), {}, {});
+		if (EVENT_CONFIGS_TREE.get_child_optional("CustomDetectors"))
+			source->CommitCustomDetectors(PrepareCustomDetectors(EVENT_CONFIGS_TREE), {}, {});
 	}
 
 	notifications_manager->Run();
+	if (EVENT_CONFIGS_TREE.get<bool>("BasicNotification.Enabled", false))
+		basic_notification = std::make_unique<BasicNotification>(source, logger,
+				EVENT_CONFIGS_TREE.get_child("BasicNotification"), XML_NAMESPACES);
 
 	// event service handlers
 	handlers.emplace_back(new GetEventPropertiesHandler{});
+	handlers.emplace_back(new GetEventCapabilitiesHandler{});
 
 	// PullPoint handlers
 	handlers.emplace_back(new CreatePullPointSubscriptionHandler{});
@@ -1321,33 +1522,24 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 	// use this pattern to register a default handler for the Pullpoint requests
 	// NOTE: this path pattern should be match the one generated
 	// in the NotificationsManager for a new subscription
-	const std::string SUBSCRIPTIONS_REFERENCES = "/onvif/event_service/s([0-9]+)";
+	const std::string SUBSCRIPTIONS_REFERENCES = "/onvif/event_service/[sn]([0-9]+)";
 
 	bool useOwnPort = !EVENT_CONFIGS_TREE.get<bool>("PullPoint.UseHttpServerPort");
 	if (useOwnPort)
 	{
 		auto ownPort = EVENT_CONFIGS_TREE.get<unsigned short>("PullPoint.Port");
-		events_http_server.reset(new osrv::HttpServer());
-		events_http_server->config.address = server_configs_instance.ipv4_address_;
-		events_http_server->config.port = ownPort;
+		subscription_listener.server.reset(new osrv::HttpServer());
+		subscription_listener.server->config.address = server_configs_instance.ipv4_address_;
+		subscription_listener.server->config.port = ownPort;
 		if (server_configs_instance.AdvertiseHttps())
-			events_http_server->tls_context = utility::MakeTlsContext(server_configs_instance.tls_certificate_,
+			subscription_listener.server->tls_context = utility::MakeTlsContext(server_configs_instance.tls_certificate_,
 					server_configs_instance.tls_private_key_, server_configs_instance.advertised_ipv4_);
-		events_http_server->resource[SUBSCRIPTIONS_REFERENCES]["POST"] = PullPointPortDefaultHandler;
+		subscription_listener.server->resource[SUBSCRIPTIONS_REFERENCES]["POST"] = PullPointPortDefaultHandler;
 
-		// TODO: join this
-		std::thread t([server = std::move(events_http_server), l = log_]() {
-			try
-			{
-				server->start();
-			}
-			catch (const std::exception& e)
-			{
-				l->Error(std::string("Events http server finished with error: ") + e.what());
-			}
-		});
-
-		t.detach();
+		const auto context = std::make_shared<boost::asio::io_context>();
+		subscription_listener.server->io_service = context;
+		subscription_listener.server->start();
+		subscription_listener.worker = std::jthread([context] { context->run(); });
 	}
 	else
 	{
@@ -1359,7 +1551,10 @@ void init_service(HttpServer& srv, const osrv::ServerConfigs& server_configs_ins
 
 void stop_service()
 {
+	subscription_listener.Stop();
+	basic_notification.reset();
 	notifications_manager.reset();
+	subscription_listener.server.reset();
 }
 
 } // namespace event

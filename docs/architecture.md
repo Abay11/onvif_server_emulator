@@ -486,7 +486,7 @@ subscriber does not reset generator timers. MessageLimit preserves the unsent
 remainder; synchronization appends property states without clearing pending
 transient events. Queue overflow records loss and permits property resynchronization.
 See [Shared Event Delivery](EVENT_DELIVERY.md) for ownership, queue limits,
-contract references, validation and the fixed subscription-lease simulation.
+contract references, validation and subscription deadlines.
 
 PullMessages responds when an event is available or the request's Timeout
 expires. The Event dispatcher validates fixed durations through 60 seconds
@@ -498,8 +498,9 @@ On SIGINT or SIGTERM, the main web loop exits and RTSP drains active audio
 backchannel destinations. `Server` stops discovery, releases the work guard of
 its own Asio context, and joins that context's thread. RTSP destruction closes
 clients and sessions, stops metadata subscriptions, quits its private GLib loop,
-and joins its worker. The separate PullPoint HTTP listener runs in a detached
-thread. The Event service keeps file-level state and rejects
+and joins its worker. Event teardown closes the separate subscription listener
+and joins the Basic Notification callback executor when enabled. The Event
+service keeps file-level state and rejects
 reinitialization. Correct reinitialization of all subsystems and independence of multiple
 servers in a single process cannot currently be assumed. `SystemReboot` replaces
 the process image rather than reinitializing these objects. Linux closes all

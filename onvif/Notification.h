@@ -24,6 +24,7 @@ struct NotificationMessage
 	std::string data_value;
 	std::vector<std::pair<std::string, std::string>> data_simple_items;
 	std::vector<boost::property_tree::ptree> data_element_items;
+	std::vector<std::pair<std::string, std::string>> key_simple_items;
 	// Internal routing context; never serialized into ONVIF notifications.
 	std::string analytics_configuration;
 	std::string video_source;

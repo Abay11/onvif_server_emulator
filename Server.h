@@ -118,6 +118,7 @@ public:
 	void run();
 
 private:
+	void stop_events();
 	// ILogger& logger_;
 
 	// std::shared_ptr<osrv::HttpServer> http_server_instance_ = nullptr;

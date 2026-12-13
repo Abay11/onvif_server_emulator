@@ -1,4 +1,5 @@
 #include "pull_point.h"
+#include "../event_service.h"
 #include "../../utility/HttpHelper.h"
 #include "../../utility/SoapHelper.h"
 #include "event_generators.h"
@@ -7,10 +8,12 @@
 
 #include <algorithm>
 #include <sstream>
+#include <regex>
+#include <boost/algorithm/string/trim.hpp>
 
 namespace osrv::event
 {
-std::string serialize_subscription_fault(const SubscriptionFault& fault, bool event_port)
+std::string serialize_subscription_fault(const SubscriptionFault& fault)
 {
 	boost::property_tree::ptree root;
 	auto& envelope = root.put_child("s:Envelope", {});
@@ -19,30 +22,87 @@ std::string serialize_subscription_fault(const SubscriptionFault& fault, bool ev
 	envelope.put("<xmlattr>.xmlns:wsrf-r", "http://docs.oasis-open.org/wsrf/r-2");
 	envelope.put("<xmlattr>.xmlns:wsrf-bf", "http://docs.oasis-open.org/wsrf/bf-2");
 	envelope.put("<xmlattr>.xmlns:wsa", "http://www.w3.org/2005/08/addressing");
-	envelope.put("s:Header.wsa:Action", event_port ? "http://www.w3.org/2005/08/addressing/soap/fault" :
-				fault.element == "wsrf-r:ResourceUnknownFault"
-																					? "http://docs.oasis-open.org/wsrf/fault"
-																					: "http://docs.oasis-open.org/wsn/fault");
+	envelope.put("s:Header.wsa:Action", "http://www.w3.org/2005/08/addressing/soap/fault");
 	envelope.put("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
-	envelope.put("s:Body.s:Fault.s:Code.s:Value", event_port ? "s:Receiver" : "s:Sender");
+	envelope.put("s:Body.s:Fault.s:Code.s:Value", fault.element.empty() ? "s:Sender" : "s:Receiver");
 	envelope.put("s:Body.s:Fault.s:Reason.s:Text", fault.what());
 	envelope.put("s:Body.s:Fault.s:Reason.s:Text.<xmlattr>.xml:lang", "en");
-	auto& detail = envelope.put_child("s:Body.s:Fault.s:Detail." + fault.element, {});
-	detail.put("wsrf-bf:Timestamp", utility::datetime::system_utc_datetime());
-	for (const auto& [uri, local] : fault.unknown_filters)
+	if (!fault.element.empty())
 	{
-		auto& filter = detail.add("wsnt:UnknownFilter", uri.empty() ? local : "filter:" + local);
-		if (!uri.empty())
-			filter.put("<xmlattr>.xmlns:filter", uri);
+		auto& detail = envelope.put_child("s:Body.s:Fault.s:Detail." + fault.element, {});
+		detail.put("wsrf-bf:Timestamp", utility::datetime::system_utc_datetime());
+		if (!fault.minimum_time.empty())
+			detail.put("wsnt:MinimumTime", fault.minimum_time);
+		if (!fault.maximum_time.empty())
+			detail.put("wsnt:MaximumTime", fault.maximum_time);
+		for (const auto& [uri, local] : fault.unknown_filters)
+		{
+			auto& filter = detail.add("wsnt:UnknownFilter", uri.empty() ? local : "filter:" + local);
+			if (!uri.empty())
+				filter.put("<xmlattr>.xmlns:filter", uri);
+		}
 	}
 	std::ostringstream output;
 	boost::property_tree::write_xml(output, root);
 	return output.str();
 }
 
+namespace
+{
+constexpr auto DefaultLease = std::chrono::seconds(60);
+constexpr auto MaximumLease = std::chrono::days(365);
+
+SubscriptionDeadline DeadlineAfter(std::chrono::nanoseconds duration)
+{
+	const auto now = boost::posix_time::microsec_clock::universal_time();
+	const auto lease = std::chrono::ceil<std::chrono::microseconds>(duration);
+	return {SubscriptionDeadline::Clock::now() + lease, now, now + boost::posix_time::microseconds(lease.count())};
+}
+}
+
+SubscriptionDeadline ResolveSubscriptionDeadline(const std::optional<std::string>& requested, bool renew)
+{
+	if (!requested)
+		return DeadlineAfter(DefaultLease);
+
+	const auto value = boost::trim_copy(*requested);
+	const auto steady = SubscriptionDeadline::Clock::now();
+	const auto utc = boost::posix_time::microsec_clock::universal_time();
+	try
+	{
+		if (value.size() > 128)
+			throw std::invalid_argument("Termination time is too long");
+		auto target = utc;
+		if (value.starts_with('P'))
+		{
+			const auto duration = std::chrono::ceil<std::chrono::microseconds>(ParseFixedDuration(value, MaximumLease));
+			target += boost::posix_time::microseconds(duration.count());
+		}
+		else
+		{
+			static const std::regex utcFormat(R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?Z$)");
+			if (!std::regex_match(value, utcFormat))
+				throw std::invalid_argument("Expected a duration or UTC dateTime");
+			target = boost::posix_time::from_iso_extended_string(value.substr(0, value.size() - 1));
+		}
+		const auto duration = std::chrono::microseconds((target - utc).total_microseconds());
+		if (duration <= std::chrono::microseconds::zero() || duration > MaximumLease)
+			throw std::out_of_range("Termination time outside supported range");
+		return {steady + duration, utc, target};
+	}
+	catch (const std::exception&)
+	{
+		SubscriptionFault fault(renew ? "wsnt:UnacceptableTerminationTimeFault" :
+				"wsnt:UnacceptableInitialTerminationTimeFault", "Unacceptable subscription termination time");
+		fault.minimum_time = utility::datetime::posix_datetime_to_utc(utc + boost::posix_time::microseconds(1));
+		fault.maximum_time = utility::datetime::posix_datetime_to_utc(utc + boost::gregorian::days(MaximumLease.count()));
+		throw fault;
+	}
+}
+
 PullPoint::PullPoint(std::string reference, std::shared_ptr<EventSource> source, const ILogger& logger,
-		TopicPredicate predicate)
-		: logger_(logger), source_(std::move(source)), subscription_(source_->Subscribe({}, true, std::move(predicate))),
+		TopicPredicate predicate, ContentPredicate content)
+		: logger_(logger), source_(std::move(source)), subscription_(source_->Subscribe({}, true, std::move(predicate), std::move(content))),
 			reference_(std::move(reference)), wait_timer_(source_->GetIoContext()), expiry_timer_(source_->GetIoContext()),
 			current_time_(boost::posix_time::microsec_clock::universal_time())
 {
@@ -63,10 +123,7 @@ std::string PullPoint::GetLastRenew() const
 }
 std::string PullPoint::GetTerminationTime() const
 {
-	return source_->Invoke([this]() {
-		const auto lease = std::chrono::ceil<std::chrono::microseconds>(lease_);
-		return utility::datetime::posix_datetime_to_utc(current_time_ + boost::posix_time::microseconds(lease.count()));
-	});
+	return source_->Invoke([this]() { return utility::datetime::posix_datetime_to_utc(termination_time_); });
 }
 
 void PullPoint::PullMessages(pull_messages_handler_t handler, std::shared_ptr<HttpServer::Response> response,
@@ -132,15 +189,32 @@ void PullPoint::SetSynchronizationPoint()
 
 void PullPoint::Renew(std::function<void()> expired, std::chrono::nanoseconds lease)
 {
-	lease_ = lease;
-	current_time_ = boost::posix_time::microsec_clock::universal_time();
-	expiry_timer_.expires_after(std::chrono::ceil<boost::asio::steady_timer::duration>(lease));
-	expiry_timer_.async_wait([weak = weak_from_this(), expired = std::move(expired)](const boost::system::error_code& error) {
+	SetDeadline(std::move(expired), DeadlineAfter(lease));
+}
+
+void PullPoint::SetDeadline(std::function<void()> expired, const SubscriptionDeadline& deadline)
+{
+	const auto generation = ++lease_generation_;
+	current_time_ = deadline.current;
+	termination_time_ = deadline.utc;
+	expiry_timer_.expires_at(deadline.steady);
+	expiry_timer_.async_wait([weak = weak_from_this(), generation, expired = std::move(expired)](const auto& error) {
 		if (!error)
-			if (auto self = weak.lock(); self && !self->closed_ &&
-					self->expiry_timer_.expiry() <= boost::asio::steady_timer::clock_type::now())
+			if (auto self = weak.lock(); self && !self->closed_ && self->lease_generation_ == generation)
 				expired();
 	});
+}
+
+void PullPoint::KeepAlive(std::function<void()> expired, std::chrono::nanoseconds duration)
+{
+	const auto deadline = DeadlineAfter(duration);
+	if (deadline.steady > expiry_timer_.expiry())
+		SetDeadline(std::move(expired), deadline);
+}
+
+bool PullPoint::IsExpired() const
+{
+	return expiry_timer_.expiry() <= SubscriptionDeadline::Clock::now();
 }
 
 void PullPoint::Close()
@@ -174,24 +248,45 @@ NotificationsManager::~NotificationsManager()
 std::shared_ptr<PullPoint> NotificationsManager::Find(const std::string& reference)
 {
 	auto found = find_pullpoint(pullpoints_, reference);
-	if (found == pullpoints_.end())
-		throw SubscriptionFault("wsrf-r:ResourceUnknownFault", "Invalid subscription reference");
-	return *found;
+	if (found != pullpoints_.end())
+	{
+		auto point = *found;
+		if (!point->IsExpired())
+			return point;
+		Remove(point);
+	}
+	throw SubscriptionFault("wsrf-r:ResourceUnknownFault", "Invalid subscription reference");
 }
 
-void NotificationsManager::RenewLease(const std::shared_ptr<PullPoint>& point, std::chrono::nanoseconds pending_timeout)
+void NotificationsManager::Remove(const std::shared_ptr<PullPoint>& point)
 {
-	point->Renew([this, reference = point->GetSubscriptionReference()]() { Unsubscribe(reference); },
-							 std::chrono::seconds(60) + pending_timeout);
+	point->Close();
+	std::erase(pullpoints_, point);
 }
 
-std::shared_ptr<PullPoint> NotificationsManager::CreatePullPoint(TopicPredicate predicate)
+std::function<void()> NotificationsManager::ExpiryCallback(const std::shared_ptr<PullPoint>& point)
 {
-	return source_->Invoke([this, predicate = std::move(predicate)]() mutable {
+	return [this, weak = std::weak_ptr(point)]() {
+		if (auto expired = weak.lock())
+			Remove(expired);
+	};
+}
+
+std::shared_ptr<PullPoint> NotificationsManager::CreatePullPoint(TopicPredicate predicate,
+		const std::optional<std::string>& termination, ContentPredicate content)
+{
+	return source_->Invoke([this, &termination, predicate = std::move(predicate), content = std::move(content)]() mutable {
+		const auto deadline = ResolveSubscriptionDeadline(termination);
+		auto existing = pullpoints_;
+		for (const auto& point : existing)
+			if (point->IsExpired())
+				Remove(point);
+		if (pullpoints_.size() >= MaxPullPoints)
+			throw SubscriptionFault("wsnt:SubscribeCreationFailedFault", "PullPoint capacity reached");
 		auto reference = "onvif/event_service/s" + std::to_string(next_id_++);
-		auto point = std::make_shared<PullPoint>(reference, source_, logger_, std::move(predicate));
+		auto point = std::make_shared<PullPoint>(reference, source_, logger_, std::move(predicate), std::move(content));
+		point->SetDeadline(ExpiryCallback(point), deadline);
 		pullpoints_.push_back(point);
-		RenewLease(point);
 		return point;
 	});
 }
@@ -205,21 +300,21 @@ void NotificationsManager::PullMessages(std::shared_ptr<HttpServer::Response> re
 		if (limit <= 0)
 			throw std::invalid_argument("MessageLimit must be positive");
 		point->PullMessages(
-				[this, message_id](const std::string& reference, std::deque<NotificationMessage>&& events,
+				[this, weak = std::weak_ptr(point), message_id, timeout](const std::string& reference, std::deque<NotificationMessage>&& events,
 													 std::shared_ptr<HttpServer::Response> response) {
-					auto point = Find(reference);
-					if (point->IsClosed())
+					auto point = weak.lock();
+					if (!point || point->IsClosed())
 					{
 						response->write(SimpleWeb::StatusCode::server_error_internal_server_error,
 														serialize_subscription_fault({"wsrf-r:ResourceUnknownFault", "Subscription closed"}),
 														{{"Content-Type", "application/soap+xml; charset=utf-8"}});
 						return;
 					}
-					RenewLease(point);
+					point->KeepAlive(ExpiryCallback(point), std::max<std::chrono::nanoseconds>(DefaultLease, timeout));
 					do_pullmessages_response(reference, message_id, std::move(events), std::move(response));
 				},
 				response, timeout, static_cast<std::size_t>(limit));
-		RenewLease(point, timeout);
+		point->KeepAlive(ExpiryCallback(point), DefaultLease + timeout);
 	});
 }
 
@@ -231,20 +326,19 @@ void NotificationsManager::SetSynchronizationPoint(const std::string& reference)
 void NotificationsManager::Unsubscribe(const std::string& reference)
 {
 	source_->Invoke([this, reference]() {
-		auto point = Find(reference);
-		point->Close();
-		std::erase(pullpoints_, point);
+		Remove(Find(reference));
 	});
 }
 
 void NotificationsManager::Renew(std::shared_ptr<HttpServer::Response> response, const std::string& reference,
-																 const std::string& message_id)
+																 const std::string& message_id, const std::optional<std::string>& termination)
 {
-	source_->Invoke([this, response, reference, message_id]() {
+	source_->Invoke([this, response, reference, message_id, &termination]() {
 		auto point = Find(reference);
-		RenewLease(point);
+		point->SetDeadline(ExpiryCallback(point), ResolveSubscriptionDeadline(termination, true));
 		auto envelope = utility::soap::getEnvelopeTree(namespaces_);
-		envelope.put("s:Header.wsa:MessageID", message_id);
+		if (!message_id.empty())
+			envelope.put("s:Header.wsa:RelatesTo", message_id);
 		envelope.put("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
 		envelope.put("s:Header.wsa:Action", "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewResponse");
 		envelope.put("s:Body.wsnt:RenewResponse.wsnt:TerminationTime", point->GetTerminationTime());
@@ -288,7 +382,8 @@ void NotificationsManager::do_pullmessages_response(const std::string& subscr_re
 	pt::ptree analytics_configs;
 	auto envelope_tree = utility::soap::getEnvelopeTree(namespaces_);
 
-	envelope_tree.add("s:Header.wsa:MessageID", msg_id);
+	if (!msg_id.empty())
+		envelope_tree.add("s:Header.wsa:RelatesTo", msg_id);
 	envelope_tree.add("s:Header.wsa:To", "http://www.w3.org/2005/08/addressing/anonymous");
 	envelope_tree.add("s:Header.wsa:Action",
 										"http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesResponse");

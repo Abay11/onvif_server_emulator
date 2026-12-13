@@ -1,3 +1,4 @@
+#include "../utility/ItemFilter.h"
 #include <boost/test/unit_test.hpp>
 
 #include "../onvif_services/event_service.h"
@@ -118,4 +119,34 @@ BOOST_AUTO_TEST_CASE(PullPointTopicFilterDistinguishesSyntaxAndSupport)
 	for (const auto* unsupported : {"t:Root/Child", "a:Root/Missing", "a:Missing//."})
 		BOOST_CHECK_EXCEPTION(ParseFilter(Filter(unsupported, ConcreteSetTopicDialect)), SubscriptionFault,
 				fault("TopicNotSupportedFault"));
+}
+
+BOOST_AUTO_TEST_CASE(ItemFilterEvaluatesSerializedMessageItems)
+{
+	using osrv::event::NotificationMessage;
+	using osrv::event::ParseItemFilter;
+	NotificationMessage event;
+	event.source_item_descriptions = {{"InputToken", "input 0"}};
+	event.key_simple_items = {{"Track", "1"}};
+	event.data_name = "LogicalState";
+	event.data_value = "true";
+	event.data_simple_items = {{"Other", "false"}};
+	boost::property_tree::ptree element;
+	element.put("<xmlattr>.Name", "Information");
+	event.data_element_items.push_back(element);
+	const std::map<std::string, std::string> namespaces{
+			{"t", "http://www.onvif.org/ver10/schema"}, {"wrong", "urn:wrong"}};
+	auto matches = [&](std::string_view expression) { return ParseItemFilter(expression, namespaces)(event); };
+	BOOST_TEST(matches("boolean(//t:SimpleItem[@Name='InputToken' and @Value='input 0'])"));
+	BOOST_TEST(matches("boolean(//t:SimpleItem[@Name='Track' and @Value='1'])"));
+	BOOST_TEST(matches("boolean(//t:ElementItem[@Name='Information' and not(@Value='')])"));
+	BOOST_TEST(!matches("boolean(//t:SimpleItem[@Name='LogicalState' and @Value='false'])"));
+	BOOST_TEST(!matches("boolean(//t:SimpleItem[@Name='Information'])"));
+	BOOST_TEST(matches("boolean(//SimpleItem[@Name='InputToken']) or "
+			"boolean(//SimpleItem[@Name='missing']) and boolean(//SimpleItem[@Name='Other'])"));
+	BOOST_TEST(!matches("(boolean(//SimpleItem[@Name='InputToken']) or "
+			"boolean(//SimpleItem[@Name='missing'])) and not(boolean(//SimpleItem[@Name='Other']))"));
+	for (const auto* bad : {"", "true()", "boolean(//wrong:SimpleItem[@Name='InputToken'])",
+			"boolean(//t:SimpleItem[@Unknown='InputToken'])", "boolean(//SimpleItem[@Name='a']) or"})
+		BOOST_CHECK_THROW(ParseItemFilter(bad, namespaces), std::invalid_argument);
 }

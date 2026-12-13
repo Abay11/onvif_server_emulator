@@ -46,6 +46,22 @@
       ],
       "additionalProperties": false
     },
+    "BasicNotification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Enabled", "AllowedOrigins"],
+      "properties": {
+        "Enabled": { "type": "boolean" },
+        "AllowedOrigins": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "type": "string", "maxLength": 2048, "pattern": "^https?://[^/?#@\\s]+/?$" }
+        }
+      },
+      "if": { "properties": { "Enabled": { "const": true } } },
+      "then": { "properties": { "AllowedOrigins": { "minItems": 1 } } }
+    },
     "PullPoint": {
       "type": "object",
       "properties": {

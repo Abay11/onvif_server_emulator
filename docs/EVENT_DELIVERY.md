@@ -36,9 +36,10 @@ The source retains weak subscription references. Destroying a handle closes its
 queue. Source destruction disconnects generators, cancels their timers, closes
 remaining queues, stops the worker and joins it. Owners must release the source
 from outside its worker. Event-service teardown releases its PullPoints before
-the server's source dependency is destroyed. Existing global Event-service state,
-the detached optional HTTP listener and incomplete application shutdown prevent
-claiming complete restart or multi-server support. RTSP subsystem cleanup is
+the server's source dependency is destroyed. The separate subscription
+listener stops and joins before the subscription managers are released.
+Existing global Event-service state still
+limits restart and multi-server support. RTSP subsystem cleanup is
 described in [RTSP metadata](RTSP_METADATA.md#lifetime-and-cleanup).
 
 ## Queue limits and recovery
@@ -64,6 +65,10 @@ property snapshot and embedded image notifications.
 
 ## PullPoint behavior
 
+- Events `GetServiceCapabilities` and Device `GetServices` with capabilities
+  enabled publish the same Events capabilities. `MaxPullPoints` is 32. Creation
+  beyond the limit returns `wsnt:SubscribeCreationFailedFault`. Expiry and
+  unsubscribe release capacity.
 - Subscriptions receive unique paths (`s0`, `s1`, ...) and independent queues.
   Lookup compares complete paths, so `s1` cannot match `s10` or an appended path.
 - Creation queues Initialized states. Synchronization appends fresh property
@@ -81,12 +86,18 @@ property snapshot and embedded image notifications.
   emulator measures elapsed time and has no calendar reference for the wait.
   A second blocking request for one subscription receives an
   `wsnt:UnableToGetMessagesFault` instead of replacing the first request.
-- Each subscription has its own renewable 60-second lease. A pending pull keeps
-  its subscription alive through the requested wait plus another 60 seconds;
-  delivery renews the lease. Unsubscribe or expiration cancels that subscription's
-  timers and readiness wait. A pending HTTP pull receives ResourceUnknownFault
-  when its subscription closes. Invalid/removed references also receive this
-  typed fault.
+- Creation and renewal accept positive fixed XML Schema durations and future UTC
+  timestamps ending in `Z`, up to 365 days ahead. The emulator rounds fixed
+  durations up to microseconds and rejects nonzero calendar months and years.
+  An omitted or nil initial time and a nil renewal time select 60 seconds.
+  Responses report UTC, and expiry uses a steady clock. An unacceptable time
+  returns a typed WS-BaseNotification fault with the supported time range.
+- A valid pull extends the subscription through the requested wait and for
+  at least that wait after the response. A pull preserves a later explicit
+  deadline. Unsubscribe cancels the subscription's timers and readiness wait.
+  A pending pull that closes receives `wsrf-r:ResourceUnknownFault`, as do requests
+  to expired or removed references. These faults use HTTP 500 and the ONVIF
+  WS-Addressing SOAP fault action.
 
 ### Topic filters
 
@@ -113,14 +124,45 @@ so clients can choose their own prefixes.
   elements return `InvalidFilterFault` with their QNames. Rejected requests
   allocate no PullPoint.
 - Generated and configured-file `GetEventProperties` responses advertise
-  Concrete and ConcreteSet and a single empty message-content filter URI.
+  Concrete, ConcreteSet and the ONVIF ItemFilter message-content dialect.
 
-The schema continues to accept the deprecated `PullPoint.Timeout` and
-`IgnoreClientsTimeout` settings so existing configurations can be loaded.
-Subscription creation and explicit renewal use a fixed lease. Message content
-filters and ChangedOnly are unsupported. Media/Media2 metadata
-configuration controls RTSP filters independently.
-[Media/Media2 metadata filters](RTSP_METADATA.md#supported-settings-and-filters)
+### Message content filters
+
+Use `wsnt:MessageContent` with dialect
+`http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter` to test emitted
+`SimpleItem` names and values and `ElementItem` names in Source, Key and Data.
+For example, `boolean(//tt:SimpleItem[@Name="LogicalState" and @Value="true"])`
+matches a simple item with both attributes on that item. Bind `tt` to the ONVIF
+schema namespace where the expression appears. Boolean expressions support
+`and`, `or`, `not` and grouping. The emulator bounds expressions to 4096 bytes
+and limits nesting to 32 parser levels. Topic and content filters both apply before
+enqueue during initial delivery, live publication and synchronization.
+Malformed ItemFilter expressions return `wsnt:InvalidMessageContentExpressionFault`.
+
+Legacy configurations can still include the deprecated `PullPoint.Timeout`
+and `IgnoreClientsTimeout` fields. The supported subscription policies exclude
+ChangedOnly and UseRaw. Media/Media2 exposes independent
+[RTSP metadata filters](RTSP_METADATA.md#supported-settings-and-filters).
+
+### Basic Notification callbacks
+
+Set `BasicNotification.Enabled` to `true` in `event.config` and list the
+allowed callback origins in `BasicNotification.AllowedOrigins`, for example
+`["http://192.168.1.20:19081", "https://events.example.net"]`. Restart the
+emulator to apply the settings. The default configuration leaves this feature
+disabled and advertises `MaxNotificationProducers=0`. When enabled, the service
+advertises one producer endpoint and accepts up to 16 concurrent callback
+subscriptions. Origins include the scheme, host and effective port. IPv6
+literals use brackets in callback URLs. HTTPS verifies the certificate using
+the application environment's trust store.
+
+`wsnt:Subscribe` returns a distinct subscription endpoint (`n0`, `n1`, ...).
+It uses the configured shared or separate subscription listener and supports
+Renew, Unsubscribe and SetSynchronizationPoint. Each callback uses
+the same topic and content evaluation as PullPoint. Delivery uses an
+independent bounded queue and a five-second I/O deadline. A failed delivery
+drops the attempted batch and subsequent notifications can still be sent.
+The callback client sends no caller credentials and follows no redirects.
 
 ## Custom detector events
 
@@ -170,7 +212,8 @@ data_name no longer produces an unnamed SimpleItem.
 
 PullMessages timing and limits use ONVIF Core 26.06 §9.1.2 and the pinned
 Events WSDL. Topic selection and discovery use Core §§9.6.3 and 9.7.
-Core §9.9 specifies the Events fault action and HTTP status. The
+Core §9.4.4 defines ItemFilter, §§9.3 and 9.8 define the producer and capabilities,
+and §9.9 specifies the Events fault action and HTTP status. The
 Events WSDL and its WS-BaseNotification, WS-Topics and WS-BaseFaults imports
 define the SOAP operation and fault details. The June 2026 validation cache
 pins the definitions used by the Recording Control event smoke test.
@@ -220,7 +263,16 @@ authentication and a copied configuration, run:
 ```bash
 python3 unit_tests/network_smoke.py
 python3 unit_tests/event_delivery_smoke.py
+python3 unit_tests/event_service_contract_smoke.py
 ```
+
+With a copy configured for Basic Notification, run the contract smoke script
+with `--callback-origin` set to the allowed local test listener, for example
+`http://127.0.0.1:19081`. Use `--endpoint` for alternative HTTP/HTTPS listeners
+and `--artifacts` to capture representative wire XML. To validate that XML with
+the [June 2026 cache](NVR_PROTOCOL.md), add
+`--release 26.06 --wire-artifacts /path/to/captured/xml` to the validator command
+and point `--contract` at that cache.
 
 Both scripts accept host/port options. The event script creates two subscriptions,
 checks matching live notifications and independent unsubscribe, and removes its

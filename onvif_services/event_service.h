@@ -27,7 +27,11 @@ namespace event
 class IEventGenerator;
 class EventSource;
 
+inline constexpr std::size_t MaxPullPoints = 32;
+boost::property_tree::ptree EventCapabilities();
+
 inline constexpr std::chrono::seconds MaxPullMessagesTimeout{60};
+std::chrono::nanoseconds ParseFixedDuration(std::string_view duration, std::chrono::seconds maximum);
 std::chrono::nanoseconds ParsePullMessagesTimeout(std::string_view duration);
 
 // Factories run before the notification loop starts. Generators retain their own dependencies.

@@ -17,23 +17,20 @@ pt::ptree serialize_notification(const NotificationMessage& message)
 	body.put("<xmlattr>.UtcTime", message.utc_time);
 	if (!message.property_operation.empty())
 		body.put("<xmlattr>.PropertyOperation", message.property_operation);
-	for (const auto& [name, value] : message.source_item_descriptions)
-	{
+	auto add_simple = [&body](const char* path, const std::string& name, const std::string& value) {
 		pt::ptree item;
 		item.put("<xmlattr>.Name", name);
 		item.put("<xmlattr>.Value", value);
-		body.add_child("tt:Source.tt:SimpleItem", item);
-	}
-	auto add_simple = [&body](const std::string& name, const std::string& value) {
-		pt::ptree item;
-		item.put("<xmlattr>.Name", name);
-		item.put("<xmlattr>.Value", value);
-		body.add_child("tt:Data.tt:SimpleItem", item);
+		body.add_child(path, item);
 	};
+	for (const auto& [name, value] : message.source_item_descriptions)
+		add_simple("tt:Source.tt:SimpleItem", name, value);
+	for (const auto& [name, value] : message.key_simple_items)
+		add_simple("tt:Key.tt:SimpleItem", name, value);
 	if (!message.data_name.empty())
-		add_simple(message.data_name, message.data_value);
+		add_simple("tt:Data.tt:SimpleItem", message.data_name, message.data_value);
 	for (const auto& [name, value] : message.data_simple_items)
-		add_simple(name, value);
+		add_simple("tt:Data.tt:SimpleItem", name, value);
 	for (const auto& item : message.data_element_items)
 		body.add_child("tt:Data.tt:ElementItem", item);
 	node.add_child("wsnt:Message.tt:Message", body);

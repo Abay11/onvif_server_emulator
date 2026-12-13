@@ -378,6 +378,10 @@ fractional seconds. It returns queued notifications immediately. Legacy
 `PullPoint.Timeout` and `IgnoreClientsTimeout` are accepted for configuration
 compatibility. See [PullPoint behavior](docs/EVENT_DELIVERY.md#pullpoint-behavior).
 
+The Event service supports up to 32 simultaneous PullPoints. Set
+`BasicNotification.Enabled` and configure `BasicNotification.AllowedOrigins`
+to opt into HTTP(S) callbacks. See [Basic Notification callbacks](docs/EVENT_DELIVERY.md#basic-notification-callbacks).
+
 ### RTSP over HTTP/HTTPS
 
 RTSP/RTP streaming also supports paired HTTP/HTTPS tunnels on the existing web

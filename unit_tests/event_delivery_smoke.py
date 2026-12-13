@@ -15,6 +15,7 @@ T = "http://www.onvif.org/ver10/schema"
 TOPICS = "http://www.onvif.org/ver10/topics"
 CONCRETE = "http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete"
 CONCRETE_SET = "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet"
+ITEM_FILTER = "http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter"
 
 
 def call(url, operation, body="", expected=200, *, parse=ET.fromstring):
@@ -56,8 +57,8 @@ def topic_filter(expression, dialect=CONCRETE, namespace=TOPICS):
 def check_filter_dialects(properties):
     assert [element.text for element in properties.findall(f"{{{W}}}TopicExpressionDialect")] == [
         CONCRETE, CONCRETE_SET]
-    empty, = properties.findall(f"{{{E}}}MessageContentFilterDialect")
-    assert not empty.text
+    dialect, = properties.findall(f"{{{E}}}MessageContentFilterDialect")
+    assert dialect.text == ITEM_FILTER
 
 
 def check_filter_faults(endpoint, *, schema=None):
@@ -84,6 +85,9 @@ def check_filter_faults(endpoint, *, schema=None):
             ("InvalidTopicExpressionFault", topic_filter("topic:Device//.")),
             ("TopicExpressionDialectUnknownFault", topic_filter("topic:Device", "urn:unknown")),
             ("TopicNotSupportedFault", topic_filter("topic:Device/Trigger/DigitalInput", namespace="urn:wrong")),
+            ("InvalidMessageContentExpressionFault", f'<e:Filter xmlns:w="{W}"><w:MessageContent '
+                                                     f'Dialect="{ITEM_FILTER}">boolean(//SimpleItem[</w:MessageContent>'
+                                                     '</e:Filter>'),
             ("InvalidFilterFault", f'<e:Filter xmlns:w="{W}"><w:MessageContent Dialect="urn:unknown">'
                                    'true()</w:MessageContent></e:Filter>')):
         envelope = call(endpoint, "CreatePullPointSubscription", body, expected=500, parse=parse)

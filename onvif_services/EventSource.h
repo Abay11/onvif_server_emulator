@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../onvif/Notification.h"
+#include "../utility/ItemFilter.h"
 #include "../utility/CustomDetector.h"
 #include "../utility/EventService.h"
 
@@ -52,7 +53,7 @@ public:
 
 private:
 	friend class EventSource;
-	EventSubscription(EventQueueLimits limits, TopicPredicate predicate);
+	EventSubscription(EventQueueLimits limits, TopicPredicate predicate, ContentPredicate content);
 	bool Enqueue(NotificationPtr message, std::size_t bytes, bool snapshot = false);
 	void Wake();
 	void MarkSynchronized();
@@ -63,6 +64,7 @@ private:
 	};
 	EventQueueLimits limits_;
 	const TopicPredicate predicate_;
+	const ContentPredicate content_;
 	mutable std::mutex mutex_;
 	std::deque<Entry> messages_;
 	std::size_t bytes_ = 0;
@@ -118,6 +120,8 @@ public:
 	std::map<std::string, std::string> Namespaces() override;
 	std::shared_ptr<EventSubscription> Subscribe(EventQueueLimits limits = {}, bool initial_state = true,
 			TopicPredicate predicate = {}) override;
+	std::shared_ptr<EventSubscription> Subscribe(EventQueueLimits limits, bool initial_state,
+			TopicPredicate predicate, ContentPredicate content);
 	void Synchronize(const std::shared_ptr<EventSubscription>& subscription) override;
 	boost::asio::io_context& GetIoContext();
 

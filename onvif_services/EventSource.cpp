@@ -13,8 +13,8 @@
 
 namespace osrv::event
 {
-EventSubscription::EventSubscription(EventQueueLimits limits, TopicPredicate predicate)
-		: limits_(limits), predicate_(std::move(predicate))
+EventSubscription::EventSubscription(EventQueueLimits limits, TopicPredicate predicate, ContentPredicate content)
+		: limits_(limits), predicate_(std::move(predicate)), content_(std::move(content))
 {
 	if (!limits.messages || !limits.bytes)
 		throw std::invalid_argument("Event queue limits must be positive");
@@ -106,7 +106,7 @@ void EventSubscription::Wake()
 bool EventSubscription::Enqueue(NotificationPtr message, std::size_t bytes, bool snapshot)
 {
 	// A skipped event is not a loss, and does not change the queue or its wait.
-	if (predicate_ && !predicate_(message->topic))
+	if ((predicate_ && !predicate_(message->topic)) || (content_ && !content_(*message)))
 		return true;
 	std::lock_guard lock(mutex_);
 	if (closed_)
@@ -389,11 +389,17 @@ std::map<std::string, std::string> EventSource::Namespaces()
 std::shared_ptr<EventSubscription> EventSource::Subscribe(EventQueueLimits limits, bool initial_state,
 		TopicPredicate predicate)
 {
-	return Invoke([this, limits, initial_state, predicate = std::move(predicate)]() mutable {
+	return Subscribe(limits, initial_state, std::move(predicate), {});
+}
+
+std::shared_ptr<EventSubscription> EventSource::Subscribe(EventQueueLimits limits, bool initial_state,
+		TopicPredicate predicate, ContentPredicate content)
+{
+	return Invoke([this, limits, initial_state, predicate = std::move(predicate), content = std::move(content)]() mutable {
 		std::erase_if(subscriptions_, [](const auto& weak) { return weak.expired(); });
 		limits.messages += property_reserve_.messages;
 		limits.bytes += property_reserve_.bytes;
-		auto subscription = std::shared_ptr<EventSubscription>(new EventSubscription(limits, std::move(predicate)));
+		auto subscription = std::shared_ptr<EventSubscription>(new EventSubscription(limits, std::move(predicate), std::move(content)));
 		subscriptions_.push_back(subscription);
 		if (initial_state)
 			Synchronize(subscription);

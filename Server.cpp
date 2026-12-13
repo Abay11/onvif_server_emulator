@@ -63,23 +63,21 @@ Server::~Server()
 	if (server_configs_ && server_configs_->ptz_controller) server_configs_->ptz_controller->Shutdown();
 	discovery::stop();
 	if (server_configs_ && server_configs_->device_io) server_configs_->device_io->Shutdown();
-	event::stop_service();
 
-	io_context_work_.reset();
-	try
-	{
-		if (io_context_thread_ && io_context_thread_->joinable())
-		{
-			io_context_thread_->join();
-			logger_->Debug("Async IO Context's thread is joined.");
-		}
-	}
-	catch (const std::exception&)
-	{
-	}
+	stop_events();
 
 	if (rtspServer_)
 		delete rtspServer_;
+}
+
+void Server::stop_events()
+{
+	io_context_work_.reset();
+	if (io_context_)
+		io_context_->stop();
+	if (io_context_thread_ && io_context_thread_->joinable())
+		io_context_thread_->join();
+	event::stop_service();
 }
 
 void Server::init(std::function<void()> reboot)
@@ -411,6 +409,7 @@ void Server::run()
 				io->stop();
 		});
 		io->run();
+		stop_events();
 		receiverConnections_.reset();
 		archiveScheduler_ = {};
 		if (server_configs_->ptz_controller) server_configs_->ptz_controller->Shutdown();
@@ -424,6 +423,7 @@ void Server::run()
 		http_server_->stop();
 		if (https_server_) https_server_->stop();
 		io->stop();
+		stop_events();
 		throw;
 	}
 }

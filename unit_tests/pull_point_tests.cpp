@@ -169,3 +169,25 @@ BOOST_AUTO_TEST_CASE(serialize_notification_messages_func1)
 			res.get<std::string>("wsnt:NotificationMessage.wsnt:Message.tt:Message.tt:Source.tt:SimpleItem.<xmlattr>.Value");
 	BOOST_TEST(value == "ItemValue");
 }
+
+BOOST_AUTO_TEST_CASE(ResolveExplicitPullPointDeadlines)
+{
+	using namespace std::chrono;
+	using osrv::event::ResolveSubscriptionDeadline;
+	using osrv::event::SubscriptionFault;
+	const auto relative = ResolveSubscriptionDeadline("PT20.125S");
+	BOOST_TEST((relative.utc - relative.current).total_microseconds() == 20125000);
+	const auto target = utility::datetime::posix_datetime_to_utc(relative.utc);
+	BOOST_CHECK(ResolveSubscriptionDeadline(target, true).utc == relative.utc);
+	BOOST_TEST((ResolveSubscriptionDeadline(std::nullopt).utc - relative.current).total_seconds() >= 60);
+	for (const auto* invalid : {"PT0S", "PT-20S", "P1Y", "P366D", "2000-01-01T00:00:00Z",
+			"2099-01-01T99:00:00Z", "PT2."})
+	{
+		BOOST_CHECK_EXCEPTION(ResolveSubscriptionDeadline(invalid), SubscriptionFault, [](const auto& failure) {
+			return failure.element == "wsnt:UnacceptableInitialTerminationTimeFault" && !failure.minimum_time.empty();
+		});
+		BOOST_CHECK_EXCEPTION(ResolveSubscriptionDeadline(invalid, true), SubscriptionFault, [](const auto& failure) {
+			return failure.element == "wsnt:UnacceptableTerminationTimeFault" && !failure.minimum_time.empty();
+		});
+	}
+}

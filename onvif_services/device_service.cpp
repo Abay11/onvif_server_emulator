@@ -1,3 +1,4 @@
+#include "event_service.h"
 #include "media2_service.h"
 #include "device_service.h"
 #include "receiver_service.h"
@@ -310,6 +311,11 @@ struct GetServicesHandler : public OnvifRequestBase
 			const auto& caps = node.get_child("Capabilities", def);
 			if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver20/analytics/wsdl")
 				xml_service_node.add_child("tds:Capabilities.tan:Capabilities", analytics::serviceCapabilities(caps));
+			else if (isNeedIncludeCaps && ns == "http://www.onvif.org/ver10/events/wsdl")
+			{
+				envelope_tree.put("<xmlattr>.xmlns:tev", ns);
+				xml_service_node.add_child("tds:Capabilities.tev:Capabilities", event::EventCapabilities());
+			}
 			else if (isNeedIncludeCaps && ns == SERVICE_URI::RECORDING)
 			{
 				if (server_config_->recording_capabilities)
