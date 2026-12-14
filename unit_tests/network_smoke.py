@@ -185,10 +185,17 @@ def main():
     parser.add_argument("--rtp-min", type=int, default=50000)
     parser.add_argument("--rtp-max", type=int, default=50199)
     parser.add_argument("--multicast-interface", default="127.0.0.1")
+    parser.add_argument("--check-default-identity", action="store_true",
+                        help="Check factory manufacturer and location values")
     args = parser.parse_args()
     http_base = f"http://{args.advertised_ip}:{args.advertised_http_port}/"
     rtsp_base = f"rtsp://{args.advertised_ip}:{args.advertised_rtsp_port}/"
     device_ns = "http://www.onvif.org/ver10/device/wsdl"
+    if args.check_default_identity:
+        device_info = soap(args.host, args.http_port, "device", device_ns, "GetDeviceInformation")
+        manufacturer = ET.fromstring(device_info).find(f".//{{{device_ns}}}Manufacturer")
+        assert manufacturer is not None and manufacturer.text == "Example Imaging", device_info
+        print("PASS GetDeviceInformation manufacturer")
     for action, body in [("GetCapabilities", "<t:Category>All</t:Category>"),
                          ("GetServices", "<t:IncludeCapability>false</t:IncludeCapability>")]:
         addresses = values(soap(args.host, args.http_port, "device", device_ns, action, body), "XAddr")
@@ -247,8 +254,13 @@ def main():
     assert response.status == 200 and response.read().startswith(b"\xff\xd8")
     connection.close()
     print("PASS snapshot download")
+    location_prefix = "onvif://www.onvif.org/location/"
+    expected_location = {location_prefix + "country/germany", location_prefix + "city/berlin"}
     scopes = values(soap(args.host, args.http_port, "device", device_ns, "GetScopes"), "ScopeItem")
     assert scopes and not any("/Profile/Streaming" in scope for scope in scopes), scopes
+    if args.check_default_identity:
+        assert {scope for scope in scopes if scope.startswith(location_prefix)} == expected_location, scopes
+        print("PASS GetScopes location")
     capabilities = ET.fromstring(soap(args.host, args.http_port, "device", device_ns, "GetCapabilities"))
     media_capabilities = capabilities.find(".//{http://www.onvif.org/ver10/schema}Media")
     if media_capabilities is not None:
@@ -275,6 +287,8 @@ def main():
             assert values(reply, "XAddrs") == [http_base + "onvif/device_service"], reply
             scopes = " ".join(values(reply, "Scopes")).split()
             assert scopes and "onvif://www.onvif.org/Profile/Streaming" not in scopes, reply
+            if args.check_default_identity:
+                assert {scope for scope in scopes if scope.startswith(location_prefix)} == expected_location, reply
             print("PASS discovery", destination)
     for transport in ("tcp", "udp"):
         check_rtsp(args, transport)
