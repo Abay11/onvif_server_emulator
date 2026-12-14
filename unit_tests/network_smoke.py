@@ -186,16 +186,17 @@ def main():
     parser.add_argument("--rtp-max", type=int, default=50199)
     parser.add_argument("--multicast-interface", default="127.0.0.1")
     parser.add_argument("--check-default-identity", action="store_true",
-                        help="Check factory manufacturer and location values")
+                        help="Check factory manufacturer, firmware version and location")
     args = parser.parse_args()
     http_base = f"http://{args.advertised_ip}:{args.advertised_http_port}/"
     rtsp_base = f"rtsp://{args.advertised_ip}:{args.advertised_rtsp_port}/"
     device_ns = "http://www.onvif.org/ver10/device/wsdl"
     if args.check_default_identity:
         device_info = soap(args.host, args.http_port, "device", device_ns, "GetDeviceInformation")
-        manufacturer = ET.fromstring(device_info).find(f".//{{{device_ns}}}Manufacturer")
-        assert manufacturer is not None and manufacturer.text == "Example Imaging", device_info
-        print("PASS GetDeviceInformation manufacturer")
+        device_info_xml = ET.fromstring(device_info)
+        assert device_info_xml.findtext(f".//{{{device_ns}}}Manufacturer") == "Example Imaging", device_info
+        assert device_info_xml.findtext(f".//{{{device_ns}}}FirmwareVersion") == "1.0.0", device_info
+        print("PASS GetDeviceInformation manufacturer and firmware version")
     for action, body in [("GetCapabilities", "<t:Category>All</t:Category>"),
                          ("GetServices", "<t:IncludeCapability>false</t:IncludeCapability>")]:
         addresses = values(soap(args.host, args.http_port, "device", device_ns, action, body), "XAddr")
