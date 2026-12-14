@@ -793,6 +793,300 @@
   }
   let recordingTargets = [];
   let recordingBusy = false;
+  let recordingRequest = 0;
+  let recordingSnapshotLoaded = false;
+  let archiveChannels = [];
+  let archiveDate, archiveMonth, archiveWindow, archiveZoom;
+  let archiveIntervals = [], archivePage = 0;
+  const archivePageSize = 20;
+  const civilDay = 86400000;
+  const archiveSecond = 1000000n;
+  const archiveHour = 3600000000n;
+  const archiveMinWindow = 5n * archiveSecond;
+  const archiveSteps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600,
+    28800, 43200, 86400, 172800].map((seconds) => BigInt(seconds) * archiveSecond);
+  const archivePointerHint = "Scroll over the scale to zoom. Point at a segment for exact recording times.";
+  const archiveMonthLabel = new Intl.DateTimeFormat(undefined, {month: "long", year: "numeric", timeZone: "UTC", calendar: "gregory"});
+  const archiveDateLabel = new Intl.DateTimeFormat(undefined, {dateStyle: "full", timeZone: "UTC", calendar: "gregory"});
+  const archiveWeekday = new Intl.DateTimeFormat(undefined, {weekday: "short", timeZone: "UTC"});
+  const archiveTimeLabel = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset"
+  });
+  const archiveExactLabel = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    numberingSystem: "latn", timeZoneName: "shortOffset"
+  });
+  function civilDate(year, month, day) {
+    const date = new Date(0);
+    date.setUTCFullYear(year, month, day);
+    return date;
+  }
+  function localCivilDate(date) {
+    return civilDate(date.getFullYear(), date.getMonth(), date.getDate());
+  }
+  function monthStart(date, offset = 0) {
+    return civilDate(date.getUTCFullYear(), date.getUTCMonth() + offset, 1);
+  }
+  function dayBoundary(date) {
+    return BigInt(Date.parse(date.toISOString().slice(0, -1))) * 1000n;
+  }
+  function parseArchiveTime(time) {
+    const [, seconds, fraction = ""] = /^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/.exec(time);
+    return BigInt(Date.parse(`${seconds}Z`)) * 1000n + BigInt(fraction.padEnd(6, "0"));
+  }
+  function archiveClockDate(time) {
+    // Divide toward the preceding millisecond on both sides of the epoch.
+    const remainder = (time % 1000n + 1000n) % 1000n;
+    return new Date(Number((time - remainder) / 1000n));
+  }
+  function firstArchiveOverlap(spans, start) {
+    // The API publishes a union of spans. Sorting by start also orders their ends.
+    let first = 0, last = spans.length;
+    while (first < last) {
+      const mid = Math.floor((first + last) / 2);
+      if (spans[mid].end <= start) first = mid + 1;
+      else last = mid;
+    }
+    return first;
+  }
+  function latestArchiveDate(spans) {
+    return localCivilDate(archiveClockDate(spans.at(-1).end - 1n));
+  }
+  function showArchiveDate(date) {
+    archiveDate = date;
+    archiveMonth = monthStart(date);
+    archiveZoom = undefined;
+    $("archive-window").value = "";
+    archivePage = 0;
+    renderArchive();
+  }
+  function selectedArchiveChannel() {
+    return archiveChannels.find(({token}) => token === $("archive-channel").value);
+  }
+  function intervalCount(count) {
+    if (!count) return "No footage";
+    return count === 1 ? "1 recorded interval" : `${count} recorded intervals`;
+  }
+  function renderArchive() {
+    const channel = selectedArchiveChannel();
+    $("archive-browser").hidden = !channel;
+    $("archive-latest").disabled = !channel?.spans.length;
+    $("archive-status").textContent = channel ? intervalCount(channel.spans.length) : "No channels are available.";
+    if (!channel) return;
+    const spans = channel.spans;
+    const label = archiveMonthLabel.format(archiveMonth);
+    if ($("archive-month").textContent !== label) $("archive-month").textContent = label;
+    const days = document.createDocumentFragment();
+    const firstWeekday = (archiveMonth.getUTCDay() + 6) % 7;
+    for (let day = 0; day < 7; ++day) {
+      days.append(node("span", archiveWeekday.format(civilDate(2024, 0, 1 + day)), "archive-weekday"));
+    }
+    for (let day = 0; day < firstWeekday; ++day) days.append(node("span"));
+    const nextMonth = monthStart(archiveMonth, 1);
+    const focusedDate = $("archive-days").contains(document.activeElement) ? document.activeElement.dataset.date : "";
+    for (let date = archiveMonth; date < nextMonth; date = new Date(+date + civilDay)) {
+      const start = dayBoundary(date);
+      const end = dayBoundary(new Date(+date + civilDay));
+      const first = spans[firstArchiveOverlap(spans, start)];
+      const covered = start < end && first !== undefined && first.start < end;
+      const day = button(date.getUTCDate(), () => {
+        showArchiveDate(date);
+        $("archive-days").querySelector('[aria-pressed="true"]').focus();
+      }, "archive-day");
+      day.dataset.date = date.toISOString().slice(0, 10);
+      day.dataset.covered = covered;
+      day.setAttribute("aria-label", `${archiveDateLabel.format(date)}, ${covered ? "footage available" : "no footage"}`);
+      day.setAttribute("aria-pressed", +date === +archiveDate);
+      days.append(day);
+    }
+    $("archive-days").replaceChildren(days);
+    if (focusedDate) $("archive-days").querySelector(`[data-date="${focusedDate}"]`)?.focus();
+    renderArchiveTimeline(channel);
+  }
+  function archiveExactTime(time) {
+    const date = archiveClockDate(time);
+    const micros = (time % 1000000n + 1000000n) % 1000000n;
+    const clock = archiveExactLabel.formatToParts(date).map(({type, value}) =>
+      type === "second" ? `${value}.${String(micros).padStart(6, "0")}` : value).join("");
+    return `${localCivilDate(date).toISOString().slice(0, 10)} ${clock}`;
+  }
+  function drawArchiveAxis(width, context) {
+    const axis = $("archive-axis");
+    const {dayStart, dayEnd, start, end} = archiveWindow;
+    const duration = end - start;
+    const endLabel = duration <= archiveHour / 4n ? archiveExactLabel : archiveTimeLabel;
+    const startText = endLabel.format(archiveClockDate(start));
+    const endText = endLabel.format(archiveClockDate(end));
+    const offsetChanges = archiveClockDate(dayStart).getTimezoneOffset() !== archiveClockDate(dayEnd).getTimezoneOffset();
+    const style = getComputedStyle(axis);
+    context.font = `${style.fontSize} ${style.fontFamily}`;
+    const startWidth = context.measureText(startText).width;
+    const endWidth = context.measureText(endText).width;
+    const labelWidth = Math.max(startWidth, endWidth) + 16;
+    const major = archiveSteps.find((step) => Number(step) * width >= labelWidth * Number(duration))
+      || archiveSteps.at(-1);
+    const minor = archiveSteps.findLast((step) => step < major && major % step === 0n) || major;
+    const ticks = document.createDocumentFragment();
+    ticks.append(node("span", startText, "archive-tick-start"));
+    let first = dayStart + (start - dayStart) / minor * minor;
+    if (first <= start) first += minor;
+    for (let time = first; time < end; time += minor) {
+      const position = Number(time - start) / Number(duration);
+      const aligned = (time - dayStart) % major === 0n;
+      const tick = node("span", "", aligned ? "archive-tick-major" : "archive-tick-minor");
+      tick.style.left = `${position * 100}%`;
+      if (aligned) {
+        const format = major < 60n * archiveSecond ? archiveExactLabel : archiveTimeLabel;
+        const text = format.formatToParts(archiveClockDate(time))
+          .filter(({type}) => offsetChanges || type !== "timeZoneName")
+          .map(({value}) => value).join("").trim();
+        const halfWidth = context.measureText(text).width / 2;
+        if (position * width - halfWidth >= startWidth + 8
+            && position * width + halfWidth <= width - endWidth - 8) tick.textContent = text;
+      }
+      ticks.append(tick);
+    }
+    ticks.append(node("span", endText, "archive-tick-end"));
+    axis.replaceChildren(ticks);
+  }
+  function drawArchivePlot() {
+    const canvas = $("archive-plot");
+    const {width, height} = canvas.getBoundingClientRect();
+    if (!width || !height || !archiveWindow) return;
+    canvas.width = Math.round(width * window.devicePixelRatio);
+    canvas.height = Math.round(height * window.devicePixelRatio);
+    const context = canvas.getContext("2d");
+    context.fillStyle = getComputedStyle(canvas).color;
+    const {start, end} = archiveWindow;
+    const scale = canvas.width / Number(end - start);
+    for (const interval of archiveIntervals) {
+      context.fillRect(Number(interval.start - start) * scale, 0,
+        Number(interval.end - interval.start) * scale, canvas.height);
+    }
+    drawArchiveAxis(width, context);
+  }
+  function archivePointerFraction(event) {
+    const {left, width} = $("archive-plot").getBoundingClientRect();
+    return Math.max(0, Math.min(1, (event.clientX - left) / width));
+  }
+  function showArchivePointer(event) {
+    const {start, end} = archiveWindow;
+    const time = start + BigInt(Math.round(Number(end - start) * archivePointerFraction(event)));
+    const spans = selectedArchiveChannel().spans;
+    const span = spans[firstArchiveOverlap(spans, time)];
+    $("archive-pointer").textContent = span && span.start <= time && time < end
+      ? `${archiveExactTime(span.start)} – ${archiveExactTime(span.end)}`
+      : archiveExactTime(time);
+  }
+  function changeArchiveScale(factor, anchor, pan = 0) {
+    const {dayStart, dayEnd, start, end} = archiveWindow;
+    const duration = end - start;
+    const dayDuration = dayEnd - dayStart;
+    const minimum = dayDuration < archiveMinWindow ? dayDuration : archiveMinWindow;
+    let width = BigInt(Math.round(Number(duration) * factor));
+    if (width > dayDuration) width = dayDuration;
+    if (width < minimum) width = minimum;
+    let left = start + BigInt(Math.round(Number(duration - width) * anchor + Number(duration) * pan));
+    if (left < dayStart) left = dayStart;
+    if (left + width > dayEnd) left = dayEnd - width;
+    if (left === start && left + width === end) return;
+    archiveZoom = width === dayDuration ? undefined : {start: left, end: left + width};
+    const select = $("archive-window");
+    select.querySelector('[value="custom"]').hidden = !archiveZoom;
+    select.value = archiveZoom ? "custom" : "";
+    archivePage = 0;
+    renderArchiveWindow(selectedArchiveChannel(), dayStart, dayEnd, left, left + width);
+  }
+  function renderArchiveDetails() {
+    const intervals = $("archive-intervals");
+    const lastPage = Math.max(0, Math.ceil(archiveIntervals.length / archivePageSize) - 1);
+    archivePage = Math.min(archivePage, lastPage);
+    const first = archivePage * archivePageSize;
+    const end = Math.min(first + archivePageSize, archiveIntervals.length);
+    intervals.start = first + 1;
+    intervals.replaceChildren(...archiveIntervals.slice(first, end).map(({start, end}) => {
+      const item = node("li");
+      item.append(node("span", archiveExactTime(start)), " – ", node("span", archiveExactTime(end)));
+      return item;
+    }));
+    $("archive-page").textContent = archiveIntervals.length
+      ? `${first + 1}–${end} of ${archiveIntervals.length} intervals` : "No recorded intervals in this window.";
+    $("archive-previous-page").disabled = archivePage === 0;
+    $("archive-next-page").disabled = archivePage === lastPage;
+  }
+  function renderArchiveTimeline(channel) {
+    $("archive-date").textContent = archiveDateLabel.format(archiveDate);
+    const dayStart = dayBoundary(archiveDate);
+    const dayEnd = dayBoundary(new Date(+archiveDate + civilDay));
+    const select = $("archive-window");
+    const selected = select.value;
+    const options = [node("option", "Full day")];
+    options[0].value = "";
+    for (let start = dayStart; start < dayEnd; start += archiveHour) {
+      const end = start + archiveHour < dayEnd ? start + archiveHour : dayEnd;
+      const option = node("option", `${archiveTimeLabel.format(archiveClockDate(start))} – ${archiveTimeLabel.format(archiveClockDate(end))}`);
+      option.value = String(start);
+      options.push(option);
+    }
+    const custom = node("option", "Custom range");
+    custom.value = "custom";
+    custom.hidden = !archiveZoom;
+    options.push(custom);
+    select.replaceChildren(...options);
+    select.value = archiveZoom ? "custom" : (options.some(({value}) => value === selected && value !== "custom") ? selected : "");
+    const start = archiveZoom?.start ?? (select.value ? BigInt(select.value) : dayStart);
+    const end = archiveZoom?.end ?? (select.value && start + archiveHour < dayEnd ? start + archiveHour : dayEnd);
+    renderArchiveWindow(channel, dayStart, dayEnd, start, end);
+  }
+  function renderArchiveWindow(channel, dayStart, dayEnd, start, end) {
+    archiveWindow = {dayStart, dayEnd, start, end};
+    archiveIntervals = [];
+    if (start < end) {
+      const spans = channel.spans;
+      for (let index = firstArchiveOverlap(spans, start); index < spans.length && spans[index].start < end; ++index) {
+        const span = spans[index];
+        archiveIntervals.push({start: span.start > start ? span.start : start, end: span.end < end ? span.end : end});
+      }
+    }
+    const seconds = Number(end - start) / Number(archiveSecond);
+    const fullDay = start === dayStart && end === dayEnd;
+    const unit = seconds >= 3600 || fullDay ? "hour" : (seconds >= 60 ? "minute" : "second");
+    const duration = seconds / {hour: 3600, minute: 60, second: 1}[unit];
+    const coverage = archiveIntervals.length ? intervalCount(archiveIntervals.length)
+      : (fullDay ? "No footage on this date" : "No footage in this window");
+    $("archive-window-status").textContent =
+      `${coverage} · ${Number(duration.toFixed(2))} elapsed ${duration === 1 ? unit : unit + "s"}`;
+    $("archive-chart").hidden = !seconds;
+    $("archive-earlier").disabled = start === dayStart;
+    $("archive-later").disabled = end === dayEnd;
+    $("archive-zoom-out").disabled = fullDay;
+    $("archive-zoom-in").disabled = end - start <= archiveMinWindow;
+    $("archive-pointer").textContent = archivePointerHint;
+    drawArchivePlot();
+    renderArchiveDetails();
+  }
+  function updateArchive(channels, jobs) {
+    const select = $("archive-channel");
+    const selected = select.value;
+    archiveChannels = channels.map(({token, name}) => {
+      const spans = array(jobs.get(token)?.coverage).map(({start, end}) => ({
+        start: parseArchiveTime(start), end: parseArchiveTime(end)
+      }));
+      spans.sort((left, right) => left.start < right.start ? -1 : Number(left.start > right.start));
+      return {token, name, spans};
+    });
+    select.replaceChildren(...archiveChannels.map(({token, name}) => {
+      const option = node("option", name);
+      option.value = token;
+      return option;
+    }));
+    select.disabled = !archiveChannels.length;
+    const retained = archiveChannels.find(({token}) => token === selected);
+    const channel = retained || archiveChannels.find(({spans}) => spans.length) || archiveChannels[0];
+    select.value = channel?.token || "";
+    if (retained) renderArchive();
+    else showArchiveDate(channel?.spans.length ? latestArchiveDate(channel.spans) : localCivilDate(new Date()));
+  }
   function recordingSelection() {
     const all = $("recordings-select-all");
     const eligible = recordingTargets.filter(({check}) => !check.disabled);
@@ -804,6 +1098,8 @@
   async function saveRecordings(command, success) {
     if (recordingBusy) return;
     recordingBusy = true;
+    ++recordingRequest;
+    $("recordings-refresh").disabled = true;
     $("recordings-fill").inert = true;
     $("recordings-jobs").inert = true;
     try {
@@ -819,14 +1115,32 @@
       message(error.message, true);
     } finally {
       recordingBusy = false;
+      $("recordings-refresh").disabled = false;
       $("recordings-fill").inert = false;
       $("recordings-jobs").inert = false;
     }
   }
   async function loadRecordings() {
-    const response = await window.adminFetch("/admin/api/recordings", {cache: "no-store", signal: AbortSignal.timeout(10000)});
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const result = await response.json();
+    const request = ++recordingRequest;
+    const status = $("archive-load-status");
+    try {
+      const response = await window.adminFetch("/admin/api/recordings", {cache: "no-store", signal: AbortSignal.timeout(10000)});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = await response.json();
+      if (request !== recordingRequest) return;
+      renderRecordingSnapshot(result);
+      recordingSnapshotLoaded = true;
+      status.hidden = true;
+    } catch (error) {
+      if (request !== recordingRequest) return;
+      status.textContent = recordingSnapshotLoaded
+        ? `Coverage refresh failed (${error.message}). Displayed coverage is stale.`
+        : `Archive coverage could not be loaded (${error.message}).`;
+      status.hidden = false;
+      $("archive-status").hidden = !recordingSnapshotLoaded;
+    }
+  }
+  function renderRecordingSnapshot(result) {
     const channels = array(result.channels);
     const jobs = new Map(array(result.jobs).map((job) => [job.channel, job]));
     const target = $("recordings-jobs"); target.replaceChildren();
@@ -867,16 +1181,7 @@
       check.addEventListener("change", recordingSelection);
       const selection = node("td"); selection.append(check);
       recordingTargets.push({channel: channel.token, select, check});
-      const coverage = node("td", "No footage");
-      const spans = array(job?.coverage);
-      if (spans.length) {
-        const timeline = node("details");
-        timeline.append(node("summary", spans.length === 1 ? "1 recorded interval" : `${spans.length} recorded intervals`));
-        const ranges = node("ul");
-        for (const span of spans) ranges.append(node("li", `${span.start} – ${span.end}`));
-        timeline.append(ranges);
-        coverage.replaceChildren(timeline);
-      }
+      const coverage = node("td", intervalCount(array(job?.coverage).length));
       const settings = job?.template;
       const template = settings?.kind === "randomized"
         ? `Randomized · ${settings.recordingMin}–${settings.recordingMax}s recording, ${settings.gapMin}–${settings.gapMax}s gap`
@@ -887,11 +1192,57 @@
       target.append(row);
     }
     recordingSelection();
+    updateArchive(channels, jobs);
+    $("archive-status").hidden = false;
   }
   function initRecordings() {
-    $("recordings-timezone").textContent = Intl.DateTimeFormat().resolvedOptions().timeZone || "your browser’s local time zone";
-    const refresh = () => loadRecordings().catch((error) => message(error.message, true));
-    $("recordings-refresh").addEventListener("click", () => { if (!recordingBusy) refresh(); });
+    $("archive-channel").addEventListener("change", () => {
+      archivePage = 0;
+      renderArchive();
+    });
+    $("archive-latest").addEventListener("click", () => {
+      showArchiveDate(latestArchiveDate(selectedArchiveChannel().spans));
+    });
+    for (const [direction, offset] of [["previous", -1], ["next", 1]]) {
+      $(`archive-${direction}-month`).addEventListener("click", () => {
+        archiveMonth = monthStart(archiveMonth, offset);
+        renderArchive();
+      });
+    }
+    $("archive-window").addEventListener("change", () => {
+      if ($("archive-window").value === "custom") return;
+      archiveZoom = undefined;
+      archivePage = 0;
+      renderArchiveTimeline(selectedArchiveChannel());
+    });
+    $("archive-zoom-in").addEventListener("click", () => changeArchiveScale(0.5, 0.5));
+    $("archive-zoom-out").addEventListener("click", () => changeArchiveScale(2, 0.5));
+    $("archive-earlier").addEventListener("click", () => changeArchiveScale(1, 0, -0.5));
+    $("archive-later").addEventListener("click", () => changeArchiveScale(1, 0, 0.5));
+    $("archive-scale").addEventListener("wheel", (event) => {
+      if (event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      const delta = event.deltaY * [1, 16, 800][event.deltaMode];
+      const factor = Math.exp(Math.max(-1, Math.min(1, delta * 0.005)));
+      changeArchiveScale(factor, archivePointerFraction(event));
+      showArchivePointer(event);
+    }, {passive: false});
+    $("archive-plot").addEventListener("pointermove", showArchivePointer);
+    $("archive-scale").addEventListener("pointerleave", () => { $("archive-pointer").textContent = archivePointerHint; });
+    for (const [direction, offset] of [["previous", -1], ["next", 1]]) {
+      $(`archive-${direction}-page`).addEventListener("click", (event) => {
+        archivePage += offset;
+        renderArchiveDetails();
+        if (event.currentTarget.disabled) {
+          $(`archive-${offset > 0 ? "previous" : "next"}-page`).focus();
+        }
+      });
+    }
+    new ResizeObserver(drawArchivePlot).observe($("archive-plot"));
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "your browser’s local time zone";
+    $("recordings-timezone").textContent = zone;
+    $("archive-zone").textContent = zone;
+    $("recordings-refresh").addEventListener("click", loadRecordings);
     $("recordings-select-all").addEventListener("change", (event) => {
       for (const {check} of recordingTargets) if (!check.disabled) check.checked = event.target.checked;
       recordingSelection();
@@ -915,7 +1266,7 @@
       });
       saveRecordings({action: "fill", start: start.toISOString(), end: end.toISOString(), template, channels}, "Historical footage saved.");
     });
-    refresh();
+    loadRecordings();
   }
   if (view === "network") initNetwork();
   else if (view === "recordings") initRecordings();

@@ -64,7 +64,37 @@ associations do not guarantee that the corresponding hardcoded RTSP pipeline
 parameters changed. Reachability indicates that the administration HTTP API is
 responding, rather than a health probe of every subsystem.
 
-## Recording Storage API
+## Recording Storage
+
+Open **Recording Storage** from the sidebar or visit `/admin/recordings`.
+The **Archive coverage** panel uses the channel catalog and saved jobs from
+`GET /admin/api/recordings`. The table shows each channel's interval count.
+The panel's **Channel** selector also includes saved jobs whose source is
+unavailable. The fill form uses the checkboxes in the table.
+The **Randomized** template defaults to recordings of 10–60 minutes and
+gaps of 1–2 hours. The form shows these values in seconds. The fill period
+must be at least as long as the minimum recording duration.
+
+Use **Previous month** or **Next month** to browse the calendar. A dot marks
+each local date with footage for the selected channel. Choose a date to inspect
+it, or select **Latest footage** to jump to the last date with footage. The page
+opens on the first channel with footage and its latest date. If the archive is
+empty, it opens on the first channel and today's date.
+
+The timeline spans the width of the panel above the calendar. Scroll over the
+timeline to zoom around the pointer. The scale adds finer ticks as you zoom.
+Point at a recorded segment to see its exact start and end. The timeline
+buttons also zoom and move the visible window earlier or later. To reset the
+scale, choose **Full day** in **Time window**.
+
+Coverage updates when the page opens, when you select **Refresh**, and
+after a successful **Start**, **Stop**, **Fill selected channels**, or
+**Clear footage**. The selected channel, date and calendar month stay open
+while that channel remains available. If a refresh fails, the page marks the
+previous snapshot as stale until a successful refresh. Active jobs show the
+published coverage through the last successful refresh, including any gaps.
+
+### Recording Storage API
 
 GET `/admin/api/recordings` returns the channel catalog and the saved jobs.
 Each job identifies its channel, bound profile, recording token, job token,

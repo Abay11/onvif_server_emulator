@@ -461,6 +461,17 @@ for an enabled Replay entry when `IncludeCapability` is true.
    `2020-01-01T00:00:00Z` to `2020-01-01T00:00:25Z` with both recording
    bounds set to 10 seconds and both gap bounds set to 5 seconds. Its two
    recorded intervals are `00:00:00–00:00:10Z` and `00:00:15–00:00:25Z`.
+   Convert the UTC times to your browser's local zone when entering the fill period.
+   In **Archive coverage**, select that channel and choose **Latest footage**
+   to see the date. The time axis uses the browser's local zone and measures
+   elapsed time between the date boundaries, including on 23- or 25-hour
+   days. Filled portions show recorded footage and blank portions show gaps.
+   Scroll the mouse wheel over the timeline to zoom around the pointer, or
+   choose an hour from **Time window**. The scale adds minute and second
+   labels as the window narrows. Point at a segment for its exact times. UTC offsets
+   distinguish repeated clock times. Open **Interval details** to read the
+   exact endpoints clipped to the selected window, and use **Previous
+   intervals** and **Next intervals** to page through them.
 3. Use Recording Control `GetRecordings` to find the channel by its source
    name and copy the returned `RecordingToken`. Call Search
    `GetRecordingInformation` with that token and confirm its tracks and UTC
@@ -495,8 +506,9 @@ SOAP messages against the pinned ONVIF schemas.
 python3 unit_tests/recording_storage_smoke.py --binary build/main --contract /contract
 ```
 
-In the Chromium/Selenium environment, the browser checks cover one, multiple,
-and all-channel fills, validation messages, reload, and per-channel clear.
+In the Chromium/Selenium environment, the browser checks cover calendar and
+timeline navigation, daylight-saving transitions, interval detail paging,
+snapshot refresh, one or more channel fills, reload, and per-channel clear.
 
 ```bash
 python3 unit_tests/recording_storage_browser.py --binary build/main

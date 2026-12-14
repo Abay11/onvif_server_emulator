@@ -1,6 +1,63 @@
       <section id="recordings" aria-labelledby="recordings-title">
         <div class="section-heading"><h1 id="recordings-title">Recording Storage</h1><button id="recordings-refresh" class="button secondary" type="button">Refresh</button></div>
         <p id="recordings-message" class="notice" role="status" aria-live="polite" hidden></p>
+        <div id="archive" class="panel" role="region" aria-labelledby="archive-title">
+          <h2 id="archive-title">Archive coverage</h2>
+          <div class="archive-toolbar">
+            <label for="archive-channel">Channel <select id="archive-channel" disabled></select></label>
+            <button id="archive-latest" class="button secondary" type="button" disabled>Latest footage</button>
+          </div>
+          <p id="archive-load-status" class="notice error" role="status" hidden></p>
+          <p id="archive-status" role="status">Loading archive coverage…</p>
+          <div id="archive-browser" hidden>
+            <div class="archive-timeline" aria-labelledby="archive-date">
+              <h3 id="archive-date"></h3>
+              <p id="archive-zone"></p>
+              <div class="archive-toolbar">
+                <label for="archive-window">Time window
+                  <select id="archive-window"><option value="">Full day</option></select>
+                </label>
+                <div class="archive-scale-controls" role="group" aria-label="Timeline controls">
+                  <button id="archive-earlier" class="button secondary" type="button" aria-label="Earlier" title="Earlier">‹</button>
+                  <button id="archive-zoom-out" class="button secondary" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+                  <button id="archive-zoom-in" class="button secondary" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+                  <button id="archive-later" class="button secondary" type="button" aria-label="Later" title="Later">›</button>
+                </div>
+              </div>
+              <p id="archive-window-status" role="status"></p>
+              <div id="archive-chart">
+                <div id="archive-scale">
+                  <canvas id="archive-plot" role="img" aria-labelledby="archive-window-status"></canvas>
+                  <div id="archive-axis" class="archive-axis"></div>
+                </div>
+                <p id="archive-pointer" class="archive-pointer"></p>
+                <ul class="archive-legend" aria-label="Coverage legend">
+                  <li><span class="archive-recorded" aria-hidden="true"></span>Recorded</li>
+                  <li><span aria-hidden="true"></span>Gap</li>
+                </ul>
+              </div>
+              <details id="archive-details">
+                <summary>Interval details</summary>
+                <div class="archive-details-body">
+                  <p id="archive-page" role="status"></p>
+                  <ol id="archive-intervals"></ol>
+                  <div class="archive-toolbar">
+                    <button id="archive-previous-page" class="button secondary" type="button">Previous intervals</button>
+                    <button id="archive-next-page" class="button secondary" type="button">Next intervals</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+            <div class="archive-calendar">
+              <div class="archive-month">
+                <button id="archive-previous-month" class="button secondary" type="button" aria-label="Previous month">‹</button>
+                <h3 id="archive-month" aria-live="polite"></h3>
+                <button id="archive-next-month" class="button secondary" type="button" aria-label="Next month">›</button>
+              </div>
+              <div id="archive-days" class="archive-days" role="group" aria-labelledby="archive-month"></div>
+            </div>
+          </div>
+        </div>
         <form id="recordings-fill" class="panel">
           <h2>Fill historical footage</h2>
           <p>Fill replaces footage in the selected window on the checked channels. Times use <span id="recordings-timezone">your browser’s local time zone</span>.</p>
@@ -10,15 +67,15 @@
             <label>Template <select id="recordings-template"><option value="continuous">Continuous</option><option value="randomized">Randomized</option></select></label>
           </div>
           <div id="recordings-bounds" class="recording-fields" hidden>
-            <label>Minimum recording (seconds) <input id="recording-min" type="number" min="1" step="1" value="10" required disabled></label>
-            <label>Maximum recording (seconds) <input id="recording-max" type="number" min="1" step="1" value="10" required disabled></label>
-            <label>Minimum gap (seconds) <input id="gap-min" type="number" min="1" step="1" value="5" required disabled></label>
-            <label>Maximum gap (seconds) <input id="gap-max" type="number" min="1" step="1" value="5" required disabled></label>
+            <label>Minimum recording (seconds) <input id="recording-min" type="number" min="1" step="1" value="600" required disabled></label>
+            <label>Maximum recording (seconds) <input id="recording-max" type="number" min="1" step="1" value="3600" required disabled></label>
+            <label>Minimum gap (seconds) <input id="gap-min" type="number" min="1" step="1" value="3600" required disabled></label>
+            <label>Maximum gap (seconds) <input id="gap-max" type="number" min="1" step="1" value="7200" required disabled></label>
           </div>
           <button type="submit" class="button" id="recordings-apply">Fill selected channels</button>
         </form>
         <article class="panel table-panel"><div class="table-scroll"><table>
-          <thead><tr><th><label><input id="recordings-select-all" type="checkbox" disabled> Select all</label></th><th>Channel</th><th>Stream</th><th>Job state</th><th>Template</th><th>Coverage (UTC)</th><th>Actions</th></tr></thead>
+          <thead><tr><th><label><input id="recordings-select-all" type="checkbox" disabled> Select all</label></th><th>Channel</th><th>Stream</th><th>Job state</th><th>Template</th><th>Coverage</th><th>Actions</th></tr></thead>
           <tbody id="recordings-jobs"></tbody>
         </table></div></article>
       </section>
