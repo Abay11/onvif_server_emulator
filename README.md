@@ -1,17 +1,30 @@
-# ONVIF Server Emulator
+<h1 align="center">ONVIF Server Emulator</h1>
 
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599c?logo=cplusplus&logoColor=white)](BUILD.md)
-[![GPL-3.0-only license](https://img.shields.io/badge/License-GPL--3.0--only-6d3cab)](LICENSE)
+<p align="center">
+  <strong>Test ONVIF clients and video management systems without physical cameras.</strong>
+</p>
 
-**Test an ONVIF client or video management system without a physical camera.**
+<p align="center">
+  Emulate an IP camera or network video recorder (NVR) on Linux.<br>
+  Test WS-Discovery, live RTSP video, synthetic analytics events, and recording search and replay.<br>
+  Configure media profiles and detectors through the built-in administration WebUI.
+</p>
 
-This C++20 Linux application emulates an IP camera or network video recorder (NVR).
-Discover it on your LAN, open a live RTSP stream, trigger a synthetic detector
-event, or exercise recording search and replay.
+<p align="center">
+  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Documentation-2b6cb0" alt="Project documentation"></a>
+  <a href="#run-a-locally-built-docker-image"><img src="https://img.shields.io/badge/Docker-Compose-2496ed?logo=docker&amp;logoColor=white" alt="Docker and Docker Compose deployment"></a>
+  <a href="BUILD.md"><img src="https://img.shields.io/badge/C%2B%2B-20-00599c?logo=cplusplus&amp;logoColor=white" alt="C++20 build instructions"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-6d3cab" alt="GPL-3.0-only license"></a>
+</p>
 
-[Quick start](#quick-start) · [WebUI preview](#webui-preview) · [Test scenarios](#what-you-can-test) ·
-[LAN deployment](#linux-lan-access-and-discovery) · [Build from source](BUILD.md) ·
-[Releases](https://github.com/Abay11/onvif_server_emulator/releases)
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#webui-preview">WebUI preview</a> ·
+  <a href="#what-you-can-test">Test scenarios</a> ·
+  <a href="#linux-lan-access-and-discovery">LAN deployment</a> ·
+  <a href="BUILD.md">Build from source</a> ·
+  <a href="https://github.com/Abay11/onvif_server_emulator/releases">Releases</a>
+</p>
 
 ## Quick start
 
